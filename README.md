@@ -122,3 +122,9 @@ Edit `main.py`, commit and push to `main`. Render auto-deploys when enabled. Sin
 - `/news` and `/summary` trigger an immediate RSS refresh before responding.
 - RSS requests use an explicit user-agent and timeout; logs report feed failures, parse warnings, fetched entries and newly inserted headlines.
 - If no headlines appear, inspect Render Logs for `News feed failed` or `RSS feed returned zero entries`. A Google News RSS outage, network restriction, or empty search response can still result in no headlines.
+
+
+### NIFTY candle fallback
+- `/nifty` and `/market` first request current-session 5-minute intraday candles.
+- If Upstox returns an empty intraday candle array, the bot now retries the V3 historical-candle endpoint for the latest seven calendar days, so the most recent trading session can still be analysed after market hours and across weekends/holidays.
+- If both endpoints return no candles, check `NIFTY_INSTRUMENT_KEY`, the current Upstox access token, API permissions and Render Logs. The bot does not fabricate market prices.
