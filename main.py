@@ -274,24 +274,41 @@ def sentiment(title):
 
 def collect_news():
     inserted = 0
+    fetched = 0
     for category, url in NEWS_FEEDS.items():
         try:
-            feed = feedparser.parse(url)
-            for item in feed.entries[:NEWS_LIMIT]:
-                title = item.get("title","").strip()
-                if not title: continue
+            response = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"},
+                timeout=25,
+            )
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+            if getattr(feed, "bozo", False):
+                log.warning("RSS feed parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
+            entries = getattr(feed, "entries", [])
+            fetched += len(entries)
+            if not entries:
+                log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
+            for item in entries[:NEWS_LIMIT]:
+                title = item.get("title", "").strip()
+                if not title:
+                    continue
                 score = sentiment(title)
+                source_obj = item.get("source", {})
+                source_name = source_obj.get("title", "Google News") if isinstance(source_obj, dict) else "Google News"
                 with db() as c:
-                    cur = c.execute("""INSERT OR IGNORE INTO news
+                    cur = c.execute(
+                        """INSERT OR IGNORE INTO news
                         (published,category,title,link,source,score,collected_at)
                         VALUES(?,?,?,?,?,?,?)""",
-                        (item.get("published",""),category,title,item.get("link",""),
-                         item.get("source",{}).get("title","Google News") if isinstance(item.get("source"),dict) else "Google News",
-                         score,now().isoformat()))
+                        (item.get("published", ""), category, title, item.get("link", ""),
+                         source_name, score, now().isoformat()),
+                    )
                     inserted += cur.rowcount
         except Exception:
             log.exception("News feed failed: %s", category)
-    log.info("News collection complete; %s new headlines", inserted)
+    log.info("News collection complete; fetched=%s entries; inserted=%s new headlines", fetched, inserted)
     return inserted
 
 def latest_news(limit=10):
@@ -334,7 +351,12 @@ def confirm_report():
     return "NEWS + PRICE CHECK (descriptive, not a trade signal)\n\n" + market + "\n\nLATEST HEADLINES\n" + news
 
 def openai_summary():
-    if not OPENAI_API_KEY: return latest_news(10)
+    headlines = latest_news(20)
+    if headlines == "No news collected yet.":
+        return ("No Indian market headlines are currently stored. The bot has attempted to refresh its RSS feeds. "
+                "Check Render Logs for messages beginning 'News feed failed' or 'RSS feed returned zero entries'.")
+    if not OPENAI_API_KEY:
+        return "OPENAI_API_KEY is not configured. Showing collected headlines instead.\\n\\n" + latest_news(10)
     try:
         from openai import OpenAI
         client=OpenAI(api_key=OPENAI_API_KEY)
@@ -408,8 +430,12 @@ def handle_update(update):
         elif cmd=="/banknifty": answer=json.dumps(analyse_symbol("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY),indent=2,default=str)
         elif cmd=="/options": answer=options_report(False)
         elif cmd=="/bankoptions": answer=options_report(True)
-        elif cmd=="/news": answer=latest_news(NEWS_LIMIT)
-        elif cmd=="/summary": answer=openai_summary()
+        elif cmd=="/news":
+            collect_news()
+            answer=latest_news(NEWS_LIMIT)
+        elif cmd=="/summary":
+            collect_news()
+            answer=openai_summary()
         elif cmd=="/confirm": answer=confirm_report()
         elif cmd=="/vix": answer="VIX is not configured in this deployment package. Add a verified India VIX instrument key before enabling this command."
         else: answer="Unknown command. Send /help."
