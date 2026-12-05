@@ -1,0 +1,47 @@
+services:
+  - type: worker
+    name: finandata-telegram-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -u main.py
+    autoDeploy: true
+    disk:
+      name: finandata-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /var/data/finandata_v4.db
+      - key: TZ
+        value: Asia/Kolkata
+      - key: POLL_SECONDS
+        value: "60"
+      - key: NEWS_SECONDS
+        value: "300"
+      - key: OPTION_SECONDS
+        value: "300"
+      - key: MARKET_OPEN
+        value: "09:15"
+      - key: MARKET_CLOSE
+        value: "15:30"
+      - key: NEWS_LIMIT
+        value: "12"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: UPSTOX_ACCESS_TOKEN
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: TELEGRAM_ALLOWED_CHAT_IDS
+        sync: false
+      - key: NIFTY_INSTRUMENT_KEY
+        value: "NSE_INDEX|Nifty 50"
+      - key: BANKNIFTY_INSTRUMENT_KEY
+        value: "NSE_INDEX|Nifty Bank"
+      - key: NIFTY_FUTURES_INSTRUMENT_KEY
+        sync: false
+      - key: BANKNIFTY_FUTURES_INSTRUMENT_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: "gpt-4.1-mini"

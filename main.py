@@ -1,0 +1,426 @@
+import os, time, json, logging, sqlite3, threading, signal, sys
+from datetime import datetime, date, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+from urllib.parse import quote
+import requests, feedparser
+
+IST = ZoneInfo("Asia/Kolkata")
+DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+AUTHORIZED_CHAT_IDS = {x.strip() for x in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
+NEWS_SECONDS = int(os.getenv("NEWS_SECONDS", "300"))
+OPTION_SECONDS = int(os.getenv("OPTION_SECONDS", "300"))
+MARKET_OPEN = os.getenv("MARKET_OPEN", "09:15")
+MARKET_CLOSE = os.getenv("MARKET_CLOSE", "15:30")
+NIFTY_KEY = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50")
+BANKNIFTY_KEY = os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+NIFTY_FUT_KEY = os.getenv("NIFTY_FUTURES_INSTRUMENT_KEY", "").strip()
+BANKNIFTY_FUT_KEY = os.getenv("BANKNIFTY_FUTURES_INSTRUMENT_KEY", "").strip()
+NEWS_LIMIT = int(os.getenv("NEWS_LIMIT", "12"))
+STOP = threading.Event()
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+log = logging.getLogger("finandata")
+
+if not TELEGRAM_TOKEN:
+    raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
+
+TG = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+UP = "https://api.upstox.com"
+
+NEWS_FEEDS = {
+    "NIFTY / Indian Markets": "https://news.google.com/rss/search?q=NIFTY+OR+Sensex+OR+Indian+stock+market&hl=en-IN&gl=IN&ceid=IN:en",
+    "Banking / BANK NIFTY": "https://news.google.com/rss/search?q=Indian+banks+OR+BANK+NIFTY+OR+RBI+banking&hl=en-IN&gl=IN&ceid=IN:en",
+    "RBI / SEBI / Policy": "https://news.google.com/rss/search?q=RBI+OR+SEBI+OR+India+economic+policy&hl=en-IN&gl=IN&ceid=IN:en",
+    "Global / Macro": "https://news.google.com/rss/search?q=Federal+Reserve+OR+US+markets+OR+China+economy+OR+global+markets&hl=en-IN&gl=IN&ceid=IN:en",
+    "Commodities / Geopolitics": "https://news.google.com/rss/search?q=crude+oil+OR+gold+OR+geopolitical+markets&hl=en-IN&gl=IN&ceid=IN:en",
+}
+POS = ["beat estimates", "strong results", "upgrade", "inflow", "easing", "growth", "record high", "surge", "rally", "bullish", "rate cut"]
+NEG = ["miss estimates", "downgrade", "outflow", "inflation", "sanction", "war", "crash", "fall", "selloff", "bearish", "rate hike", "default"]
+
+def now():
+    return datetime.now(IST)
+
+def parse_hhmm(v):
+    h, m = map(int, v.split(":"))
+    return dtime(h, m)
+
+def market_open_now():
+    n = now()
+    return n.weekday() < 5 and parse_hhmm(MARKET_OPEN) <= n.time().replace(tzinfo=None) <= parse_hhmm(MARKET_CLOSE)
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init_db():
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS news(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, published TEXT, category TEXT,
+            title TEXT UNIQUE, link TEXT, source TEXT, score INTEGER DEFAULT 0,
+            collected_at TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS market_data(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, payload TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS option_data(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, expiry TEXT, payload TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)""")
+
+def tg(method, payload=None, timeout=20):
+    r = requests.post(f"{TG}/{method}", json=payload or {}, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram API error: {data}")
+    return data["result"]
+
+def send(chat_id, message):
+    message = str(message)
+    chunks = [message[i:i+3900] for i in range(0, len(message), 3900)] or [" "]
+    for part in chunks:
+        tg("sendMessage", {"chat_id": chat_id, "text": part, "disable_web_page_preview": True})
+
+def authorized(chat_id):
+    chat_id = str(chat_id)
+    if AUTHORIZED_CHAT_IDS:
+        return chat_id in AUTHORIZED_CHAT_IDS
+    # If no explicit allow-list is configured, the first /start chat is the owner.
+    try:
+        with db() as c:
+            row = c.execute("SELECT value FROM settings WHERE key='first_chat_id'").fetchone()
+        return bool(row and row["value"] == chat_id)
+    except Exception:
+        return False
+
+def up_get(path, params=None):
+    if not UPSTOX_TOKEN:
+        raise RuntimeError("UPSTOX_ACCESS_TOKEN is not configured.")
+    r = requests.get(UP + path, headers={"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept":"application/json"},
+                     params=params, timeout=20)
+    r.raise_for_status()
+    j = r.json()
+    if j.get("status") == "error":
+        raise RuntimeError(str(j))
+    return j.get("data", j)
+
+def fetch_candles(key, interval=5):
+    if not key:
+        return []
+    path = f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/{interval}"
+    data = up_get(path)
+    candles = data.get("candles", []) if isinstance(data, dict) else []
+    # Upstox V3: [timestamp, open, high, low, close, volume, oi]
+    return candles
+
+def rsi(values, period=14):
+    if len(values) < period + 1: return None
+    diffs = [values[i] - values[i-1] for i in range(1, len(values))]
+    gains = [max(x, 0) for x in diffs[-period:]]
+    losses = [max(-x, 0) for x in diffs[-period:]]
+    ag, al = sum(gains)/period, sum(losses)/period
+    if al == 0: return 100.0
+    return 100 - 100/(1 + ag/al)
+
+def ema(values, period):
+    if not values: return None
+    k = 2/(period+1)
+    out = values[0]
+    for v in values[1:]: out = v*k + out*(1-k)
+    return out
+
+def analyse_symbol(symbol, key, fut_key=""):
+    candles = fetch_candles(key, 5)
+    if not candles:
+        return {"symbol":symbol, "error":"No candle data returned. Check instrument key/API permissions."}
+    candles = list(reversed(candles))
+    closes = [float(x[4]) for x in candles]
+    last = candles[-1]
+    result = {
+        "symbol": symbol, "timestamp": str(last[0]), "ltp": closes[-1],
+        "ema9": ema(closes[-30:], 9), "ema21": ema(closes[-50:], 21),
+        "rsi14": rsi(closes), "open": float(last[1]), "high": float(last[2]),
+        "low": float(last[3]), "volume": float(last[5] or 0)
+    }
+    result["trend"] = "Bullish" if result["ema9"] and result["ema21"] and result["ema9"] > result["ema21"] else "Bearish"
+    if fut_key:
+        try:
+            fc = list(reversed(fetch_candles(fut_key, 5)))
+            if fc:
+                recent = fc[-30:]
+                pv = sum(((float(x[2])+float(x[3])+float(x[4]))/3)*float(x[5] or 0) for x in recent)
+                vol = sum(float(x[5] or 0) for x in recent)
+                result["futures_vwap"] = pv/vol if vol else None
+                if len(fc) >= 2:
+                    p, q = fc[-2], fc[-1]
+                    dp = float(q[4])-float(p[4]); doi = float(q[6] or 0)-float(p[6] or 0)
+                    result["oi_change"] = doi
+                    result["oi_signal"] = ("Long build-up" if dp>0 and doi>0 else
+                        "Short build-up" if dp<0 and doi>0 else
+                        "Short covering" if dp>0 and doi<0 else
+                        "Long unwinding" if dp<0 and doi<0 else "Mixed / flat")
+        except Exception as e:
+            result["futures_error"] = str(e)
+    with db() as c:
+        c.execute("INSERT INTO market_data(ts,symbol,payload) VALUES(?,?,?)",
+                  (now().isoformat(), symbol, json.dumps(result, default=str)))
+    return result
+
+def get_option_chain(underlying_key, symbol):
+    # Resolve current weekly expiry through option-contract endpoint, then fetch chain.
+    contracts = up_get("/v2/option/contract", {"instrument_key":underlying_key, "expiry_date":"current_week"})
+    if isinstance(contracts, dict): contracts = contracts.get("contracts", [])
+    if not contracts:
+        contracts = up_get("/v2/option/contract", {"instrument_key":underlying_key, "expiry_date":"current_month"})
+        if isinstance(contracts, dict): contracts = contracts.get("contracts", [])
+    expiries = sorted({x.get("expiry") for x in contracts if x.get("expiry")})
+    if not expiries:
+        raise RuntimeError("No option expiry returned. Verify underlying instrument key and Upstox access.")
+    expiry = expiries[0]
+    chain = up_get("/v2/option/chain", {"instrument_key":underlying_key, "expiry_date":expiry})
+    rows = chain if isinstance(chain, list) else chain.get("option_chain", chain.get("data", []))
+    call_oi = put_oi = call_prev = put_prev = 0
+    strikes = []
+    for row in rows:
+        ce = row.get("call_options", row.get("CE", {})) or {}
+        pe = row.get("put_options", row.get("PE", {})) or {}
+        cm = ce.get("market_data", ce)
+        pm = pe.get("market_data", pe)
+        coi, poi = float(cm.get("oi",0) or 0), float(pm.get("oi",0) or 0)
+        call_oi += coi; put_oi += poi
+        call_prev += float(cm.get("prev_oi",coi) or 0)
+        put_prev += float(pm.get("prev_oi",poi) or 0)
+        strike = row.get("strike_price")
+        if strike is not None: strikes.append((float(strike),coi,poi))
+    pcr = put_oi/call_oi if call_oi else None
+    max_call = max(strikes,key=lambda x:x[1])[0] if strikes else None
+    max_put = max(strikes,key=lambda x:x[2])[0] if strikes else None
+    out = {"symbol":symbol,"expiry":expiry,"call_oi":call_oi,"put_oi":put_oi,"pcr":pcr,
+           "call_oi_change":call_oi-call_prev,"put_oi_change":put_oi-put_prev,
+           "max_call_oi_strike":max_call,"max_put_oi_strike":max_put}
+    with db() as c:
+        c.execute("INSERT INTO option_data(ts,symbol,expiry,payload) VALUES(?,?,?,?)",
+                  (now().isoformat(),symbol,expiry,json.dumps(out)))
+    return out
+
+def sentiment(title):
+    t = title.lower()
+    return sum(w in t for w in POS) - sum(w in t for w in NEG)
+
+def collect_news():
+    inserted = 0
+    for category, url in NEWS_FEEDS.items():
+        try:
+            feed = feedparser.parse(url)
+            for item in feed.entries[:NEWS_LIMIT]:
+                title = item.get("title","").strip()
+                if not title: continue
+                score = sentiment(title)
+                with db() as c:
+                    cur = c.execute("""INSERT OR IGNORE INTO news
+                        (published,category,title,link,source,score,collected_at)
+                        VALUES(?,?,?,?,?,?,?)""",
+                        (item.get("published",""),category,title,item.get("link",""),
+                         item.get("source",{}).get("title","Google News") if isinstance(item.get("source"),dict) else "Google News",
+                         score,now().isoformat()))
+                    inserted += cur.rowcount
+        except Exception:
+            log.exception("News feed failed: %s", category)
+    log.info("News collection complete; %s new headlines", inserted)
+    return inserted
+
+def latest_news(limit=10):
+    with db() as c:
+        rows = c.execute("SELECT * FROM news ORDER BY id DESC LIMIT ?",(limit,)).fetchall()
+    if not rows: return "No news collected yet."
+    lines=[]
+    for x in rows:
+        mood = "Positive" if x["score"]>0 else "Negative" if x["score"]<0 else "Neutral"
+        lines.append(f"• [{mood}] {x['title']}\n{x['link']}")
+    return "\n\n".join(lines)
+
+def market_report():
+    out=[]
+    for sym,key,fut in [("NIFTY 50",NIFTY_KEY,NIFTY_FUT_KEY),("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY)]:
+        try:
+            a=analyse_symbol(sym,key,fut)
+            if "error" in a: out.append(f"{sym}: {a['error']}"); continue
+            out.append(f"{sym}\nLTP: {a['ltp']:.2f}\nTrend (EMA 9/21): {a['trend']}\n"
+                       f"RSI(14): {a['rsi14']:.2f}" if a.get("rsi14") is not None else
+                       f"{sym}\nLTP: {a['ltp']:.2f}\nTrend: {a['trend']}\nRSI: warming up")
+            if a.get("futures_vwap") is not None: out.append(f"Futures VWAP: {a['futures_vwap']:.2f}")
+            if a.get("oi_signal"): out.append(f"Futures OI: {a['oi_signal']} (ΔOI {a.get('oi_change',0):,.0f})")
+        except Exception as e: out.append(f"{sym}: {e}")
+    return "\n\n".join(out)
+
+def options_report(bank=False):
+    key,sym=(BANKNIFTY_KEY,"BANK NIFTY") if bank else (NIFTY_KEY,"NIFTY")
+    o=get_option_chain(key,sym)
+    return (f"{sym} OPTION CHAIN | Expiry {o['expiry']}\nPCR: {o['pcr']:.3f}" if o["pcr"] is not None else
+            f"{sym} OPTION CHAIN | Expiry {o['expiry']}\nPCR: n/a") + \
+           f"\nCall OI: {o['call_oi']:,.0f}\nPut OI: {o['put_oi']:,.0f}\n" \
+           f"Call OI change: {o['call_oi_change']:,.0f}\nPut OI change: {o['put_oi_change']:,.0f}\n" \
+           f"Max Call OI strike: {o['max_call_oi_strike']}\nMax Put OI strike: {o['max_put_oi_strike']}"
+
+def confirm_report():
+    # A transparent, deliberately simple comparison; not a predictive signal.
+    news = latest_news(6)
+    market = market_report()
+    return "NEWS + PRICE CHECK (descriptive, not a trade signal)\n\n" + market + "\n\nLATEST HEADLINES\n" + news
+
+def openai_summary():
+    if not OPENAI_API_KEY: return latest_news(10)
+    try:
+        from openai import OpenAI
+        client=OpenAI(api_key=OPENAI_API_KEY)
+        headlines=latest_news(20)
+        resp=client.responses.create(model=OPENAI_MODEL,
+            input="Summarise these Indian market headlines for a market-monitoring desk. Separate facts from interpretation. Do not make trade recommendations. Include source links where present.\n\n"+headlines)
+        return resp.output_text
+    except Exception as e:
+        log.exception("OpenAI summary failed")
+        return "AI summary unavailable; showing collected headlines instead.\n\n"+latest_news(10)
+
+def status_text():
+    with db() as c:
+        n=c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+        m=c.execute("SELECT COUNT(*) FROM market_data").fetchone()[0]
+        o=c.execute("SELECT COUNT(*) FROM option_data").fetchone()[0]
+    return (f"Finandata cloud bot: RUNNING\nIST: {now():%Y-%m-%d %H:%M:%S}\n"
+            f"Market hours: {'OPEN' if market_open_now() else 'CLOSED'}\n"
+            f"Stored headlines: {n}\nMarket snapshots: {m}\nOption snapshots: {o}\n"
+            f"Upstox configured: {'Yes' if UPSTOX_TOKEN else 'No'}\n"
+            f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}")
+
+HELP = """FINANDATA V4 CLOUD BOT
+/start - Register this chat (when allow-list is empty)
+/help - Commands
+/status - Bot and database status
+/market - NIFTY + BANK NIFTY technical snapshot
+/nifty - NIFTY snapshot
+/banknifty - BANK NIFTY snapshot
+/options - NIFTY option-chain PCR/OI
+/bankoptions - BANK NIFTY option-chain PCR/OI
+/news - Latest collected headlines
+/summary - AI news summary (if OpenAI key configured)
+/confirm - News + price context
+/full - Full market, options and news report
+/vix - India VIX quote is not included in this build; configure a valid instrument key before enabling.
+"""
+
+def handle_update(update):
+    msg=update.get("message") or update.get("edited_message")
+    if not msg or "text" not in msg: return
+    chat=str(msg["chat"]["id"]); text_in=msg["text"].strip()
+    cmd=text_in.split()[0].split("@")[0].lower()
+    if cmd=="/start":
+        if not AUTHORIZED_CHAT_IDS:
+            with db() as c:
+                row = c.execute("SELECT value FROM settings WHERE key='first_chat_id'").fetchone()
+                if row is None:
+                    c.execute("INSERT INTO settings(key,value) VALUES('first_chat_id',?)", (chat,))
+                    send(chat,"This chat is now registered as the bot owner. Use /help to see commands.")
+                elif row["value"] == chat:
+                    send(chat,"Finandata bot is active. Use /help.")
+                else:
+                    send(chat,"This bot is already registered to another chat.")
+        elif authorized(chat): send(chat,"Finandata bot is active. Use /help.")
+        else: send(chat,"This bot is restricted. Ask the administrator to add your chat ID to TELEGRAM_ALLOWED_CHAT_IDS.")
+        return
+    if not authorized(chat):
+        send(chat,"Access denied. This Telegram chat ID is not allow-listed.")
+        return
+    try:
+        if cmd in ("/help","/start"): answer=HELP
+        elif cmd=="/status": answer=status_text()
+        elif cmd in ("/market","/full"): answer=market_report()
+        elif cmd=="/nifty": answer=json.dumps(analyse_symbol("NIFTY 50",NIFTY_KEY,NIFTY_FUT_KEY),indent=2,default=str)
+        elif cmd=="/banknifty": answer=json.dumps(analyse_symbol("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY),indent=2,default=str)
+        elif cmd=="/options": answer=options_report(False)
+        elif cmd=="/bankoptions": answer=options_report(True)
+        elif cmd=="/news": answer=latest_news(NEWS_LIMIT)
+        elif cmd=="/summary": answer=openai_summary()
+        elif cmd=="/confirm": answer=confirm_report()
+        elif cmd=="/vix": answer="VIX is not configured in this deployment package. Add a verified India VIX instrument key before enabling this command."
+        else: answer="Unknown command. Send /help."
+        send(chat,answer)
+    except Exception as e:
+        log.exception("Command failed: %s",cmd)
+        send(chat,f"Could not complete {cmd}: {e}")
+
+def telegram_loop():
+    offset=None
+    while not STOP.is_set():
+        try:
+            data={"timeout":20}
+            if offset is not None: data["offset"]=offset
+            updates=tg("getUpdates",data,timeout=30)
+            for u in updates:
+                offset=u["update_id"]+1
+                handle_update(u)
+        except Exception:
+            log.exception("Telegram polling error")
+            STOP.wait(5)
+
+def broadcast(message):
+    targets=set(AUTHORIZED_CHAT_IDS)
+    if not targets:
+        with db() as c:
+            row=c.execute("SELECT value FROM settings WHERE key='first_chat_id'").fetchone()
+            if row: targets.add(row["value"])
+    for chat in targets:
+        try: send(chat,message)
+        except Exception: log.exception("Telegram broadcast failed to %s",chat)
+
+def scheduler_loop():
+    last_news=last_market=last_options=None
+    sent_morning=sent_close=None
+    while not STOP.is_set():
+        n=now()
+        try:
+            if last_news is None or (n-last_news).total_seconds()>=NEWS_SECONDS:
+                collect_news(); last_news=n
+            if market_open_now():
+                if last_market is None or (n-last_market).total_seconds()>=POLL_SECONDS:
+                    rep=market_report()
+                    log.info("Market polling cycle complete")
+                    last_market=n
+                if last_options is None or (n-last_options).total_seconds()>=OPTION_SECONDS:
+                    for bank in (False,True):
+                        try: options_report(bank)
+                        except Exception: log.exception("Option chain snapshot failed")
+                    last_options=n
+            if n.weekday()<5 and n.hour==8 and n.minute>=45 and sent_morning!=n.date():
+                broadcast("FINANDATA MORNING MARKET BRIEF\n\n"+openai_summary())
+                sent_morning=n.date()
+            if n.weekday()<5 and n.hour==15 and n.minute>=35 and sent_close!=n.date():
+                broadcast("FINANDATA POST-MARKET BRIEF\n\n"+market_report()+"\n\n"+openai_summary())
+                sent_close=n.date()
+        except Exception: log.exception("Scheduler cycle failed")
+        STOP.wait(10)
+
+def main():
+    init_db()
+    log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
+    log.info("IST=%s | market polling=%ss | news=%ss | options=%ss",now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
+    if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")
+    if not AUTHORIZED_CHAT_IDS: log.warning("TELEGRAM_ALLOWED_CHAT_IDS empty; any chat that messages /start can use the bot. Set allow-list for production.")
+    t1=threading.Thread(target=telegram_loop,daemon=True)
+    t2=threading.Thread(target=scheduler_loop,daemon=True)
+    t1.start(); t2.start()
+    try:
+        while not STOP.is_set(): STOP.wait(1)
+    except KeyboardInterrupt: pass
+    finally:
+        STOP.set(); log.info("Finandata worker stopped.")
+
+if __name__=="__main__":
+    main()
