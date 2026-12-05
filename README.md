@@ -215,3 +215,9 @@ Do not put the Upstox token, Telegram token, or any other secret in GitHub, this
 - [Upstox Sandbox overview](https://upstox.com/developer/api-documentation/)
 
 This package is not certified by Upstox. API schemas, account permissions, exchange rules and lot sizes can change. Validate the complete workflow with the current Upstox documentation and your own account before enabling live orders.
+
+---
+
+## Zerodha authentication callback (V6 preparation)
+
+See [`ZERODHA_CALLBACK_SETUP.md`](ZERODHA_CALLBACK_SETUP.md) for instructions to deploy the separate `finandata-zerodha-auth` Render Web Service. This callback is an authentication bootstrap only; it does not yet place follower orders or enable copy trading.
