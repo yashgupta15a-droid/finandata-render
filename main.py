@@ -714,7 +714,10 @@ def handle_update(update):
         elif cmd=="/bankoptions": answer=options_report(True)
         elif cmd=="/news":
             collect_news()
-            news_filter = parts[1].strip().title() if len(parts) > 1 else None
+            # Parse /news arguments locally; `parts` is only initialized by
+            # selected other command branches and is undefined for /news.
+            news_parts = text_in.split(maxsplit=1)
+            news_filter = news_parts[1].strip().title() if len(news_parts) > 1 else None
             if news_filter and news_filter not in ("Positive", "Negative", "Neutral"):
                 answer = "Usage: /news [positive|negative|neutral]"
             else:
