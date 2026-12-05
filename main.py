@@ -5,6 +5,7 @@ from urllib.parse import quote
 import requests, feedparser
 import trading
 import copy_trading
+import performance
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -523,7 +524,7 @@ def confirm_iron_preview(chat, preview_id):
         audit_trade(chat,"ORDER_ERROR",{"preview_id":preview_id,"error":str(e)})
         raise
 
-HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
+HELP = """FINANDATA V7 | THREE-ACCOUNT DASHBOARD + NIFTY OPTIONS COPY ENGINE
 /start - Register this chat (when allow-list is empty)
 /help - Commands
 /status - Bot, database and live trading gate status
@@ -534,6 +535,16 @@ HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
 /options - NIFTY option-chain PCR/OI
 /bankoptions - BANK NIFTY option-chain PCR/OI
 /positions - Current positions and P&L across all three accounts (read-only)
+/dashboard - Current three-account positions plus historical realised P&L
+/performance - Historical baseline plus automatically appended daily realised P&L
+/optionspnl - Historical options/F&O net P&L
+/equitypnl - Historical equity net realised P&L (unrealised excluded)
+/monthlypnl - Monthly historical plus daily realised P&L
+/deliverypnl - Delivery equity gross trade P&L (detailed Upstox rows)
+/intradaypnl - Intraday equity gross trade P&L (detailed Upstox rows)
+/dailypnl - Latest daily realised P&L snapshot and coverage status
+/pnlstatus - Recent automatic daily P&L sync status
+/pnlimport - Instructions for importing broker XLSX reports
 /orders - Recent Upstox orders and statuses
 /cancel ORDER_ID - Request cancellation of a pending Upstox order
 /suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
@@ -559,10 +570,59 @@ Trading commands are gated by LIVE_TRADING_ENABLED=true and TRADING_MODE=live in
 Every order needs a fresh /confirm PREVIEW_ID. No unattended Iron Condor order placement. Copy trading is separately gated and defaults to PAPER mode.
 """
 
+def handle_performance_document(msg, chat):
+    """Import one broker XLSX report sent as a Telegram document; read-only."""
+    doc = msg.get("document") or {}
+    filename = str(doc.get("file_name") or "broker_report.xlsx")
+    size = int(doc.get("file_size") or 0)
+    if not filename.lower().endswith((".xlsx", ".xlsm")):
+        send(chat, "Please upload an Excel .xlsx broker P&L report.")
+        return
+    if size and size > 15 * 1024 * 1024:
+        send(chat, "File is too large. Please upload an XLSX report smaller than 15 MB.")
+        return
+    file_id = doc.get("file_id")
+    if not file_id:
+        send(chat, "Telegram document metadata is missing the file ID.")
+        return
+    try:
+        meta = tg("getFile", {"file_id": file_id})
+        file_path = meta.get("file_path")
+        if not file_path:
+            raise RuntimeError("Telegram did not return a downloadable file path.")
+        response = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}", timeout=45)
+        response.raise_for_status()
+        report = performance.import_report(DB_PATH, response.content, filename)
+        message = (
+            "HISTORICAL P&L REPORT IMPORTED\n"
+            f"Account: {report['account_name']} ({report['account_id']})\n"
+            f"Broker/segment: {report['broker']} / {report['segment']}\n"
+            f"Period: {report['period_start']} to {report['period_end']}\n"
+            f"Gross/realised P&L: ₹{float(report['gross_pnl'] or 0):,.2f}\n"
+            f"Charges: ₹{float(report['charges'] or 0):,.2f}\n"
+            f"Other adjustments: ₹{float(report['other_adjustments'] or 0):,.2f}\n"
+            f"Net realised P&L: ₹{float(report['net_pnl'] or 0):,.2f}\n"
+            "Unrealised holdings P&L is excluded from historical realised performance.\n"
+            "Use /performance after importing all six reports."
+        )
+        send(chat, message)
+    except Exception as exc:
+        log.exception("Historical P&L import failed for %s", filename)
+        send(chat, f"Could not import {filename}: {type(exc).__name__}: {exc}")
+
+
 def handle_update(update):
     msg=update.get("message") or update.get("edited_message")
-    if not msg or "text" not in msg: return
-    chat=str(msg["chat"]["id"]); text_in=msg["text"].strip()
+    if not msg: return
+    chat=str(msg["chat"]["id"])
+    if "text" not in msg:
+        if msg.get("document"):
+            if not authorized(chat):
+                send(chat,"Access denied. This Telegram chat ID is not allow-listed.")
+                return
+            handle_performance_document(msg, chat)
+        return
+    text_in=msg["text"].strip()
     cmd=text_in.split()[0].split("@")[0].lower()
     if cmd=="/start":
         if not AUTHORIZED_CHAT_IDS:
@@ -598,6 +658,16 @@ def handle_update(update):
             answer=openai_summary()
         elif cmd=="/confirmnews": answer=confirm_report()
         elif cmd=="/positions": answer=positions_report()
+        elif cmd=="/dashboard": answer=performance.performance_report(DB_PATH) + "\n\n" + positions_report()
+        elif cmd in ("/performance", "/performance8m"): answer=performance.performance_report(DB_PATH)
+        elif cmd=="/optionspnl": answer=performance.segment_report(DB_PATH, "OPTIONS")
+        elif cmd=="/equitypnl": answer=performance.segment_report(DB_PATH, "EQUITY")
+        elif cmd=="/monthlypnl": answer=performance.monthly_report(DB_PATH)
+        elif cmd=="/dailypnl": answer=performance.daily_pnl_report(DB_PATH)
+        elif cmd=="/pnlstatus": answer=performance.daily_pnl_status(DB_PATH)
+        elif cmd=="/deliverypnl": answer=performance.equity_style_report(DB_PATH, "DELIVERY")
+        elif cmd=="/intradaypnl": answer=performance.equity_style_report(DB_PATH, "INTRADAY")
+        elif cmd=="/pnlimport": answer=performance.import_instructions()
         elif cmd=="/orders": answer=orders_report()
         elif cmd=="/cancel":
             parts=text_in.split(maxsplit=1)
@@ -683,6 +753,7 @@ def broadcast(message):
 
 def scheduler_loop():
     last_news=last_market=last_options=None
+    last_daily_pnl_sync=None
     sent_morning=sent_close=sent_news_1600=sent_news_1900=None
     while not STOP.is_set():
         n=now()
@@ -714,6 +785,17 @@ def scheduler_loop():
             if n.weekday()<5 and n.hour==19 and sent_news_1900!=n.date():
                 broadcast(afterhours_news_digest("7:00 PM EVENING NEWS UPDATE"))
                 sent_news_1900=n.date()
+            # Capture broker-reported realised P&L after the cash/derivatives session.
+            # Retry every 15 minutes until 19:00 so transient broker/API failures can recover.
+            if n.weekday()<5 and (n.hour, n.minute) >= (15, 45) and n.hour < 19:
+                if last_daily_pnl_sync is None or (n-last_daily_pnl_sync).total_seconds() >= 900:
+                    try:
+                        result = performance.sync_daily_realised_pnl(DB_PATH, n.date().isoformat())
+                        log.info("Daily realised P&L sync: %s", " | ".join(result))
+                        last_daily_pnl_sync = n
+                    except Exception:
+                        log.exception("Daily realised P&L sync cycle failed")
+                        last_daily_pnl_sync = n
         except Exception:
             log.exception("Scheduler cycle failed")
         STOP.wait(10)
@@ -721,6 +803,7 @@ def scheduler_loop():
 def main():
     init_db()
     copy_trading.init_db(DB_PATH)
+    performance.init_db(DB_PATH)
     log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
     log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")

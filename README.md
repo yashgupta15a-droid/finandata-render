@@ -1,4 +1,4 @@
-# Finandata V4 — Render cloud deployment
+# Finandata V7 — Render cloud deployment
 
 This package runs a Python Telegram market-monitoring worker on Render. It is designed to run independently of your laptop/Jupyter session.
 
@@ -216,6 +216,53 @@ Do not put the Upstox token, Telegram token, or any other secret in GitHub, this
 
 This package is not certified by Upstox. API schemas, account permissions, exchange rules and lot sizes can change. Validate the complete workflow with the current Upstox documentation and your own account before enabling live orders.
 
+
+
+# V7 — Three-account historical performance dashboard
+
+V7 adds a read-only historical P&L module without replacing the existing market monitor, Iron Condor workflow, three-account positions view, or NIFTY-options copy engine.
+
+## Historical performance commands
+
+- `/dashboard` — current three-account positions followed by the latest imported historical performance report.
+- `/performance` — combined realised net P&L for the latest common imported report period.
+- `/optionspnl` — options/F&O net P&L by account and combined.
+- `/equitypnl` — equity realised net P&L by account and combined. Unrealised holdings P&L is excluded.
+- `/monthlypnl` — monthly gross trade P&L from dated Upstox realized-P&L details.
+- `/deliverypnl` — Upstox equity trade P&L classified as delivery where holding days are greater than zero.
+- `/intradaypnl` — Upstox equity trade P&L classified as intraday where holding days are zero.
+- `/pnlimport` — instructions for uploading historical broker reports.
+
+## Import the initial historical reports
+
+The performance module uses the persistent SQLite database on `/var/data`. After deploying V7, open the private Finandata Telegram chat and upload the six broker XLSX reports, one at a time. The bot reads account ID, segment and period from the workbook, validates the format, and stores only the parsed P&L summary and trade rows in SQLite; it does not retain the uploaded workbook on disk.
+
+For the supplied report set (01-Apr-2026 to 30-Nov-2026):
+
+1. Upstox Rakesh Gupta (`53CXHB`) — Equity realized P&L XLSX.
+2. Upstox Rakesh Gupta (`53CXHB`) — F&O realized P&L XLSX.
+3. Upstox Yash Gupta (`743256`) — Equity realized P&L XLSX.
+4. Upstox Yash Gupta (`743256`) — F&O realized P&L XLSX.
+5. Zerodha Manisha Gupta (`ES1839`) — Equity P&L statement XLSX.
+6. Zerodha Manisha Gupta (`ES1839`) — F&O P&L statement XLSX.
+
+The account labels can be changed with `PERF_UPSTOX_MASTER_LABEL`, `PERF_UPSTOX_FOLLOWER_LABEL`, and `PERF_ZERODHA_LABEL`. Defaults are Rakesh Gupta, Yash Gupta, and Manisha Gupta.
+
+## P&L methodology and coverage limits
+
+- Upstox `Net P&L` is taken directly from the broker report; charges are not deducted a second time.
+- Zerodha historical realised net P&L is calculated as `Realized P&L - Charges + Other Credit & Debit` from the statement summary.
+- Unrealised holdings P&L is deliberately excluded from historical realised P&L. It is not added to equity or combined net P&L.
+- Monthly Upstox trade-level values are gross P&L before charges because the uploaded reports provide charges as period totals, not per-trade/month allocations. The bot does not invent a monthly net allocation.
+- Upstox equity `Days = 0` is classified as intraday; `Days > 0` as delivery. These style reports are gross before period-level charges.
+- The supplied Zerodha P&L statements contain period summaries and holdings/instrument summaries, not dated trade rows. Therefore the current Zerodha import contributes to period-level account/segment net P&L but not monthly or delivery/intraday splits. To include Manisha's detailed monthly/style results, upload a dated Zerodha tradebook/contract-note export in a supported format in a future import extension.
+- The supplied report period is 01-Apr-2026 to 30-Nov-2026 (eight months). The dashboard displays the report's actual dates and does not relabel it as six months.
+- Duplicate re-uploads replace the same account/segment/report-period record; reports from other periods remain separate.
+
+## Upload security
+
+Only Telegram chats authorized by `TELEGRAM_ALLOWED_CHAT_IDS` (or the existing first-chat owner registration when no allow-list is configured) can import reports. XLSX uploads are limited to 15 MB. Files are parsed in memory and not written to the worker filesystem. Do not upload API tokens, passwords, OTPs, or unrelated personal documents.
+
 ---
 
 # V6 — Three-account NIFTY options copy engine
@@ -300,3 +347,7 @@ The `zerodha_callback.py` file and `ZERODHA_CALLBACK_SETUP.md` are included for 
 - `FOLLOWER_UPSTOX_ACCESS_TOKEN` must be a separate token for Upstox Account 2. Do not reuse Account 1's token.
 - `ZERODHA_API_KEY` and `ZERODHA_ACCESS_TOKEN` must belong to Zerodha Account 3.
 - Keep `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false`. A successful `/copytest` confirms read-only API access only; it does not validate order placement, static-IP whitelisting, contract mapping or live execution.
+
+
+### Daily realised P&L capture
+The worker automatically attempts a read-only daily realised P&L sync after 15:45 IST on weekdays, retrying every 15 minutes until 19:00. Use `/dailypnl` for the latest daily snapshot and `/pnlstatus` for capture health. Upstox EQ/FO records include charges from the Upstox P&L APIs. Zerodha uses broker-reported realised position values only; Kite Connect does not expose its full historical back-office P&L/charges, and delivery equity may require a daily Console report upload. Unrealised P&L is excluded.
