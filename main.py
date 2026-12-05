@@ -3,6 +3,7 @@ from datetime import datetime, date, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 import requests, feedparser
+from bs4 import BeautifulSoup
 import trading
 import copy_trading
 import performance
@@ -72,6 +73,13 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, published TEXT, category TEXT,
             title TEXT UNIQUE, link TEXT, source TEXT, score INTEGER DEFAULT 0,
             collected_at TEXT)""")
+        # Backward-compatible columns for article-aware news presentation.
+        news_columns = {row[1] for row in c.execute("PRAGMA table_info(news)").fetchall()}
+        for column, definition in (("summary", "TEXT"), ("sentiment_label", "TEXT"),
+                                   ("resolved_url", "TEXT"), ("article_status", "TEXT"),
+                                   ("rss_summary", "TEXT")):
+            if column not in news_columns:
+                c.execute(f"ALTER TABLE news ADD COLUMN {column} {definition}")
         c.execute("""CREATE TABLE IF NOT EXISTS market_data(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, payload TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS option_data(
@@ -318,62 +326,130 @@ def sentiment(title):
     t = title.lower()
     return sum(w in t for w in POS) - sum(w in t for w in NEG)
 
+
+def clean_source_name(value, url=""):
+    """Return a publication name, never a Google News tracking URL."""
+    name = str(value or "").strip()
+    if name and name.lower() not in ("google news", "google"):
+        return name
+    from urllib.parse import urlparse
+    host = urlparse(url or "").netloc.lower().removeprefix("www.")
+    return host or "News source unavailable"
+
+
+def extract_article_content(url):
+    """Follow RSS redirects and extract article text conservatively."""
+    if not url:
+        return "", ""
+    try:
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; FinandataNewsBot/1.0)"},
+                                timeout=12, allow_redirects=True)
+        response.raise_for_status()
+        if "html" not in response.headers.get("Content-Type", "").lower() and not response.text.lstrip().lower().startswith(("<!doctype", "<html")):
+            return "", response.url
+        soup = BeautifulSoup(response.text, "html.parser")
+        for node in soup(["script", "style", "nav", "footer", "header", "aside", "form", "noscript"]):
+            node.decompose()
+        article = soup.find("article") or soup.find("main") or soup.body or soup
+        paragraphs = [x.get_text(" ", strip=True) for x in article.find_all(["p", "h1", "h2"])]
+        return "\n".join(x for x in paragraphs if len(x) > 45)[:12000], response.url
+    except Exception as exc:
+        log.info("Article extraction unavailable (%s): %s", type(exc).__name__, str(url)[:180])
+        return "", url
+
+
+def summarise_news_row(row):
+    """Cache a concise summary; label article-only vs RSS fallback clearly."""
+    if row["summary"]:
+        return row["summary"], row["sentiment_label"] or ""
+    article_text, resolved_url = extract_article_content(row["link"])
+    has_full_text = len(article_text) >= 500
+    basis = "Full article text extracted" if has_full_text else "Full article unavailable; RSS headline/snippet only"
+    source_text = article_text if has_full_text else (row["rss_summary"] or row["title"] or "")
+    label = "Positive" if row["score"] > 0 else "Negative" if row["score"] < 0 else "Neutral"
+    summary = ""
+    if OPENAI_API_KEY and source_text:
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key=OPENAI_API_KEY)
+            resp = client.responses.create(model=OPENAI_MODEL, input=(
+                "You are a financial news editor. Based ONLY on the supplied text, provide a factual "
+                "two-sentence summary (max 55 words) and classify likely market tone as Positive, Negative, "
+                "or Neutral. No trading advice. Return exactly: SENTIMENT: <label>\nSUMMARY: <summary>\nREASON: <brief relevance>\n\n"
+                f"Headline: {row['title']}\nSource: {row['source']}\nArticle text:\n{source_text[:10000]}"))
+            answer = resp.output_text.strip()
+            m = re.search(r"(?im)^SENTIMENT:\s*(Positive|Negative|Neutral)\s*$", answer)
+            if m: label = m.group(1).title()
+            m = re.search(r"(?im)^SUMMARY:\s*(.+?)(?=^\s*REASON:|\Z)", answer, re.S)
+            summary = " ".join(m.group(1).split()) if m else answer[:500]
+        except Exception:
+            log.exception("AI article summary failed for news id=%s", row["id"])
+    if not summary:
+        excerpt = BeautifulSoup(str(source_text), "html.parser").get_text(" ", strip=True)
+        summary = " ".join(excerpt.split())[:420] if excerpt else "Article text could not be retrieved; headline-only context, with no additional details inferred."
+    with db() as c:
+        c.execute("UPDATE news SET summary=?, sentiment_label=?, resolved_url=?, article_status=? WHERE id=?",
+                  (summary, label, resolved_url, basis, row["id"]))
+    return summary, label
+
+
 def collect_news():
-    inserted = 0
-    fetched = 0
+    inserted = fetched = 0
     for category, url in NEWS_FEEDS.items():
         try:
             response = None
             for attempt in range(3):
                 try:
-                    response = requests.get(
-                        url,
-                        headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"},
-                        timeout=15,
-                    )
+                    response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"}, timeout=15)
                     response.raise_for_status()
                     break
                 except requests.RequestException:
-                    if attempt == 2:
-                        raise
+                    if attempt == 2: raise
                     time.sleep(1.5 * (2 ** attempt))
             feed = feedparser.parse(response.content)
             if getattr(feed, "bozo", False):
                 log.warning("RSS feed parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
             entries = getattr(feed, "entries", [])
             fetched += len(entries)
-            if not entries:
-                log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
+            if not entries: log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
             for item in entries[:NEWS_LIMIT]:
                 title = item.get("title", "").strip()
-                if not title:
-                    continue
-                score = sentiment(title)
+                if not title: continue
+                link = item.get("link", "").strip()
                 source_obj = item.get("source", {})
-                source_name = source_obj.get("title", "Google News") if isinstance(source_obj, dict) else "Google News"
+                raw_source = source_obj.get("title", "") if isinstance(source_obj, dict) else ""
+                source_name = clean_source_name(raw_source, link)
+                excerpt = BeautifulSoup(str(item.get("summary", "")), "html.parser").get_text(" ", strip=True)
                 with db() as c:
-                    cur = c.execute(
-                        """INSERT OR IGNORE INTO news
-                        (published,category,title,link,source,score,collected_at)
-                        VALUES(?,?,?,?,?,?,?)""",
-                        (item.get("published", ""), category, title, item.get("link", ""),
-                         source_name, score, now().isoformat()),
-                    )
+                    cur = c.execute("""INSERT OR IGNORE INTO news
+                        (published,category,title,link,source,score,collected_at,rss_summary)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        (item.get("published", ""), category, title, link, source_name,
+                         sentiment(title), now().isoformat(), excerpt))
                     inserted += cur.rowcount
         except Exception:
             log.exception("News feed failed: %s", category)
     log.info("News collection complete; fetched=%s entries; inserted=%s new headlines", fetched, inserted)
     return inserted
 
-def latest_news(limit=10):
+
+def latest_news(limit=10, cluster=None):
     with db() as c:
-        rows = c.execute("SELECT * FROM news ORDER BY id DESC LIMIT ?",(limit,)).fetchall()
+        rows = c.execute("SELECT * FROM news ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     if not rows: return "No news collected yet."
-    lines=[]
-    for x in rows:
-        mood = "Positive" if x["score"]>0 else "Negative" if x["score"]<0 else "Neutral"
-        lines.append(f"• [{mood}] {x['title']}\n{x['link']}")
-    return "\n\n".join(lines)
+    grouped = {"Positive": [], "Negative": [], "Neutral": []}
+    for row in rows:
+        summary, label = summarise_news_row(row)
+        if label not in grouped:
+            label = "Positive" if row["score"] > 0 else "Negative" if row["score"] < 0 else "Neutral"
+        if cluster and label.lower() != cluster.lower(): continue
+        source = clean_source_name(row["source"], row["resolved_url"] or row["link"])
+        basis = row["article_status"] or "Summary basis not recorded"
+        grouped[label].append(f"• {row['title']}\n  Summary: {summary}\n  Source: {source}\n  Basis: {basis}")
+    sections = []
+    for label, heading in (("Positive", "🟢 POSITIVE"), ("Negative", "🔴 NEGATIVE"), ("Neutral", "⚪ NEUTRAL")):
+        if grouped[label]: sections.append(heading + "\n" + "\n\n".join(grouped[label]))
+    return "FINANDATA | MARKET NEWS\n" + "\n\n".join(sections) if sections else "No headlines found for this sentiment cluster."
 
 def market_report():
     out=[]
@@ -405,22 +481,8 @@ def confirm_report():
     return "NEWS + PRICE CHECK (descriptive, not a trade signal)\n\n" + market + "\n\nLATEST HEADLINES\n" + news
 
 def openai_summary():
-    headlines = latest_news(20)
-    if headlines == "No news collected yet.":
-        return ("No Indian market headlines are currently stored. The bot has attempted to refresh its RSS feeds. "
-                "Check Render Logs for messages beginning 'News feed failed' or 'RSS feed returned zero entries'.")
-    if not OPENAI_API_KEY:
-        return "OPENAI_API_KEY is not configured. Showing collected headlines instead.\\n\\n" + latest_news(10)
-    try:
-        from openai import OpenAI
-        client=OpenAI(api_key=OPENAI_API_KEY)
-        headlines=latest_news(20)
-        resp=client.responses.create(model=OPENAI_MODEL,
-            input="Summarise these Indian market headlines for a market-monitoring desk. Separate facts from interpretation. Do not make trade recommendations. Include source links where present.\n\n"+headlines)
-        return resp.output_text
-    except Exception as e:
-        log.exception("OpenAI summary failed")
-        return "AI summary unavailable; showing collected headlines instead.\n\n"+latest_news(10)
+    return latest_news(NEWS_LIMIT)
+
 
 def afterhours_news_digest(label="EVENING MARKET NEWS"):
     collect_news()
@@ -560,7 +622,7 @@ HELP = """FINANDATA V7 | THREE-ACCOUNT DASHBOARD + NIFTY OPTIONS COPY ENGINE
 /copytest - Read-only API authentication/profile/order-book checks; no orders placed
 /copykill - Stop copy monitoring and cancel pending follower orders (not positions)
 /copyunkill - Remove copy kill switch
-/news - Latest collected headlines
+/news [positive|negative|neutral] - Clustered news with article summaries
 /summary - AI news summary (if OpenAI key configured)
 /confirmnews - News + price context
 /full - Full market, options and news report
@@ -652,7 +714,11 @@ def handle_update(update):
         elif cmd=="/bankoptions": answer=options_report(True)
         elif cmd=="/news":
             collect_news()
-            answer=latest_news(NEWS_LIMIT)
+            news_filter = parts[1].strip().title() if len(parts) > 1 else None
+            if news_filter and news_filter not in ("Positive", "Negative", "Neutral"):
+                answer = "Usage: /news [positive|negative|neutral]"
+            else:
+                answer = latest_news(NEWS_LIMIT, news_filter)
         elif cmd=="/summary":
             collect_news()
             answer=openai_summary()

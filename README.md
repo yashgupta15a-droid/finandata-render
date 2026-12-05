@@ -351,3 +351,13 @@ The `zerodha_callback.py` file and `ZERODHA_CALLBACK_SETUP.md` are included for 
 
 ### Daily realised P&L capture
 The worker automatically attempts a read-only daily realised P&L sync after 15:45 IST on weekdays, retrying every 15 minutes until 19:00. Use `/dailypnl` for the latest daily snapshot and `/pnlstatus` for capture health. Upstox EQ/FO records include charges from the Upstox P&L APIs. Zerodha uses broker-reported realised position values only; Kite Connect does not expose its full historical back-office P&L/charges, and delivery equity may require a daily Console report upload. Unrealised P&L is excluded.
+
+## News presentation update
+
+- `/news` now groups the latest items into Positive, Negative and Neutral sections.
+- `/news positive`, `/news negative`, and `/news neutral` show one sentiment cluster.
+- Google News redirect URLs are not printed in Telegram. The report shows a publication/source label only.
+- The worker follows each RSS link and attempts to extract article text. If `OPENAI_API_KEY` is configured, it generates a concise article-based summary and sentiment label; summaries are cached in SQLite to avoid repeating the same request.
+- If an article cannot be accessed, the bot falls back to the RSS excerpt or headline and labels the basis as such. It does not invent missing article details.
+- Sentiment is editorial classification, not a forecast or trading signal. Check the original publication independently before acting on market-sensitive news.
+- Existing databases are upgraded automatically when the worker starts; existing market, trading, copy-trading and P&L tables are retained.
