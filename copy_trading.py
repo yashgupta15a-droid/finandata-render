@@ -647,6 +647,119 @@ def stream_loop(db_path, notify, stop_event):
 
 
 
+def _position_rows(value):
+    """Normalize broker position payloads into a list of dictionaries."""
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, dict)]
+    if isinstance(value, dict):
+        for key in ("net", "positions", "data"):
+            candidate = value.get(key)
+            if isinstance(candidate, list):
+                return [x for x in candidate if isinstance(x, dict)]
+    return []
+
+
+def _fmt_num(value, decimals=2):
+    try:
+        return f"{float(value or 0):,.{decimals}f}"
+    except (TypeError, ValueError):
+        return str(value if value is not None else "-")
+
+
+def _account_positions_upstox(token):
+    data = _upstox_request("GET", "/v2/portfolio/short-term-positions", token)
+    return _position_rows(data)
+
+
+def _account_positions_zerodha():
+    data = _kite_request("GET", "/portfolio/positions")
+    # Kite returns {net: [...], day: [...]}; net represents current carried positions.
+    if isinstance(data, dict):
+        return _position_rows(data.get("net", []))
+    return _position_rows(data)
+
+
+def all_accounts_positions_report():
+    """Read-only consolidated positions for master Upstox and both followers."""
+    accounts = [
+        ("UPSTOX MASTER", MASTER_TOKEN,
+         os.getenv("MASTER_UPSTOX_LABEL", "Rakesh Gupta")),
+        ("UPSTOX FOLLOWER", UPSTOX_FOLLOWER_TOKEN,
+         os.getenv("FOLLOWER_UPSTOX_LABEL", "Yash Gupta")),
+    ]
+    lines = ["FINANDATA | CURRENT POSITIONS (READ-ONLY)",
+             f"Updated: {datetime.now(IST):%d-%b-%Y %I:%M:%S %p IST}"]
+    grand_pnl = 0.0
+    pnl_accounts = 0
+
+    for role, token, label in accounts:
+        lines.append(f"\n{role} | {label}")
+        if not token:
+            lines.append("Status: NOT CONFIGURED")
+            continue
+        try:
+            rows = _account_positions_upstox(token)
+            open_rows = [r for r in rows if float(r.get("quantity", r.get("net_quantity", 0)) or 0) != 0]
+            if not open_rows:
+                lines.append("No open positions")
+                # A successful empty response is distinct from a connection failure.
+                continue
+            account_pnl = 0.0
+            has_pnl = False
+            for r in open_rows:
+                symbol = (r.get("trading_symbol") or r.get("tradingsymbol") or
+                          r.get("instrument_token") or r.get("instrument_key") or "Unknown")
+                qty = r.get("quantity", r.get("net_quantity", 0))
+                avg = r.get("average_price", r.get("buy_price", 0))
+                ltp = r.get("last_price", r.get("ltp", 0))
+                pnl = r.get("pnl")
+                if pnl is None:
+                    unreal = float(r.get("unrealised", r.get("unrealised_profit", 0)) or 0)
+                    realised = float(r.get("realised", r.get("realised_profit", 0)) or 0)
+                    pnl = unreal + realised
+                account_pnl += float(pnl or 0)
+                has_pnl = True
+                lines.append(f"{symbol} | Qty {qty} | Avg ₹{_fmt_num(avg)} | LTP ₹{_fmt_num(ltp)} | P&L ₹{_fmt_num(pnl)}")
+            if has_pnl:
+                grand_pnl += account_pnl
+                pnl_accounts += 1
+                lines.append(f"Account P&L: ₹{_fmt_num(account_pnl)}")
+        except Exception as exc:
+            LOG.exception("Positions fetch failed for %s", role)
+            lines.append(f"Status: ERROR - {type(exc).__name__}: {exc}")
+
+    lines.append("\nZERODHA FOLLOWER | " + os.getenv("ZERODHA_FOLLOWER_LABEL", "Manisha Gupta"))
+    if not KITE_API_KEY or not KITE_ACCESS_TOKEN:
+        lines.append("Status: NOT CONFIGURED")
+    else:
+        try:
+            rows = _account_positions_zerodha()
+            open_rows = [r for r in rows if float(r.get("quantity", 0) or 0) != 0]
+            if not open_rows:
+                lines.append("No open positions")
+            else:
+                account_pnl = 0.0
+                for r in open_rows:
+                    symbol = r.get("tradingsymbol") or r.get("trading_symbol") or r.get("instrument_token") or "Unknown"
+                    qty = r.get("quantity", 0)
+                    avg = r.get("average_price", 0)
+                    ltp = r.get("last_price", 0)
+                    pnl = r.get("pnl", 0) or 0
+                    account_pnl += float(pnl)
+                    lines.append(f"{symbol} | Qty {qty} | Avg ₹{_fmt_num(avg)} | LTP ₹{_fmt_num(ltp)} | P&L ₹{_fmt_num(pnl)}")
+                lines.append(f"Account P&L: ₹{_fmt_num(account_pnl)}")
+                grand_pnl += account_pnl
+                pnl_accounts += 1
+        except Exception as exc:
+            LOG.exception("Positions fetch failed for Zerodha")
+            lines.append(f"Status: ERROR - {type(exc).__name__}: {exc}")
+
+    if pnl_accounts:
+        lines.append(f"\nCombined reported P&L (successful accounts): ₹{_fmt_num(grand_pnl)}")
+    lines.append("\nRead-only report. No orders were placed, modified, or cancelled.")
+    return "\n".join(lines)
+
+
 def test_connections(db_path):
     """Read-only broker checks. Never places, modifies, or cancels an order."""
     results = []

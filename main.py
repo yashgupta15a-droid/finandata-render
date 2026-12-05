@@ -450,22 +450,8 @@ def audit_trade(chat, action, details):
                   (now().isoformat(), str(chat), action, json.dumps(details, default=str)))
 
 def positions_report():
-    rows=trading.positions()
-    if not rows: return "UPSTOX POSITIONS\nNo open positions returned."
-    lines=["UPSTOX POSITIONS | live account data"]
-    total=0.0
-    for p in rows:
-        sym=p.get("trading_symbol") or p.get("instrument_token") or p.get("instrument_key") or "Unknown"
-        qty=p.get("quantity",0)
-        ltp=p.get("last_price",p.get("ltp",0)) or 0
-        avg=p.get("average_price",0) or 0
-        unrealised=p.get("unrealised",0) or 0
-        realised=p.get("realised",0) or 0
-        pnl=p.get("pnl",float(unrealised)+float(realised)) or 0
-        total+=float(pnl or 0)
-        lines.append(f"{sym} | Qty {qty} | Avg ₹{float(avg):,.2f} | LTP ₹{float(ltp):,.2f} | Unrealised ₹{float(unrealised):,.2f} | Realised ₹{float(realised):,.2f}")
-    lines.append(f"\nReported P&L total: ₹{total:,.2f}")
-    return "\n".join(lines)
+    # Consolidated, read-only report across Upstox master, Upstox follower and Zerodha follower.
+    return copy_trading.all_accounts_positions_report()
 
 def orders_report():
     rows=trading.orders()
@@ -547,7 +533,7 @@ HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
 /banknifty - BANK NIFTY snapshot
 /options - NIFTY option-chain PCR/OI
 /bankoptions - BANK NIFTY option-chain PCR/OI
-/positions - Live Upstox positions and reported P&L
+/positions - Current positions and P&L across all three accounts (read-only)
 /orders - Recent Upstox orders and statuses
 /cancel ORDER_ID - Request cancellation of a pending Upstox order
 /suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
