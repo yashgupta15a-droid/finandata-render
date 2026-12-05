@@ -113,13 +113,40 @@ def up_get(path, params=None):
     return j.get("data", j)
 
 def fetch_candles(key, interval=5):
+    """
+    Prefer today's intraday candles. If the intraday endpoint returns no
+    candles (common after the session / on a non-trading day), request
+    recent historical candles so commands can still analyse the latest
+    available trading session.
+    """
     if not key:
         return []
-    path = f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/{interval}"
-    data = up_get(path)
+    encoded_key = quote(key, safe="")
+    intraday_path = f"/v3/historical-candle/intraday/{encoded_key}/minutes/{interval}"
+    data = up_get(intraday_path)
     candles = data.get("candles", []) if isinstance(data, dict) else []
-    # Upstox V3: [timestamp, open, high, low, close, volume, oi]
-    return candles
+    if candles:
+        log.info("Fetched %s intraday candles for %s", len(candles), key)
+        return candles
+
+    # Historical V3 minutes supports recent date ranges; use the last 7
+    # calendar days to include the most recent session across weekends/holidays.
+    end_date = now().date()
+    start_date = end_date - timedelta(days=7)
+    historical_path = (
+        f"/v3/historical-candle/{encoded_key}/minutes/{interval}/"
+        f"{end_date.isoformat()}/{start_date.isoformat()}"
+    )
+    log.warning("Intraday endpoint returned no candles for %s; trying recent historical candles", key)
+    historical_data = up_get(historical_path)
+    historical_candles = historical_data.get("candles", []) if isinstance(historical_data, dict) else []
+    if historical_candles:
+        log.info("Fetched %s historical candles for %s from %s to %s",
+                 len(historical_candles), key, start_date, end_date)
+        return historical_candles
+
+    log.error("No intraday or recent historical candles returned for instrument key %s", key)
+    return []
 
 
 def fetch_daily_candles(key, lookback_days=60):
@@ -197,7 +224,16 @@ def ema(values, period):
 def analyse_symbol(symbol, key, fut_key=""):
     candles = fetch_candles(key, 5)
     if not candles:
-        return {"symbol":symbol, "error":"No candle data returned. Check instrument key/API permissions."}
+        return {
+            "symbol": symbol,
+            "error": (
+                "Upstox returned no 5-minute candles from either the intraday endpoint "
+                "or the recent historical endpoint. Check NIFTY_INSTRUMENT_KEY in Render "
+                "(expected NSE_INDEX|Nifty 50), verify the access token is active and has "
+                "market-data/historical-candle access, and inspect Render Logs for the "
+                "Upstox HTTP/API response. No price levels have been guessed."
+            )
+        }
     candles = list(reversed(candles))
     closes = [float(x[4]) for x in candles]
     last = candles[-1]
