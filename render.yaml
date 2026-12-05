@@ -70,3 +70,30 @@ services:
         value: "20"
       - key: MAX_OPTION_SPREAD_PCT
         value: "0.20"
+
+      - key: MASTER_UPSTOX_ACCESS_TOKEN
+        sync: false
+      - key: FOLLOWER_UPSTOX_ACCESS_TOKEN
+        sync: false
+      - key: ZERODHA_API_KEY
+        sync: false
+      - key: ZERODHA_ACCESS_TOKEN
+        sync: false
+      - key: COPY_MODE
+        value: "paper"
+      - key: COPY_LIVE_ENABLED
+        value: "false"
+      - key: ZERODHA_STATIC_IP_CONFIRMED
+        value: "false"
+      - key: COPY_UPSTOX_PRODUCT
+        value: "D"
+      - key: COPY_ZERODHA_PRODUCT
+        value: "NRML"
+      - key: COPY_UPSTOX_ORDER_URL
+        value: "https://api-hft.upstox.com"
+      - key: COPY_REQUEST_TIMEOUT
+        value: "15"
+      - key: COPY_MAX_LOTS
+        value: "1"
+      - key: COPY_ALLOW_MARKET
+        value: "false"

@@ -218,6 +218,85 @@ This package is not certified by Upstox. API schemas, account permissions, excha
 
 ---
 
-## Zerodha authentication callback (V6 preparation)
+# V6 — Three-account NIFTY options copy engine
 
-See [`ZERODHA_CALLBACK_SETUP.md`](ZERODHA_CALLBACK_SETUP.md) for instructions to deploy the separate `finandata-zerodha-auth` Render Web Service. This callback is an authentication bootstrap only; it does not yet place follower orders or enable copy trading.
+V6 adds a separate copy-trading subsystem while preserving the existing V5 market/news and Iron Condor features.
+
+## Account roles
+
+- **Master:** Upstox Account 1. Orders are detected from the Upstox Portfolio Stream Feed, including orders placed through the Upstox app/web.
+- **Follower 1:** Upstox Account 2, using its own access token.
+- **Follower 2:** Zerodha Account 3, using its own Kite Connect API key and daily access token.
+- **Scope:** NIFTY options only. Other symbols, BANKNIFTY, equities, futures and unsupported varieties are ignored/rejected.
+
+## Telegram commands
+
+- `/copyon` — connect to the Upstox master order stream.
+- `/copyoff` — stop monitoring; does not cancel orders or close positions.
+- `/copyqty MASTER_ORDER_ID UPSTOX_QTY ZERODHA_QTY` — manually set each follower quantity. Use `0` to skip one follower.
+- `/copyresize MASTER_ORDER_ID UPSTOX_QTY ZERODHA_QTY` — after a master quantity change, manually set new total quantities for still-pending follower orders. Use `0` to request cancellation of a follower's pending remainder.
+- `/copystatus` — show monitor, gate, credentials-present flags and mapping counts.
+- `/copyorders` — show captured master orders and follower mappings.
+- `/copytest` — read-only broker profile/order-book connectivity checks; it never places, modifies or cancels orders.
+- `/copykill` — stop monitoring and request cancellation of mapped pending follower orders. It does not close filled positions.
+- `/copyunkill` — clear the copy kill switch; monitoring remains off until `/copyon`.
+
+The bot prompts for quantities when it detects a new eligible master order. It does not assume a multiplier. A quantity update on the master does not infer follower quantities; it prompts for `/copyresize`. If the master order is already filled before you enter follower quantities, the follower order is necessarily delayed and may execute at a different price. Live MARKET copies are blocked by default.
+
+## Environment variables
+
+Configure in the Render **Background Worker** environment. Do not put credentials in GitHub.
+
+- `MASTER_UPSTOX_ACCESS_TOKEN` — Upstox Account 1 token. If blank, `UPSTOX_ACCESS_TOKEN` is used.
+- `FOLLOWER_UPSTOX_ACCESS_TOKEN` — separate Upstox Account 2 token.
+- `ZERODHA_API_KEY` — Zerodha Account 3 Kite Connect API key.
+- `ZERODHA_ACCESS_TOKEN` — Zerodha daily access token.
+- `COPY_MODE=paper` — default; creates simulated follower mappings only.
+- `COPY_LIVE_ENABLED=false` — default; hard live-order gate.
+- `ZERODHA_STATIC_IP_CONFIRMED=false` — must remain false until the exact dedicated Render outbound IP has been whitelisted in Zerodha.
+- `COPY_UPSTOX_PRODUCT=D` and `COPY_ZERODHA_PRODUCT=NRML` — default product mapping; review against your account and intended holding period.
+
+## Required deployment dependencies and infrastructure
+
+`websocket-client` is added to requirements for the Upstox master portfolio stream. Keep the existing Render Background Worker and its persistent disk. The copy engine stores order snapshots, mappings, and event audit records in the existing SQLite database at `DB_PATH`.
+
+Zerodha requires a registered static IP for Kite API order placement. Render shared outbound IP ranges are not the same as a dedicated static outbound IP. Render's current dedicated outbound IP feature requires a Pro workspace or higher and is an additional $100/month per IP set (each set contains three IPs). Alternatively, host the worker behind another broker-acceptable static egress IP. Register the exact egress IP in Zerodha's developer settings, then set `ZERODHA_STATIC_IP_CONFIRMED=true` only after verifying the route.
+
+The Zerodha Personal API plan is sufficient for REST order placement and portfolio/order-book reads; this engine does not depend on Zerodha market-data WebSockets. It uses the Upstox master order stream and REST order-book reconciliation for followers.
+
+## Safety and known limitations
+
+- Copy engine starts in PAPER mode and live execution is disabled by default.
+- Live copy execution additionally requires `COPY_MODE=live`, `COPY_LIVE_ENABLED=true`, all required follower credentials, and `ZERODHA_STATIC_IP_CONFIRMED=true` when Zerodha quantity is nonzero.
+- Access tokens are broker-issued, expire, and must be refreshed according to each broker's session rules. This package does not automate broker login or token renewal.
+- Upstox master event symbol must be parseable as a NIFTY option. Zerodha contract mapping uses the daily NFO instruments dump and fails closed if expiry/strike/type do not resolve to exactly one contract.
+- The master order's price/type/validity changes are sent to pending follower orders. Master quantity changes require manual follower quantities via `/copyresize`.
+- Master cancellation/rejection requests cancellation only for pending follower orders. Filled follower quantities remain positions; the engine does not automatically reverse or close them.
+- Live copying is restricted to regular NSE market hours; AMO master orders are rejected in this release.
+- A broker timeout after order submission is marked uncertain and is not retried automatically, to avoid duplicate orders. Verify both broker order books manually.
+- Copy orders are independent broker orders. Fill prices, partial fills, rejects, RMS/margin checks, and exchange outcomes can differ across accounts.
+- The current engine does not implement automatic exits, stop-loss creation, position netting, expiry handling, or guaranteed recovery from a prolonged network outage. Reconcile all three broker accounts manually before live use.
+- This is an account-owner tool, not a multi-client copy-trading service. Confirm applicable broker/API permissions and SEBI/exchange requirements before enabling live automation.
+
+## Safe rollout
+
+1. Deploy V6 with `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false`.
+2. Confirm `/copystatus` reports live gate OFF. Run `/copytest` to check read-only API access; it does not place, modify or cancel orders.
+3. Start `/copyon` during market hours and place a small NIFTY option order in the master account only when ready to test monitoring.
+4. Enter paper quantities with `/copyqty`; verify the mappings and event history.
+5. Test master price changes, quantity changes (`/copyresize`), cancellations, rejected orders, duplicate stream events, and reconnects in paper mode.
+6. Do not turn on live routing until broker access, static IP, product mapping, lot-size mapping, risk limits, and regulatory/broker permissions have been independently verified.
+
+**No live order testing was performed while building this package.**
+
+
+## Zerodha authentication callback service
+
+The `zerodha_callback.py` file and `ZERODHA_CALLBACK_SETUP.md` are included for the separate Render Web Service named `finandata-zerodha-auth`. Deploy that service separately using its own start command from the setup guide. The main Background Worker continues to run `python -u main.py`; do not change its service type. After generating a daily Zerodha access token, add `ZERODHA_API_KEY` and `ZERODHA_ACCESS_TOKEN` to the main worker Environment as well. The worker does not need the API secret to call Kite endpoints; keep the API secret only in the authentication service.
+
+## Important account configuration still required
+
+- `MASTER_UPSTOX_ACCESS_TOKEN` (or the existing `UPSTOX_ACCESS_TOKEN`) must belong to Upstox Account 1.
+- `FOLLOWER_UPSTOX_ACCESS_TOKEN` must be a separate token for Upstox Account 2. Do not reuse Account 1's token.
+- `ZERODHA_API_KEY` and `ZERODHA_ACCESS_TOKEN` must belong to Zerodha Account 3.
+- Keep `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false`. A successful `/copytest` confirms read-only API access only; it does not validate order placement, static-IP whitelisting, contract mapping or live execution.

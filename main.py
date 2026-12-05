@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import quote
 import requests, feedparser
 import trading
+import copy_trading
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -321,12 +322,20 @@ def collect_news():
     fetched = 0
     for category, url in NEWS_FEEDS.items():
         try:
-            response = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"},
-                timeout=25,
-            )
-            response.raise_for_status()
+            response = None
+            for attempt in range(3):
+                try:
+                    response = requests.get(
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"},
+                        timeout=15,
+                    )
+                    response.raise_for_status()
+                    break
+                except requests.RequestException:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1.5 * (2 ** attempt))
             feed = feedparser.parse(response.content)
             if getattr(feed, "bozo", False):
                 log.warning("RSS feed parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
@@ -427,7 +436,8 @@ def status_text():
             f"Upstox configured: {'Yes' if UPSTOX_TOKEN else 'No'}\n"
             f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}\n"
             f"Live order gate: {'ENABLED' if trading.LIVE_ENABLED and trading.MODE == 'live' else 'DISABLED'}\n"
-            f"Trading kill switch: {'ON' if trading_killed() else 'OFF'}")
+            f"Trading kill switch: {'ON' if trading_killed() else 'OFF'}\n"
+            + copy_trading.status_text(DB_PATH))
 
 def trading_killed():
     with db() as c:
@@ -543,7 +553,16 @@ HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
 /suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
 /confirm PREVIEW_ID - Submit the exact unexpired preview (four LIMIT legs; wings first)
 /kill - Disable new trade submissions immediately
-/unkill - Remove kill switch (authorized owner only)
+/unkill - Remove Iron Condor kill switch (authorized owner only)
+/copyon - Start Upstox master NIFTY-options order monitoring
+/copyoff - Stop new copy monitoring
+/copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY - Set follower quantities
+/copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY - Resize pending follower orders after master quantity change
+/copystatus - Copy engine status
+/copyorders - Master/follower order mappings
+/copytest - Read-only API authentication/profile/order-book checks; no orders placed
+/copykill - Stop copy monitoring and cancel pending follower orders (not positions)
+/copyunkill - Remove copy kill switch
 /news - Latest collected headlines
 /summary - AI news summary (if OpenAI key configured)
 /confirmnews - News + price context
@@ -551,7 +570,7 @@ HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
 /vix - India VIX quote is not included in this build.
 
 Trading commands are gated by LIVE_TRADING_ENABLED=true and TRADING_MODE=live in Render.
-Every order needs a fresh /confirm PREVIEW_ID. No unattended/automatic order placement.
+Every order needs a fresh /confirm PREVIEW_ID. No unattended Iron Condor order placement. Copy trading is separately gated and defaults to PAPER mode.
 """
 
 def handle_update(update):
@@ -614,6 +633,37 @@ def handle_update(update):
             with db() as c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('trading_kill_switch','0')")
             audit_trade(chat,"KILL_SWITCH_OFF",{})
             answer="Trading kill switch is OFF. Live order gate and risk checks still apply."
+        elif cmd=="/copyon":
+            if not copy_trading.MASTER_TOKEN:
+                raise RuntimeError("MASTER_UPSTOX_ACCESS_TOKEN (or UPSTOX_ACCESS_TOKEN) is not configured in Render.")
+            if copy_trading._setting(DB_PATH,"copy_kill","0")=="1":
+                raise RuntimeError("Copy kill switch is ON. Use /copyunkill after review.")
+            copy_trading.set_monitor(DB_PATH,True)
+            answer="Copy monitoring requested. The Upstox master order stream will connect. Live copy execution remains separately gated."
+        elif cmd=="/copyoff":
+            copy_trading.set_monitor(DB_PATH,False)
+            answer="Copy monitoring stopped. Existing follower orders and positions are not cancelled or closed."
+        elif cmd=="/copyqty":
+            if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
+                raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
+            parts=text_in.split(maxsplit=1)
+            if len(parts)!=2: raise RuntimeError("Usage: /copyqty MASTER_ORDER_ID UPSTOX_QTY ZERODHA_QTY (use 0 to skip a follower).")
+            answer=copy_trading.handle_quantity_command(DB_PATH,parts[1])
+        elif cmd=="/copyresize":
+            if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
+                raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
+            parts=text_in.split(maxsplit=1)
+            if len(parts)!=2: raise RuntimeError("Usage: /copyresize MASTER_ORDER_ID NEW_UPSTOX_QTY NEW_ZERODHA_QTY.")
+            answer=copy_trading.handle_resize_command(DB_PATH,parts[1])
+        elif cmd=="/copystatus": answer=copy_trading.status_text(DB_PATH)
+        elif cmd=="/copyorders": answer=copy_trading.orders_text(DB_PATH)
+        elif cmd=="/copytest": answer=copy_trading.test_connections(DB_PATH)
+        elif cmd=="/copykill":
+            copy_trading.kill(DB_PATH,lambda m:broadcast(m))
+            answer="COPY KILL SWITCH IS ON. Monitoring stopped and cancellation requests sent for mapped pending follower orders where possible. Filled positions are NOT closed. Check /copyorders and both broker apps."
+        elif cmd=="/copyunkill":
+            copy_trading.unkill(DB_PATH)
+            answer="Copy kill switch is OFF. Monitoring remains OFF; use /copyon when ready. Live execution still requires all safety gates."
         elif cmd=="/vix": answer="VIX is not configured in this deployment package. Add a verified India VIX instrument key before enabling this command."
         else: answer="Unknown command. Send /help."
         send(chat,answer)
@@ -684,12 +734,14 @@ def scheduler_loop():
 
 def main():
     init_db()
+    copy_trading.init_db(DB_PATH)
     log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
     log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")
     if not AUTHORIZED_CHAT_IDS: log.warning("TELEGRAM_ALLOWED_CHAT_IDS empty; any chat that messages /start can use the bot. Set allow-list for production.")
     t1=threading.Thread(target=telegram_loop,daemon=True)
     t2=threading.Thread(target=scheduler_loop,daemon=True)
+    t3=copy_trading.start_background(DB_PATH, broadcast, STOP)
     t1.start(); t2.start()
     try:
         while not STOP.is_set(): STOP.wait(1)
