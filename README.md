@@ -81,6 +81,7 @@ Send `/start`, then:
 - `/bankoptions`
 - `/news`
 - `/summary`
+- `/technicals` — NIFTY daily technical analysis with next-session classic pivot support/resistance
 - `/confirm`
 
 Check Render → worker → **Logs** if any command fails.
@@ -94,6 +95,9 @@ The Render disk mount is `/var/data`. The app writes its SQLite file to `/var/da
 - A persistent disk is required for SQLite data to survive deploys/restarts.
 - The bot does not place trades.
 - Market-hours logic uses weekdays and IST clock times, but does not include an exchange holiday calendar.
+- News RSS collection continues every five minutes after market hours; weekday broadcasts are scheduled for 4:00 PM and 7:00 PM IST.
+- NIFTY post-market technical report is broadcast at 3:40 PM IST. It uses daily candles and calculates next-session classic pivot support/resistance from the previous trading day's OHLC. Use `/technicals` to request it manually.
+- Daily pivot levels are reference zones, not guaranteed support/resistance or trading signals.
 - Headlines come from Google News RSS; this is not a complete exchange-announcement/news terminal.
 - Sentiment is a simple keyword score, not a calibrated prediction.
 - Option-chain endpoints and response schemas can change; confirm current Upstox documentation and inspect logs.
