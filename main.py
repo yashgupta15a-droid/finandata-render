@@ -121,6 +121,63 @@ def fetch_candles(key, interval=5):
     # Upstox V3: [timestamp, open, high, low, close, volume, oi]
     return candles
 
+
+def fetch_daily_candles(key, lookback_days=60):
+    """Fetch daily candles, including the latest available session."""
+    if not key:
+        return []
+    end_date = now().date()
+    start_date = end_date - timedelta(days=lookback_days)
+    path = f"/v3/historical-candle/{quote(key, safe='')}/days/1/{end_date.isoformat()}/{start_date.isoformat()}"
+    data = up_get(path)
+    candles = data.get("candles", []) if isinstance(data, dict) else []
+    return list(reversed(candles))
+
+def pivot_levels(high, low, close):
+    pivot = (high + low + close) / 3.0
+    return {"pivot": pivot, "r1": 2*pivot-low, "r2": pivot+(high-low),
+            "r3": high+2*(pivot-low), "s1": 2*pivot-high,
+            "s2": pivot-(high-low), "s3": low-2*(high-pivot)}
+
+def nifty_postmarket_report():
+    """Daily timeframe analysis and next-session classic pivot levels."""
+    candles = fetch_daily_candles(NIFTY_KEY, 60)
+    if len(candles) < 22:
+        return ("NIFTY POST-MARKET TECHNICAL ANALYSIS\n"
+                "At least 22 daily candles are required. Check Upstox token, instrument key and historical-candle API access.")
+    today_candle, prev_candle = candles[-1], candles[-2]
+    today_open, today_high = float(today_candle[1]), float(today_candle[2])
+    today_low, today_close = float(today_candle[3]), float(today_candle[4])
+    prev_high, prev_low, prev_close = float(prev_candle[2]), float(prev_candle[3]), float(prev_candle[4])
+    closes = [float(x[4]) for x in candles]
+    ema9, ema21 = ema(closes[-30:], 9), ema(closes[-50:], 21)
+    rsi_daily = rsi(closes, 14)
+    levels = pivot_levels(prev_high, prev_low, prev_close)
+    trend = "Bullish" if ema9 > ema21 else "Bearish"
+    if abs(ema9-ema21)/max(today_close, 1) < 0.001:
+        trend = "Sideways / mixed"
+    pivot_view = ("Above pivot — positive bias while holding the pivot" if today_close > levels["pivot"]
+                  else "Below pivot — negative bias while below the pivot" if today_close < levels["pivot"]
+                  else "At pivot — wait for directional confirmation")
+    next_view = ("Bullish continuation only if price sustains above R1" if today_close > levels["r1"]
+                 else "Bearish continuation only if price sustains below S1" if today_close < levels["s1"]
+                 else "Likely range between S1 and R1 unless a breakout is confirmed")
+    session_date = str(today_candle[0])[:10]
+    rsi_text = f"{rsi_daily:.2f}" if rsi_daily is not None else "warming up"
+    return (
+        f"NIFTY POST-MARKET TECHNICAL ANALYSIS\nSession: {session_date} (daily candle)\n\n"
+        f"Open: {today_open:,.2f} | High: {today_high:,.2f}\n"
+        f"Low: {today_low:,.2f} | Close: {today_close:,.2f}\n"
+        f"Daily trend (EMA 9/21): {trend}\nDaily EMA 9: {ema9:,.2f} | EMA 21: {ema21:,.2f}\n"
+        f"Daily RSI(14): {rsi_text}\n\nNEXT SESSION LEVELS (classic pivots from previous trading day)\n"
+        f"Resistance 3: {levels['r3']:,.2f}\nResistance 2: {levels['r2']:,.2f}\n"
+        f"Resistance 1: {levels['r1']:,.2f}\nPivot: {levels['pivot']:,.2f}\n"
+        f"Support 1: {levels['s1']:,.2f}\nSupport 2: {levels['s2']:,.2f}\n"
+        f"Support 3: {levels['s3']:,.2f}\n\nPivot read: {pivot_view}\n"
+        f"Next-session scenario: {next_view}\n"
+        "Levels are reference levels, not guaranteed turning points."
+    )
+
 def rsi(values, period=14):
     if len(values) < period + 1: return None
     diffs = [values[i] - values[i-1] for i in range(1, len(values))]
@@ -289,6 +346,10 @@ def openai_summary():
         log.exception("OpenAI summary failed")
         return "AI summary unavailable; showing collected headlines instead.\n\n"+latest_news(10)
 
+def afterhours_news_digest(label="EVENING MARKET NEWS"):
+    collect_news()
+    return f"FINANDATA | {label}\nGenerated: {now():%d-%b-%Y %I:%M %p IST}\n\n" + openai_summary()
+
 def status_text():
     with db() as c:
         n=c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
@@ -304,7 +365,7 @@ HELP = """FINANDATA V4 CLOUD BOT
 /start - Register this chat (when allow-list is empty)
 /help - Commands
 /status - Bot and database status
-/market - NIFTY + BANK NIFTY technical snapshot
+/market - NIFTY + BANK NIFTY technical snapshot\n/technicals - NIFTY post-market support/resistance analysis
 /nifty - NIFTY snapshot
 /banknifty - BANK NIFTY snapshot
 /options - NIFTY option-chain PCR/OI
@@ -342,6 +403,7 @@ def handle_update(update):
         if cmd in ("/help","/start"): answer=HELP
         elif cmd=="/status": answer=status_text()
         elif cmd in ("/market","/full"): answer=market_report()
+        elif cmd=="/technicals": answer=nifty_postmarket_report()
         elif cmd=="/nifty": answer=json.dumps(analyse_symbol("NIFTY 50",NIFTY_KEY,NIFTY_FUT_KEY),indent=2,default=str)
         elif cmd=="/banknifty": answer=json.dumps(analyse_symbol("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY),indent=2,default=str)
         elif cmd=="/options": answer=options_report(False)
@@ -382,15 +444,17 @@ def broadcast(message):
 
 def scheduler_loop():
     last_news=last_market=last_options=None
-    sent_morning=sent_close=None
+    sent_morning=sent_close=sent_news_1600=sent_news_1900=None
     while not STOP.is_set():
         n=now()
         try:
+            # News collection continues after market hours, weekends and holidays.
             if last_news is None or (n-last_news).total_seconds()>=NEWS_SECONDS:
-                collect_news(); last_news=n
+                collect_news()
+                last_news=n
             if market_open_now():
                 if last_market is None or (n-last_market).total_seconds()>=POLL_SECONDS:
-                    rep=market_report()
+                    market_report()
                     log.info("Market polling cycle complete")
                     last_market=n
                 if last_options is None or (n-last_options).total_seconds()>=OPTION_SECONDS:
@@ -401,16 +465,24 @@ def scheduler_loop():
             if n.weekday()<5 and n.hour==8 and n.minute>=45 and sent_morning!=n.date():
                 broadcast("FINANDATA MORNING MARKET BRIEF\n\n"+openai_summary())
                 sent_morning=n.date()
-            if n.weekday()<5 and n.hour==15 and n.minute>=35 and sent_close!=n.date():
-                broadcast("FINANDATA POST-MARKET BRIEF\n\n"+market_report()+"\n\n"+openai_summary())
+            if n.weekday()<5 and n.hour==15 and n.minute>=40 and sent_close!=n.date():
+                broadcast("FINANDATA POST-MARKET BRIEF\n\n"+nifty_postmarket_report()
+                          +"\n\nBANK NIFTY / MARKET SNAPSHOT\n"+market_report())
                 sent_close=n.date()
-        except Exception: log.exception("Scheduler cycle failed")
+            if n.weekday()<5 and n.hour==16 and sent_news_1600!=n.date():
+                broadcast(afterhours_news_digest("4:00 PM AFTER-MARKET NEWS DIGEST"))
+                sent_news_1600=n.date()
+            if n.weekday()<5 and n.hour==19 and sent_news_1900!=n.date():
+                broadcast(afterhours_news_digest("7:00 PM EVENING NEWS UPDATE"))
+                sent_news_1900=n.date()
+        except Exception:
+            log.exception("Scheduler cycle failed")
         STOP.wait(10)
 
 def main():
     init_db()
     log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
-    log.info("IST=%s | market polling=%ss | news=%ss | options=%ss",now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
+    log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")
     if not AUTHORIZED_CHAT_IDS: log.warning("TELEGRAM_ALLOWED_CHAT_IDS empty; any chat that messages /start can use the bot. Set allow-list for production.")
     t1=threading.Thread(target=telegram_loop,daemon=True)
