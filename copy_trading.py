@@ -278,6 +278,12 @@ def _save_mapping(db_path, master_id, broker, qty, tag, status, order_id=None, d
 
 
 def _copy_one(db_path, master, broker, qty):
+    # Central V8 risk lock applies to every follower order submission.
+    try:
+        import risk_engine
+        risk_engine.assert_trade_allowed(db_path)
+    except ImportError:
+        pass
     if qty == 0:
         _audit(db_path, master["order_id"], "FOLLOWER_SKIPPED", {"broker":broker})
         return f"{broker}: skipped (quantity 0)"

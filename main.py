@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 import trading
 import copy_trading
 import performance
+import risk_engine
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -500,6 +501,7 @@ def status_text():
             f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}\n"
             f"Live order gate: {'ENABLED' if trading.LIVE_ENABLED and trading.MODE == 'live' else 'DISABLED'}\n"
             f"Trading kill switch: {'ON' if trading_killed() else 'OFF'}\n"
+            f"Risk monitor: {'ON' if risk_engine.setting(DB_PATH,'monitor_enabled','1')=='1' else 'OFF'} | Risk lock: {'ON' if risk_engine.setting(DB_PATH,'risk_lock','0')=='1' else 'OFF'}\n"
             + copy_trading.status_text(DB_PATH))
 
 def trading_killed():
@@ -525,6 +527,7 @@ def orders_report():
     return "\n".join(lines)
 
 def create_iron_preview(chat):
+    risk_engine.assert_trade_allowed(DB_PATH)
     if trading_killed(): raise RuntimeError("Trading kill switch is ON. Use /unkill after reviewing risk controls.")
     if not market_open_now(): raise RuntimeError("New trade previews are available only during NIFTY market hours (weekdays 09:15–15:30 IST).")
     if not trading.LIVE_ENABLED or trading.MODE != "live":
@@ -551,6 +554,7 @@ def create_iron_preview(chat):
     return trading.format_candidate(candidate,preview_id)
 
 def confirm_iron_preview(chat, preview_id):
+    risk_engine.assert_trade_allowed(DB_PATH)
     if trading_killed(): raise RuntimeError("Trading kill switch is ON. No orders submitted.")
     if not market_open_now(): raise RuntimeError("Live order confirmation is allowed only during NIFTY market hours (weekdays 09:15–15:30 IST). No orders submitted.")
     if not preview_id: raise RuntimeError("Usage: /confirm PREVIEW_ID")
@@ -586,7 +590,79 @@ def confirm_iron_preview(chat, preview_id):
         audit_trade(chat,"ORDER_ERROR",{"preview_id":preview_id,"error":str(e)})
         raise
 
-HELP = """FINANDATA V7 | THREE-ACCOUNT DASHBOARD + NIFTY OPTIONS COPY ENGINE
+def risk_collect_snapshot():
+    """Fetch fresh broker positions; unavailable accounts remain UNKNOWN."""
+    positions = {}
+    for key, token in (("MASTER", copy_trading.MASTER_TOKEN),
+                       ("UPSTOX", copy_trading.UPSTOX_FOLLOWER_TOKEN)):
+        if not token:
+            positions[key] = None
+            continue
+        try:
+            positions[key] = copy_trading._account_positions_upstox(token)
+        except Exception:
+            log.exception("Risk position fetch failed for %s", key)
+            positions[key] = None
+    if not copy_trading.KITE_API_KEY or not copy_trading.KITE_ACCESS_TOKEN:
+        positions["ZERODHA"] = None
+    else:
+        try:
+            positions["ZERODHA"] = copy_trading._account_positions_zerodha()
+        except Exception:
+            log.exception("Risk position fetch failed for Zerodha")
+            positions["ZERODHA"] = None
+    return risk_engine.collect_snapshot(DB_PATH, positions)
+
+
+def risk_report():
+    snap = risk_collect_snapshot()
+    evaluation = risk_engine.evaluate(DB_PATH, snap)
+    risk_engine.record_snapshot(DB_PATH, snap)
+    return risk_engine.format_report(snap, evaluation, DB_PATH)
+
+
+def risk_emergency_protection(breaches):
+    """Lock new risk and request cancellation only for identifiable pending orders."""
+    risk_engine.set_setting(DB_PATH, "risk_lock", "1")
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('trading_kill_switch','1')")
+    # Existing copy-engine cancellation routine only targets mapped pending follower
+    # orders; it does not close filled positions. It also disables copy monitoring.
+    try:
+        copy_trading.kill(DB_PATH, lambda m: broadcast(m))
+    except Exception:
+        log.exception("Copy pending-order cancellation routine failed during risk protection")
+    cancelled=[]
+    try:
+        for order in trading.orders():
+            status=str(order.get("status", "")).strip().lower()
+            # Restrict automatic master cancellations to NIFTY option orders;
+            # do not cancel unrelated equity/delivery orders as a side effect.
+            if (status in ("open", "trigger pending", "validation pending", "put order req received", "partially filled")
+                    and copy_trading._is_nifty_option(order)):
+                oid=order.get("order_id")
+                if oid:
+                    try:
+                        trading.cancel_order(str(oid)); cancelled.append(str(oid))
+                    except Exception:
+                        log.exception("Unable to cancel pending master order %s", oid)
+    except Exception:
+        log.exception("Unable to retrieve master orders during risk protection")
+    risk_engine.audit(DB_PATH,"CRITICAL","AUTOMATIC_PROTECTION_TRIGGERED",{"breaches":breaches,"master_cancel_requests":cancelled})
+    broadcast("FINANDATA RISK EMERGENCY\nNew trades and copy submissions are locked. Cancellation requests were attempted for identifiable pending orders. Filled positions have NOT been closed. Please review /risk and approve any exits manually.\nBreaches: "+json.dumps(breaches,default=str))
+
+
+def risk_cycle():
+    if risk_engine.setting(DB_PATH,"monitor_enabled","1") != "1":
+        return
+    snap=risk_collect_snapshot()
+    evaluation=risk_engine.evaluate(DB_PATH,snap)
+    risk_engine.record_snapshot(DB_PATH,snap)
+    if evaluation["breaches"] and risk_engine.setting(DB_PATH,"risk_lock","0") != "1":
+        risk_emergency_protection(evaluation["breaches"])
+
+
+HELP = """FINANDATA V8 | THREE-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS COPY ENGINE
 /start - Register this chat (when allow-list is empty)
 /help - Commands
 /status - Bot, database and live trading gate status
@@ -608,6 +684,11 @@ HELP = """FINANDATA V7 | THREE-ACCOUNT DASHBOARD + NIFTY OPTIONS COPY ENGINE
 /pnlstatus - Recent automatic daily P&L sync status
 /pnlimport - Instructions for importing broker XLSX reports
 /orders - Recent Upstox orders and statuses
+/risk - Three-account risk dashboard
+/risk on|off - Enable/disable risk monitoring
+/riskdaily COMBINED|ACCOUNT AMOUNT - Configure daily loss limit
+/riskcapital COMBINED|MASTER|UPSTOX|ZERODHA AMOUNT - Set drawdown baseline
+/riskresume - Clear risk lock after reviewing /risk
 /cancel ORDER_ID - Request cancellation of a pending Upstox order
 /suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
 /confirm PREVIEW_ID - Submit the exact unexpired preview (four LIMIT legs; wings first)
@@ -737,6 +818,32 @@ def handle_update(update):
         elif cmd=="/deliverypnl": answer=performance.equity_style_report(DB_PATH, "DELIVERY")
         elif cmd=="/intradaypnl": answer=performance.equity_style_report(DB_PATH, "INTRADAY")
         elif cmd=="/pnlimport": answer=performance.import_instructions()
+        elif cmd=="/risk":
+            args=text_in.split()
+            if len(args)==1: answer=risk_report()
+            elif args[1].lower()=="on":
+                risk_engine.set_setting(DB_PATH,"monitor_enabled","1"); answer="Risk monitoring enabled. Automatic protection is active only when configured thresholds can be evaluated from complete data."
+            elif args[1].lower()=="off":
+                if (trading.LIVE_ENABLED and trading.MODE == "live") or (copy_trading.LIVE_ENABLED and copy_trading.MODE == "live"):
+                    raise RuntimeError("Risk monitoring cannot be disabled while live order execution is enabled.")
+                risk_engine.set_setting(DB_PATH,"monitor_enabled","0"); answer="Risk monitoring disabled. Existing risk locks remain in force. Re-enable with /risk on before any live deployment."
+            else: answer="Usage: /risk | /risk on | /risk off"
+        elif cmd=="/riskdaily":
+            parts=text_in.split()
+            if len(parts)!=3: raise RuntimeError("Usage: /riskdaily COMBINED|ACCOUNT AMOUNT")
+            risk_engine.configure_daily_limit(DB_PATH,parts[1],float(parts[2])); answer=f"Daily loss limit configured for {parts[1].upper()}: ₹{float(parts[2]):,.2f}"
+        elif cmd=="/riskcapital":
+            parts=text_in.split()
+            if len(parts)!=3: raise RuntimeError("Usage: /riskcapital COMBINED|MASTER|UPSTOX|ZERODHA AMOUNT")
+            risk_engine.configure_capital(DB_PATH,parts[1],float(parts[2])); answer=f"Capital baseline saved for {parts[1].upper()}: ₹{float(parts[2]):,.2f}. Drawdown is measured from this baseline date using complete imported daily realised P&L plus open-position P&L."
+        elif cmd=="/riskresume":
+            snap=risk_collect_snapshot(); ev=risk_engine.evaluate(DB_PATH,snap)
+            if not ev["required_data_complete"]: raise RuntimeError("Cannot resume: data required by your configured risk limits is incomplete or stale. Check broker connections and daily P&L coverage first.")
+            if ev["breaches"]: raise RuntimeError("Cannot resume: active risk breaches remain: "+json.dumps(ev["breaches"],default=str))
+            risk_engine.unlock(DB_PATH)
+            with db() as c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('trading_kill_switch','0')")
+            copy_trading.unkill(DB_PATH)
+            answer="Risk lock cleared after fresh checks. Copy monitoring remains OFF; use /copyon only after reviewing follower state."
         elif cmd=="/orders": answer=orders_report()
         elif cmd=="/cancel":
             parts=text_in.split(maxsplit=1)
@@ -824,9 +931,26 @@ def scheduler_loop():
     last_news=last_market=last_options=None
     last_daily_pnl_sync=None
     sent_morning=sent_close=sent_news_1600=sent_news_1900=None
+    last_risk_check=None
+    last_risk_pnl_sync=None
     while not STOP.is_set():
         n=now()
         try:
+            # Refresh realised P&L during market hours so configured daily-loss
+            # protection is not dependent only on the after-close capture.
+            if market_open_now() and (last_risk_pnl_sync is None or (n-last_risk_pnl_sync).total_seconds() >= 300):
+                try:
+                    pnl_sync = performance.sync_daily_realised_pnl(DB_PATH, n.date().isoformat())
+                    log.info("Intraday risk P&L refresh: %s", " | ".join(pnl_sync))
+                except Exception:
+                    log.exception("Intraday risk P&L refresh failed; risk data will be treated as stale/unknown")
+                last_risk_pnl_sync=n
+            if last_risk_check is None or (n-last_risk_check).total_seconds() >= max(30, POLL_SECONDS):
+                try:
+                    risk_cycle()
+                except Exception:
+                    log.exception("Risk monitoring cycle failed; no automatic position closure was attempted")
+                last_risk_check=n
             # News collection continues after market hours, weekends and holidays.
             if last_news is None or (n-last_news).total_seconds()>=NEWS_SECONDS:
                 collect_news()
@@ -873,6 +997,7 @@ def main():
     init_db()
     copy_trading.init_db(DB_PATH)
     performance.init_db(DB_PATH)
+    risk_engine.init_db(DB_PATH)
     log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
     log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")

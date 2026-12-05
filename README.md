@@ -361,3 +361,38 @@ The worker automatically attempts a read-only daily realised P&L sync after 15:4
 - If an article cannot be accessed, the bot falls back to the RSS excerpt or headline and labels the basis as such. It does not invent missing article details.
 - Sentiment is editorial classification, not a forecast or trading signal. Check the original publication independently before acting on market-sensitive news.
 - Existing databases are upgraded automatically when the worker starts; existing market, trading, copy-trading and P&L tables are retained.
+
+# Finandata V8 — Risk Management Engine
+
+V8 adds a persistent three-account risk-control foundation without replacing the existing market/news, historical P&L, Iron Condor, or copy-trading modules.
+
+## Initial policy
+- Combined portfolio drawdown threshold: 5%.
+- Combined daily loss limit: intentionally unconfigured until the owner sets it.
+- Per-account daily loss limit: intentionally unconfigured until the owner sets it.
+- Emergency response: persistent risk lock, block new Iron Condor/copy orders, request cancellation of identifiable pending master and mapped follower orders, and require manual approval before closing filled positions.
+- Monitoring is enabled by default and runs on the existing worker scheduler.
+
+## Telegram risk commands
+- `/risk` — account-wise and combined risk dashboard.
+- `/risk on` — enable monitoring.
+- `/risk off` — disable only while live order execution gates are OFF.
+- `/riskdaily COMBINED 10000` — example to set combined daily loss limit.
+- `/riskdaily ACCOUNT 5000` — example to set a common daily loss limit for each individual account.
+- `/riskcapital COMBINED 1000000` — set combined capital baseline for the 5% drawdown calculation.
+- `/riskcapital MASTER 400000` — set an individual account baseline; use `UPSTOX` or `ZERODHA` for the other accounts.
+- `/riskresume` — clear the risk lock only after a fresh complete-data check confirms no active breach. Copy monitoring remains OFF after resume.
+
+Capital amounts above are examples only; enter the actual capital values. Baseline dates are saved when configured. Drawdown is calculated from complete daily realised P&L records since the baseline date plus current open-position P&L. It is not a broker-marked account-equity high-water-mark calculation.
+
+## Risk data coverage and limitations
+- Upstox daily realised P&L is read from the existing trade P&L and charges workflow.
+- During market hours, realised P&L is refreshed every five minutes for configured daily-loss monitoring; the after-close sync continues. A record older than 15 minutes is treated as stale/UNKNOWN.
+- The existing Zerodha daily sync is marked PARTIAL because Kite positions do not provide complete delivery-equity back-office P&L and charges. Therefore a complete combined daily P&L/drawdown cannot be asserted until the relevant Zerodha reporting coverage is supplied through the existing import workflow or an approved data source.
+- Missing accounts, missing daily records, ambiguous `pnl` fields, and incomplete charges are reported as UNKNOWN; they are never treated as zero.
+- The current build does not yet calculate portfolio Greeks or broker margin utilisation. Those are follow-on modules and must not be assumed available in `/risk`.
+- Emergency protection cancels only identifiable pending master orders and pending follower orders mapped by the copy engine. It does not close filled positions. Broker cancellation requests are not proof of cancellation; verify order books.
+- The engine records risk snapshots and events in the existing persistent SQLite database. Keep a single Render worker instance for this SQLite deployment.
+
+## Rollout
+The engine starts in monitoring mode. Configure the actual capital baselines and daily loss limits after reviewing account data. Test with paper mode and live order gates OFF first. Automatic protection should not be considered fully production-validated until broker-specific order cancellation, P&L coverage, and failure scenarios have been tested against the actual accounts.
