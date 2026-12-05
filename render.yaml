@@ -31,6 +31,8 @@ services:
         sync: false
       - key: UPSTOX_ACCESS_TOKEN
         sync: false
+      - key: UPSTOX_ORDER_ACCESS_TOKEN
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: TELEGRAM_ALLOWED_CHAT_IDS
@@ -45,3 +47,26 @@ services:
         sync: false
       - key: OPENAI_MODEL
         value: "gpt-4.1-mini"
+
+      - key: TRADING_MODE
+        value: "live"
+      - key: LIVE_TRADING_ENABLED
+        value: "false"
+      - key: UPSTOX_ORDER_URL
+        value: "https://api-hft.upstox.com"
+      - key: UPSTOX_PRODUCT
+        value: "D"
+      - key: TRADE_CONFIRM_SECONDS
+        value: "90"
+      - key: MAX_LOTS
+        value: "1"
+      - key: MAX_CONDOR_RISK_INR
+        value: "10000"
+      - key: IRON_WING_WIDTH_POINTS
+        value: "100"
+      - key: IRON_SHORT_DELTA
+        value: "0.18"
+      - key: MAX_ABS_CONDOR_DELTA
+        value: "20"
+      - key: MAX_OPTION_SPREAD_PCT
+        value: "0.20"

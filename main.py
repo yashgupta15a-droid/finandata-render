@@ -1,8 +1,9 @@
-import os, time, json, logging, sqlite3, threading, signal, sys
+import os, time, json, logging, sqlite3, threading, signal, sys, uuid
 from datetime import datetime, date, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 import requests, feedparser
+import trading
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -74,6 +75,13 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS option_data(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, expiry TEXT, payload TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS pending_trades(
+            preview_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, candidate TEXT NOT NULL,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+            result TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS trade_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, chat_id TEXT,
+            action TEXT NOT NULL, details TEXT)""")
 
 def tg(method, payload=None, timeout=20):
     r = requests.post(f"{TG}/{method}", json=payload or {}, timeout=timeout)
@@ -417,22 +425,133 @@ def status_text():
             f"Market hours: {'OPEN' if market_open_now() else 'CLOSED'}\n"
             f"Stored headlines: {n}\nMarket snapshots: {m}\nOption snapshots: {o}\n"
             f"Upstox configured: {'Yes' if UPSTOX_TOKEN else 'No'}\n"
-            f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}")
+            f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}\n"
+            f"Live order gate: {'ENABLED' if trading.LIVE_ENABLED and trading.MODE == 'live' else 'DISABLED'}\n"
+            f"Trading kill switch: {'ON' if trading_killed() else 'OFF'}")
 
-HELP = """FINANDATA V4 CLOUD BOT
+def trading_killed():
+    with db() as c:
+        row=c.execute("SELECT value FROM settings WHERE key='trading_kill_switch'").fetchone()
+    return bool(row and row["value"] == "1")
+
+def audit_trade(chat, action, details):
+    with db() as c:
+        c.execute("INSERT INTO trade_audit(ts,chat_id,action,details) VALUES(?,?,?,?)",
+                  (now().isoformat(), str(chat), action, json.dumps(details, default=str)))
+
+def positions_report():
+    rows=trading.positions()
+    if not rows: return "UPSTOX POSITIONS\nNo open positions returned."
+    lines=["UPSTOX POSITIONS | live account data"]
+    total=0.0
+    for p in rows:
+        sym=p.get("trading_symbol") or p.get("instrument_token") or p.get("instrument_key") or "Unknown"
+        qty=p.get("quantity",0)
+        ltp=p.get("last_price",p.get("ltp",0)) or 0
+        avg=p.get("average_price",0) or 0
+        unrealised=p.get("unrealised",0) or 0
+        realised=p.get("realised",0) or 0
+        pnl=p.get("pnl",float(unrealised)+float(realised)) or 0
+        total+=float(pnl or 0)
+        lines.append(f"{sym} | Qty {qty} | Avg ₹{float(avg):,.2f} | LTP ₹{float(ltp):,.2f} | Unrealised ₹{float(unrealised):,.2f} | Realised ₹{float(realised):,.2f}")
+    lines.append(f"\nReported P&L total: ₹{total:,.2f}")
+    return "\n".join(lines)
+
+def orders_report():
+    rows=trading.orders()
+    if not rows: return "No orders returned by Upstox."
+    lines=["UPSTOX ORDERS | latest account data"]
+    for x in rows[:15]:
+        lines.append(f"{x.get('order_id','?')} | {x.get('trading_symbol',x.get('instrument_token','?'))} | {x.get('transaction_type','?')} | Qty {x.get('quantity','?')} | {x.get('status','?')} | {x.get('average_price','?')}")
+    return "\n".join(lines)
+
+def create_iron_preview(chat):
+    if trading_killed(): raise RuntimeError("Trading kill switch is ON. Use /unkill after reviewing risk controls.")
+    if not market_open_now(): raise RuntimeError("New trade previews are available only during NIFTY market hours (weekdays 09:15–15:30 IST).")
+    if not trading.LIVE_ENABLED or trading.MODE != "live":
+        raise RuntimeError("Live trading is not enabled in Render. Configure the trading environment variables only after reviewing the deployment guide.")
+    if not AUTHORIZED_CHAT_IDS:
+        raise RuntimeError("Live trading requires TELEGRAM_ALLOWED_CHAT_IDS to be explicitly configured in Render. The first-chat fallback is not permitted for trading.")
+    # Fail closed if the account already has open NIFTY option positions; avoid stacking
+    # a new four-leg structure on top of an unknown existing option exposure.
+    existing=trading.positions()
+    open_nifty_options=[]
+    for pos in existing:
+        sym=str(pos.get("trading_symbol", "")).upper()
+        qty=int(pos.get("quantity", 0) or 0)
+        if qty and "NIFTY" in sym and (" CE " in f" {sym} " or " PE " in f" {sym} "):
+            open_nifty_options.append(f"{sym} qty={qty}")
+    if open_nifty_options:
+        raise RuntimeError("Existing NIFTY option exposure detected; no new condor preview created. Review /positions first: " + "; ".join(open_nifty_options))
+    candidate=trading.build_candidate(NIFTY_KEY)
+    preview_id=uuid.uuid4().hex[:8].upper()
+    with db() as c:
+        c.execute("INSERT INTO pending_trades(preview_id,chat_id,candidate,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                  (preview_id,str(chat),json.dumps(candidate),"PENDING",now().isoformat(),candidate["expires_at"]))
+    audit_trade(chat,"PREVIEW_CREATED",{"preview_id":preview_id,"candidate":candidate})
+    return trading.format_candidate(candidate,preview_id)
+
+def confirm_iron_preview(chat, preview_id):
+    if trading_killed(): raise RuntimeError("Trading kill switch is ON. No orders submitted.")
+    if not market_open_now(): raise RuntimeError("Live order confirmation is allowed only during NIFTY market hours (weekdays 09:15–15:30 IST). No orders submitted.")
+    if not preview_id: raise RuntimeError("Usage: /confirm PREVIEW_ID")
+    with db() as c:
+        row=c.execute("SELECT * FROM pending_trades WHERE preview_id=?",(preview_id.upper(),)).fetchone()
+        if not row: raise RuntimeError("Preview not found.")
+        if row["chat_id"] != str(chat): raise RuntimeError("This preview belongs to another Telegram chat.")
+        if row["status"] != "PENDING": raise RuntimeError(f"Preview already processed: {row['status']}")
+        if now() > datetime.fromisoformat(row["expires_at"]):
+            c.execute("UPDATE pending_trades SET status='EXPIRED' WHERE preview_id=?",(preview_id.upper(),))
+            raise RuntimeError("Preview expired. Run /suggest to create a fresh quote.")
+        # Mark as processing before network I/O; prevents duplicate confirmation requests.
+        c.execute("UPDATE pending_trades SET status='PROCESSING' WHERE preview_id=?",(preview_id.upper(),))
+    candidate=json.loads(row["candidate"])
+    try:
+        results=trading.submit_condor(candidate)
+        status="SUBMITTED" if len(results)==4 and all(x.get("status")=="submitted" for x in results) else "PARTIAL_OR_FAILED"
+        with db() as c:
+            c.execute("UPDATE pending_trades SET status=?,result=? WHERE preview_id=?",
+                      (status,json.dumps(results,default=str),preview_id.upper()))
+        audit_trade(chat,"ORDER_SUBMISSION",{"preview_id":preview_id,"status":status,"results":results})
+        lines=[f"FINANDATA ORDER RESULT | {preview_id}",f"Status: {status}"]
+        for x in results:
+            leg=x["leg"]
+            if x["status"]=="submitted":
+                d=x["result"] if isinstance(x["result"],dict) else {}
+                lines.append(f"{leg['action']} {leg['strike']:.0f}{leg['type']} — submitted; order ID: {d.get('order_id','see /orders')}")
+            else: lines.append(f"{leg['action']} {leg['strike']:.0f}{leg['type']} — {x.get('status')}: {x.get('error') or x.get('warning','See /orders')}")
+        lines.append("IMPORTANT: Submitted does not mean filled. Check /orders and /positions immediately. Remaining legs were not sent after the first error.")
+        return "\n".join(lines)
+    except Exception as e:
+        with db() as c: c.execute("UPDATE pending_trades SET status='ERROR',result=? WHERE preview_id=?",(str(e),preview_id.upper()))
+        audit_trade(chat,"ORDER_ERROR",{"preview_id":preview_id,"error":str(e)})
+        raise
+
+HELP = """FINANDATA V5 | NIFTY IRON CONDOR + MARKET MONITOR
 /start - Register this chat (when allow-list is empty)
 /help - Commands
-/status - Bot and database status
-/market - NIFTY + BANK NIFTY technical snapshot\n/technicals - NIFTY post-market support/resistance analysis
+/status - Bot, database and live trading gate status
+/market - NIFTY + BANK NIFTY technical snapshot
+/technicals - NIFTY post-market support/resistance analysis
 /nifty - NIFTY snapshot
 /banknifty - BANK NIFTY snapshot
 /options - NIFTY option-chain PCR/OI
 /bankoptions - BANK NIFTY option-chain PCR/OI
+/positions - Live Upstox positions and reported P&L
+/orders - Recent Upstox orders and statuses
+/cancel ORDER_ID - Request cancellation of a pending Upstox order
+/suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
+/confirm PREVIEW_ID - Submit the exact unexpired preview (four LIMIT legs; wings first)
+/kill - Disable new trade submissions immediately
+/unkill - Remove kill switch (authorized owner only)
 /news - Latest collected headlines
 /summary - AI news summary (if OpenAI key configured)
-/confirm - News + price context
+/confirmnews - News + price context
 /full - Full market, options and news report
-/vix - India VIX quote is not included in this build; configure a valid instrument key before enabling.
+/vix - India VIX quote is not included in this build.
+
+Trading commands are gated by LIVE_TRADING_ENABLED=true and TRADING_MODE=live in Render.
+Every order needs a fresh /confirm PREVIEW_ID. No unattended/automatic order placement.
 """
 
 def handle_update(update):
@@ -472,7 +591,29 @@ def handle_update(update):
         elif cmd=="/summary":
             collect_news()
             answer=openai_summary()
-        elif cmd=="/confirm": answer=confirm_report()
+        elif cmd=="/confirmnews": answer=confirm_report()
+        elif cmd=="/positions": answer=positions_report()
+        elif cmd=="/orders": answer=orders_report()
+        elif cmd=="/cancel":
+            parts=text_in.split(maxsplit=1)
+            if len(parts)!=2: raise RuntimeError("Usage: /cancel UPSTOX_ORDER_ID")
+            answer="Cancel request sent to Upstox: " + json.dumps(trading.cancel_order(parts[1].strip()),default=str)
+            audit_trade(chat,"CANCEL_REQUEST",{"order_id":parts[1].strip()})
+        elif cmd=="/suggest": answer=create_iron_preview(chat)
+        elif cmd=="/confirm":
+            parts=text_in.split(maxsplit=1)
+            if len(parts)==2 and parts[1].strip().upper() not in ("NEWS",):
+                answer=confirm_iron_preview(chat,parts[1].strip())
+            else:
+                answer=confirm_report()
+        elif cmd=="/kill":
+            with db() as c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('trading_kill_switch','1')")
+            audit_trade(chat,"KILL_SWITCH_ON",{})
+            answer="TRADING KILL SWITCH IS ON. New trade confirmations are blocked. Existing exchange orders/positions are NOT cancelled or closed."
+        elif cmd=="/unkill":
+            with db() as c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('trading_kill_switch','0')")
+            audit_trade(chat,"KILL_SWITCH_OFF",{})
+            answer="Trading kill switch is OFF. Live order gate and risk checks still apply."
         elif cmd=="/vix": answer="VIX is not configured in this deployment package. Add a verified India VIX instrument key before enabling this command."
         else: answer="Unknown command. Send /help."
         send(chat,answer)

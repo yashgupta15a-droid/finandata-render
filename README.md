@@ -128,3 +128,90 @@ Edit `main.py`, commit and push to `main`. Render auto-deploys when enabled. Sin
 - `/nifty` and `/market` first request current-session 5-minute intraday candles.
 - If Upstox returns an empty intraday candle array, the bot now retries the V3 historical-candle endpoint for the latest seven calendar days, so the most recent trading session can still be analysed after market hours and across weekends/holidays.
 - If both endpoints return no candles, check `NIFTY_INSTRUMENT_KEY`, the current Upstox access token, API permissions and Render Logs. The bot does not fabricate market prices.
+
+---
+
+# Finandata V5 — NIFTY Iron Condor and Upstox order workflow
+
+V5 preserves the V4 market/news worker and adds live position/order views plus a manually confirmed, defined-risk NIFTY Iron Condor workflow.
+
+## New Telegram commands
+
+| Command | Purpose |
+|---|---|
+| `/positions` | Reads Upstox short-term positions, quantities, average price, LTP and reported P&L |
+| `/orders` | Shows recent Upstox order statuses |
+| `/suggest` | During market hours, builds a current option-chain Iron Condor preview |
+| `/confirm PREVIEW_ID` | Submits only the exact preview, while it is still valid |
+| `/cancel ORDER_ID` | Sends a cancel request for a pending Upstox order |
+| `/kill` | Blocks new order submissions immediately |
+| `/unkill` | Turns off the local kill switch; the live environment gate still applies |
+| `/confirmnews` | Preserves the old news + price context report |
+
+## How the Iron Condor preview works
+
+- Uses the current-week NIFTY option-contract list and option-chain endpoint.
+- Selects short call/put candidates near the configured absolute delta target, within a hard 0.10–0.25 delta band.
+- Selects protective wings at or beyond the configured strike width.
+- Requires nonzero reported volume, usable bid/ask prices, and a maximum bid/ask spread threshold.
+- Calculates indicative credit, max profit, estimated max loss and quantity-adjusted net delta from the option-chain snapshot.
+- Rejects the preview if the estimated max loss or absolute net delta exceeds configured limits.
+- Preview expires after 90 seconds by default. The user must send `/confirm PREVIEW_ID` to submit the exact displayed legs.
+
+The preview is a snapshot, not a guarantee of execution. It does not include brokerage, taxes, slippage, margin blocked, or gap risk. It is not a recommendation or a promise of profitability.
+
+## Order sequencing and safeguards
+
+- The four legs are LIMIT orders, not market orders.
+- The protective put and call wings are submitted first.
+- The bot checks Upstox's order book and submits the corresponding short legs only after both protective wings are reported fully filled.
+- If a wing is not confirmed fully filled within the configured wait window, the bot stops and does not submit the short legs. Check `/orders` and handle any pending protective order manually.
+- If an API response is uncertain or a leg fails, the bot does not automatically retry; this avoids duplicate orders.
+- The confirmation is single-use and bound to the Telegram chat that created the preview.
+- The kill switch blocks new submissions. It does not cancel existing orders or close positions.
+- Every preview, confirmation, cancellation request and kill-switch change is written to the SQLite audit table.
+- Live trading is additionally blocked unless `TELEGRAM_ALLOWED_CHAT_IDS` is explicitly configured. The first-chat registration fallback is not accepted for trading.
+
+## Live trading environment variables
+
+The Render Blueprint intentionally deploys with `LIVE_TRADING_ENABLED=false`. This prevents a code deployment from unexpectedly placing live orders. After reviewing and testing the workflow, the account owner must explicitly change the following in Render → Environment:
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `TRADING_MODE` | `live` | Must be `live` for live order workflow |
+| `LIVE_TRADING_ENABLED` | `false` | Explicit live-order master switch; leave false until testing is complete |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | empty | Must contain your numeric Telegram chat ID(s) for trading |
+| `MAX_LOTS` | `1` | Maximum lots in each proposed condor |
+| `MAX_CONDOR_RISK_INR` | `10000` | Rejects a preview whose estimated max loss exceeds this amount |
+| `IRON_WING_WIDTH_POINTS` | `100` | Minimum protective-wing strike distance |
+| `IRON_SHORT_DELTA` | `0.18` | Target absolute delta for short options |
+| `MAX_ABS_CONDOR_DELTA` | `20` | Rejects a preview whose quantity-adjusted net delta exceeds this value |
+| `MAX_OPTION_SPREAD_PCT` | `0.20` | Maximum allowed bid/ask spread as a fraction of ask price |
+| `TRADE_CONFIRM_SECONDS` | `90` | Preview validity window |
+| `UPSTOX_PRODUCT` | `D` | Upstox product code used for orders |
+| `UPSTOX_ORDER_ACCESS_TOKEN` | falls back to `UPSTOX_ACCESS_TOKEN` | Optional separate order API token; useful when validating order endpoints independently |
+
+Do not put the Upstox token, Telegram token, or any other secret in GitHub, this README, or a Telegram message. Keep the current token in Render's secret environment variable. Confirm that your Upstox app/account is permitted to use portfolio and order APIs; account restrictions may prevent order operations.
+
+## Mandatory rollout sequence
+
+1. Deploy this package with `LIVE_TRADING_ENABLED=false`.
+2. Set `TELEGRAM_ALLOWED_CHAT_IDS` to the intended private chat ID(s), then restart the worker.
+3. Check `/status`, `/positions` and `/orders`. Confirm the positions and order-book data correspond to your Upstox account.
+4. Upstox sandbox tokens are only for sandbox orders, not live transactions. Keep your live `UPSTOX_ACCESS_TOKEN` for market data and set `UPSTOX_ORDER_ACCESS_TOKEN` to the sandbox token for sandbox order calls. Keep `UPSTOX_ORDER_URL` at the documented V3 order host unless the current Upstox Sandbox instructions specify another host. The bot also needs an order-book response to verify protective-wing fills; if the order-book endpoint is unavailable for sandbox orders, the bot will fail closed and will not submit short legs. Do not treat a successful order-acceptance response as a fill.
+5. Verify the instrument keys, option expiry, lot size, bid/ask, Greeks, quantities, risk limits and actual order status responses.
+6. Only if you intentionally choose to proceed after those tests, change `LIVE_TRADING_ENABLED=true` in Render. This is an explicit live-account setting and is not enabled by this package automatically.
+7. Start with `/suggest`. Read every line. Only then send `/confirm PREVIEW_ID` if you personally approve the displayed legs and risk.
+
+**Important:** This is a high-risk derivatives execution tool. An Iron Condor has defined payoff risk only if all intended protective legs are actually filled in the correct quantities. The bot waits for the two wings to fill before sending the short legs, but exchange conditions, order-book delays, API outages and partial fills remain possible. Monitor `/orders` and `/positions` directly after every submission. The bot does not manage exits, stop-losses, adjustments, expiry settlement or automatic recovery. `/kill` does not close positions or cancel exchange orders.
+
+## Upstox API references used
+
+- [Option Contracts API](https://upstox.com/developer/api-documentation/get-option-contracts/)
+- [Put/Call Option Chain API and Greeks schema](https://upstox.com/developer/api-documentation/get-pc-option-chain/)
+- [Get Positions API](https://upstox.com/developer/api-documentation/get-positions/)
+- [Place Order V3 API](https://upstox.com/developer/api-documentation/v3/place-order/)
+- [Cancel Order V3 API](https://upstox.com/developer/api-documentation/v3/cancel-order/)
+- [Upstox Sandbox overview](https://upstox.com/developer/api-documentation/)
+
+This package is not certified by Upstox. API schemas, account permissions, exchange rules and lot sizes can change. Validate the complete workflow with the current Upstox documentation and your own account before enabling live orders.
