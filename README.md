@@ -396,3 +396,35 @@ Capital amounts above are examples only; enter the actual capital values. Baseli
 
 ## Rollout
 The engine starts in monitoring mode. Configure the actual capital baselines and daily loss limits after reviewing account data. Test with paper mode and live order gates OFF first. Automatic protection should not be considered fully production-validated until broker-specific order cancellation, P&L coverage, and failure scenarios have been tested against the actual accounts.
+
+
+## V9 — AI Quant Trading Assistant (NIFTY only)
+
+V9 adds an on-demand AI research assistant on top of the existing V8 worker. It uses the existing Upstox NIFTY candle and option-chain functions, stored news summaries, three-account position report and V8 risk snapshot as read-only context. It does not add broker tools to the AI model and does not permit the model to place, modify or cancel orders.
+
+### Render environment variables
+
+| Variable | Purpose | Default / fallback |
+|---|---|---|
+| `AI_API_KEY` | V9 AI provider key | Falls back to existing `OPENAI_API_KEY` |
+| `AI_MODEL` | Model identifier | Falls back to `OPENAI_MODEL`, then `gpt-4.1-mini` |
+| `AI_MAX_OUTPUT_TOKENS` | Maximum generated answer length | `1200` (bounded 256–4000) |
+
+Keep API keys only in Render Environment. Do not commit them to GitHub. Existing `OPENAI_API_KEY` and `OPENAI_MODEL` continue to support the existing article-summary feature.
+
+### V9 Telegram commands
+
+- `/ai` — on-demand NIFTY market intelligence report.
+- `/ai QUESTION` or `/ask QUESTION` — ask a natural-language NIFTY research question.
+- `/aipreview QUESTION` — generate and save a non-executable NIFTY trade research preview (15-minute acknowledgement window).
+- `/aiconfirm PREVIEW_ID` — record that the owner has acknowledged the preview for manual review. This command does **not** place, modify, or cancel any broker order.
+
+AI context includes NIFTY candles/indicators, NIFTY option-chain aggregates, latest collected news, available three-account positions and V8 risk status. If a source is unavailable or incomplete, it is labelled as such; missing values are not filled with zero. The model is instructed not to invent premiums, Greeks, probabilities, margin, or market facts.
+
+### Trade execution boundary
+
+AI-generated trade previews are research artifacts only. Acknowledging one with `/aiconfirm` does not authorize or trigger execution. Existing `/suggest` and `/confirm PREVIEW_ID` remain a separate, pre-existing NIFTY Iron Condor order workflow with its own live-trading gates and V8 risk checks. No V9 AI-generated trade idea is automatically converted into broker orders. Always refresh live quotes, review all legs and quantities, and check `/risk` before any separate execution decision.
+
+### Scope and schedule
+
+V9 AI analysis is NIFTY-only and on-demand. Existing market polling, news collection, scheduled legacy news digests, P&L capture, risk monitoring, copy-trading monitoring and broker authentication services are retained unchanged. The V9 assistant does not create scheduled AI reports.

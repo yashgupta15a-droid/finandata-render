@@ -8,6 +8,7 @@ import trading
 import copy_trading
 import performance
 import risk_engine
+import ai_quant
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -93,6 +94,7 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS trade_audit(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, chat_id TEXT,
             action TEXT NOT NULL, details TEXT)""")
+        # V9 AI preview tables are created independently for backward-compatible upgrades.
 
 def tg(method, payload=None, timeout=20):
     r = requests.post(f"{TG}/{method}", json=payload or {}, timeout=timeout)
@@ -489,6 +491,81 @@ def afterhours_news_digest(label="EVENING MARKET NEWS"):
     collect_news()
     return f"FINANDATA | {label}\nGenerated: {now():%d-%b-%Y %I:%M %p IST}\n\n" + openai_summary()
 
+def ai_quant_context(include_positions=False):
+    """Build a read-only NIFTY-only snapshot from existing Finandata sources."""
+    context = {"instrument_scope": "NIFTY ONLY", "asof_ist": now().isoformat(),
+               "market": None, "option_chain": None, "news": None,
+               "portfolio_positions": "NOT REQUESTED", "risk": None,
+               "data_quality_notes": []}
+    try:
+        market = analyse_symbol("NIFTY 50", NIFTY_KEY, NIFTY_FUT_KEY)
+        context["market"] = market
+        if market.get("error"):
+            context["data_quality_notes"].append("NIFTY candle data unavailable: " + str(market["error"]))
+    except Exception as exc:
+        context["data_quality_notes"].append(f"NIFTY market snapshot unavailable ({type(exc).__name__}).")
+    try:
+        context["option_chain"] = get_option_chain(NIFTY_KEY, "NIFTY")
+    except Exception as exc:
+        context["data_quality_notes"].append(f"NIFTY option-chain snapshot unavailable ({type(exc).__name__}).")
+    try:
+        collect_news()
+        context["news"] = latest_news(6)
+    except Exception as exc:
+        context["data_quality_notes"].append(f"News context unavailable ({type(exc).__name__}).")
+    try:
+        snapshot = risk_collect_snapshot()
+        evaluation = risk_engine.evaluate(DB_PATH, snapshot)
+        context["risk"] = {"snapshot": snapshot, "evaluation": evaluation,
+                           "risk_lock": risk_engine.setting(DB_PATH, "risk_lock", "0"),
+                           "trading_kill_switch": "ON" if trading_killed() else "OFF"}
+        if not evaluation.get("data_complete"):
+            context["data_quality_notes"].append("V8 three-account risk data is incomplete; do not infer missing exposure as zero.")
+    except Exception as exc:
+        context["data_quality_notes"].append(f"V8 risk snapshot unavailable ({type(exc).__name__}).")
+    if include_positions:
+        try:
+            context["portfolio_positions"] = copy_trading.all_accounts_positions_report()
+        except Exception as exc:
+            context["portfolio_positions"] = f"UNAVAILABLE ({type(exc).__name__}); do not infer zero positions."
+            context["data_quality_notes"].append("Three-account position detail could not be retrieved.")
+    return context
+
+
+def run_ai_quant(chat, question, make_preview=False):
+    cfg = ai_quant.model_config()
+    if not cfg["api_key"]:
+        raise RuntimeError("AI assistant is not configured. Set AI_API_KEY and AI_MODEL in Render Environment.")
+    # All AI requests include portfolio/risk context, but only NIFTY market data is analysed.
+    q_lower = str(question).lower()
+    needs_positions = make_preview or any(word in q_lower for word in
+        ("position", "portfolio", "exposure", "holding", "account", "my trade", "my trades"))
+    context = ai_quant_context(include_positions=needs_positions)
+    answer = ai_quant.generate_answer(question, context, cfg)
+    prefix = ("FINANDATA V9 | NIFTY AI TRADE PREVIEW\n\n" if make_preview else
+              "FINANDATA V9 | NIFTY AI QUANT ANALYSIS\n\n")
+    message = prefix + answer
+    if make_preview:
+        preview = ai_quant.create_trade_preview(DB_PATH, chat, question, message)
+        message += (f"\n\nPreview ID: {preview['preview_id']}\n"
+                    f"Expires: {preview['expires_at']}\n"
+                    "To acknowledge this research preview, send /aiconfirm " + preview["preview_id"] + ".\n"
+                    "Acknowledgement does NOT place, modify, or cancel any broker order. Recheck live quotes, quantities and V8 risk limits before any separate manual execution.")
+    else:
+        message += "\n\nResearch only. No broker orders were placed, modified or cancelled."
+    return message
+
+
+def ai_preview_confirmation(chat, preview_id):
+    result = ai_quant.approve_trade_preview(DB_PATH, chat, preview_id)
+    audit_trade(chat, "AI_PREVIEW_ACKNOWLEDGED", {"preview_id": result["preview_id"]})
+    return (f"AI PREVIEW ACKNOWLEDGED: {result['preview_id']}\n"
+            "Status: APPROVED FOR MANUAL REVIEW ONLY\n"
+            "No broker order was submitted. This acknowledgement is not an execution instruction.\n\n"
+            "Recheck the current NIFTY quote, option chain, expiry, lot size, spread, positions and /risk. "
+            "For the existing Iron Condor workflow, use /suggest followed by /confirm PREVIEW_ID only after reviewing its separate live preview.")
+
+
 def status_text():
     with db() as c:
         n=c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
@@ -498,6 +575,7 @@ def status_text():
             f"Market hours: {'OPEN' if market_open_now() else 'CLOSED'}\n"
             f"Stored headlines: {n}\nMarket snapshots: {m}\nOption snapshots: {o}\n"
             f"Upstox configured: {'Yes' if UPSTOX_TOKEN else 'No'}\n"
+            f"AI Quant: {'CONFIGURED' if ai_quant.model_config()['api_key'] else 'NOT CONFIGURED'} | Model: {ai_quant.model_config()['model']}\n"
             f"Futures keys: {'Yes' if NIFTY_FUT_KEY and BANKNIFTY_FUT_KEY else 'Partial / not set'}\n"
             f"Live order gate: {'ENABLED' if trading.LIVE_ENABLED and trading.MODE == 'live' else 'DISABLED'}\n"
             f"Trading kill switch: {'ON' if trading_killed() else 'OFF'}\n"
@@ -662,7 +740,7 @@ def risk_cycle():
         risk_emergency_protection(evaluation["breaches"])
 
 
-HELP = """FINANDATA V8 | THREE-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS COPY ENGINE
+HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS COPY ENGINE
 /start - Register this chat (when allow-list is empty)
 /help - Commands
 /status - Bot, database and live trading gate status
@@ -689,6 +767,10 @@ HELP = """FINANDATA V8 | THREE-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS C
 /riskdaily COMBINED|ACCOUNT AMOUNT - Configure daily loss limit
 /riskcapital COMBINED|MASTER|UPSTOX|ZERODHA AMOUNT - Set drawdown baseline
 /riskresume - Clear risk lock after reviewing /risk
+/ask QUESTION - Ask the NIFTY AI Quant Assistant
+/ai [QUESTION] - NIFTY market intelligence or a custom question
+/aipreview QUESTION - Generate a saved, non-executable AI trade preview
+/aiconfirm PREVIEW_ID - Acknowledge a preview for manual review only; does not place orders
 /cancel ORDER_ID - Request cancellation of a pending Upstox order
 /suggest - Build a live-data, defined-risk NIFTY Iron Condor preview
 /confirm PREVIEW_ID - Submit the exact unexpired preview (four LIMIT legs; wings first)
@@ -818,6 +900,22 @@ def handle_update(update):
         elif cmd=="/deliverypnl": answer=performance.equity_style_report(DB_PATH, "DELIVERY")
         elif cmd=="/intradaypnl": answer=performance.equity_style_report(DB_PATH, "INTRADAY")
         elif cmd=="/pnlimport": answer=performance.import_instructions()
+        elif cmd in ("/ask", "/ai"):
+            parts = text_in.split(maxsplit=1)
+            question = parts[1].strip() if len(parts) > 1 else "Provide a structured NIFTY market intelligence report using the latest available Finandata data. Include observed facts, interpretation, scenarios, risks and missing data."
+            answer = run_ai_quant(chat, question, make_preview=False)
+        elif cmd=="/aipreview":
+            parts = text_in.split(maxsplit=1)
+            if len(parts) != 2 or not parts[1].strip():
+                raise RuntimeError("Usage: /aipreview Describe the NIFTY setup or strategy you want evaluated")
+            question = ("Prepare a non-executable NIFTY trade research preview for this request: " + parts[1].strip() +
+                        ". Include direction/strategy only if supported by supplied data, entry conditions (not invented prices), invalidation, exit/risk considerations, required checks and missing information. Do not create broker order payloads or claim a probability of profit unless calculated data is supplied.")
+            answer = run_ai_quant(chat, question, make_preview=True)
+        elif cmd=="/aiconfirm":
+            parts = text_in.split(maxsplit=1)
+            if len(parts) != 2:
+                raise RuntimeError("Usage: /aiconfirm PREVIEW_ID")
+            answer = ai_preview_confirmation(chat, parts[1].strip())
         elif cmd=="/risk":
             args=text_in.split()
             if len(args)==1: answer=risk_report()
@@ -998,6 +1096,7 @@ def main():
     copy_trading.init_db(DB_PATH)
     performance.init_db(DB_PATH)
     risk_engine.init_db(DB_PATH)
+    ai_quant.init_db(DB_PATH)
     log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
     log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")
