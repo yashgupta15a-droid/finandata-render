@@ -116,3 +116,9 @@ Edit `main.py`, commit and push to `main`. Render auto-deploys when enabled. Sin
 - **Option chain empty**: verify underlying key, expiry availability, and API entitlement.
 - **No news**: check outbound network access and Google News RSS response in logs.
 - **Bot says access denied**: add the numeric chat ID to `TELEGRAM_ALLOWED_CHAT_IDS`.
+
+
+### News collection troubleshooting
+- `/news` and `/summary` trigger an immediate RSS refresh before responding.
+- RSS requests use an explicit user-agent and timeout; logs report feed failures, parse warnings, fetched entries and newly inserted headlines.
+- If no headlines appear, inspect Render Logs for `News feed failed` or `RSS feed returned zero entries`. A Google News RSS outage, network restriction, or empty search response can still result in no headlines.
