@@ -2,3 +2,5 @@ requests>=2.31,<3
 feedparser>=6.0,<7
 openai>=1.30,<3
 websocket-client>=1.8,<2
+gunicorn>=22,<24
+flask>=3.0,<4
