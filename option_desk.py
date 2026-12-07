@@ -1,0 +1,618 @@
+"""Finandata live option-chain and Telegram manual-order desk.
+
+Market data is read from the Upstox master account. Orders are never sent from
+natural-language messages: a fresh preview and explicit confirmation are
+required. Live execution is disabled unless every independent gate is enabled.
+"""
+from __future__ import annotations
+import json, os, re, sqlite3, hashlib
+from datetime import datetime, timedelta, date
+from zoneinfo import ZoneInfo
+
+import copy_trading
+
+IST = ZoneInfo("Asia/Kolkata")
+NIFTY_KEY = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50")
+BANKNIFTY_KEY = os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+MAX_LOTS = max(1, int(os.getenv("MANUAL_TRADE_MAX_LOTS", "1")))
+PREVIEW_SECONDS = max(30, int(os.getenv("MANUAL_TRADE_PREVIEW_SECONDS", "90")))
+SPREAD_LIMIT = float(os.getenv("MANUAL_TRADE_MAX_SPREAD_PCT", "0.20"))
+LIVE_ENABLED = os.getenv("MANUAL_TRADE_LIVE_ENABLED", "false").lower() == "true"
+ALLOW_NAKED_SELLS = os.getenv("ALLOW_NAKED_OPTION_SELLS", "false").lower() == "true"
+
+class DeskError(RuntimeError):
+    pass
+
+
+def _db(path):
+    c = sqlite3.connect(path, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
+    return c
+
+
+def init_db(path):
+    with _db(path) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS option_desk_state(
+            chat_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, expiry TEXT NOT NULL,
+            updated_at TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS option_trade_previews(
+            preview_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, payload TEXT NOT NULL,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+            result TEXT)""")
+
+
+def _underlying(symbol):
+    s = str(symbol or "NIFTY").upper().replace(" ", "")
+    if s in ("NIFTY", "NIFTY50"):
+        return "NIFTY", NIFTY_KEY
+    if s in ("BANKNIFTY", "BANKNIFTY50", "BANKNIFTYINDEX"):
+        return "BANKNIFTY", BANKNIFTY_KEY
+    raise DeskError("Supported underlyings are NIFTY and BANKNIFTY.")
+
+
+def _up_get(path, params=None):
+    token = copy_trading.MASTER_TOKEN
+    if not token:
+        raise DeskError("Master Upstox token is not configured.")
+    return copy_trading._upstox_request("GET", path, token, params=params)
+
+
+def _rows(data, keys):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in keys:
+            if isinstance(data.get(key), list):
+                return data[key]
+    return []
+
+
+def expiries(symbol="NIFTY"):
+    sym, key = _underlying(symbol)
+    contracts = []
+    try:
+        data = _up_get("/v2/option/contract", {"instrument_key": key})
+        contracts.extend(_rows(data, ("contracts", "data", "option_contracts")))
+    except Exception:
+        # Compatibility fallback for API responses that require an expiry selector.
+        for period in ("current_week", "next_week", "far_week", "current_month", "next_month", "far_month"):
+            try:
+                data = _up_get("/v2/option/contract", {"instrument_key": key, "expiry_date": period})
+                contracts.extend(_rows(data, ("contracts", "data", "option_contracts")))
+            except Exception:
+                continue
+    by_key = {}
+    for row in contracts:
+        k = row.get("instrument_key") or json.dumps(row, sort_keys=True)
+        by_key[k] = row
+    contracts = list(by_key.values())
+    dates = sorted({str(x.get("expiry") or x.get("expiry_date") or "")[:10]
+                    for x in contracts if x.get("expiry") or x.get("expiry_date")})
+    today = datetime.now(IST).date().isoformat()
+    dates = [x for x in dates if x >= today]
+    if not dates:
+        raise DeskError(f"No future {sym} option expiries returned by Upstox.")
+    return sym, key, dates, contracts
+
+
+def _contract_meta(contracts, expiry, strike, opt_type):
+    matches = []
+    for row in contracts:
+        exp = str(row.get("expiry") or row.get("expiry_date") or "")[:10]
+        typ = str(row.get("instrument_type") or row.get("option_type") or "").upper()
+        try:
+            st = float(row.get("strike_price", row.get("strike", 0)) or 0)
+        except (TypeError, ValueError):
+            continue
+        if exp == expiry and typ == opt_type and abs(st - float(strike)) < 0.001:
+            matches.append(row)
+    if len(matches) != 1:
+        raise DeskError(f"Upstox contract metadata matched {len(matches)} contracts for {expiry} {strike:g} {opt_type}; refusing to guess.")
+    row = matches[0]
+    lot = int(row.get("lot_size") or 0)
+    ik = row.get("instrument_key")
+    if not ik or lot <= 0:
+        raise DeskError("Contract instrument key or lot size is missing.")
+    return row
+
+
+def _chain(symbol, expiry):
+    sym, key, dates, contracts = expiries(symbol)
+    if expiry not in dates:
+        raise DeskError(f"Expiry {expiry} is not in the current Upstox expiry list. Use /expiries {sym}.")
+    data = _up_get("/v2/option/chain", {"instrument_key": key, "expiry_date": expiry})
+    rows = _rows(data, ("option_chain", "data", "chain"))
+    if not rows:
+        raise DeskError("Upstox returned an empty option chain for this expiry.")
+    return sym, key, contracts, rows
+
+
+def _opt(row, side):
+    raw = row.get("call_options" if side == "CE" else "put_options", {}) or {}
+    md = raw.get("market_data", {}) or {}
+    gr = raw.get("option_greeks", {}) or {}
+    def num(k):
+        try: return float(md.get(k) or 0)
+        except (TypeError, ValueError): return 0.0
+    def greek(k):
+        try: return float(gr[k]) if gr.get(k) is not None else None
+        except (TypeError, ValueError): return None
+    return {"instrument_key": raw.get("instrument_key"), "ltp": num("ltp"),
+            "bid": num("bid_price"), "ask": num("ask_price"),
+            "bid_qty": num("bid_qty"), "ask_qty": num("ask_qty"),
+            "volume": num("volume"), "oi": num("oi"),
+            "delta": greek("delta"), "iv": greek("iv"),
+            "theta": greek("theta"), "gamma": greek("gamma"),
+            "vega": greek("vega"), "strike": float(row.get("strike_price") or 0),
+            "type": side}
+
+
+def _fmt_num(v, digits=2):
+    return "—" if v is None else f"{v:,.{digits}f}"
+
+
+def format_chain(symbol, expiry, rows):
+    spots = [float(x.get("underlying_spot_price")) for x in rows if x.get("underlying_spot_price")]
+    spot = spots[0] if spots else None
+    lines = [f"FINANDATA LIVE OPTION CHAIN | {symbol}", f"Expiry: {expiry} | Spot: {_fmt_num(spot)}",
+             "CE: Bid/Ask | LTP | OI | Δ | IV     STRIKE     PE: Bid/Ask | LTP | OI | Δ | IV"]
+    for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
+        ce, pe = _opt(row, "CE"), _opt(row, "PE")
+        strike = ce["strike"]
+        c = f"{ce['bid']:.2f}/{ce['ask']:.2f} {ce['ltp']:.2f} {ce['oi']:.0f} {_fmt_num(ce['delta'],2)} {_fmt_num(ce['iv'],1)}"
+        p = f"{pe['bid']:.2f}/{pe['ask']:.2f} {pe['ltp']:.2f} {pe['oi']:.0f} {_fmt_num(pe['delta'],2)} {_fmt_num(pe['iv'],1)}"
+        lines.append(f"{c:>39} | {strike:>8.0f} | {p}")
+    lines.append("\nQuotes are snapshots from Upstox at retrieval time, not guaranteed execution prices.")
+    return "\n".join(lines)
+
+
+def set_expiry(path, chat_id, symbol, expiry):
+    sym, _, dates, _ = expiries(symbol)
+    if expiry not in dates:
+        raise DeskError(f"Invalid expiry. Available dates: {', '.join(dates)}")
+    with _db(path) as c:
+        c.execute("INSERT OR REPLACE INTO option_desk_state(chat_id,symbol,expiry,updated_at) VALUES(?,?,?,?)",
+                  (str(chat_id), sym, expiry, datetime.now(IST).isoformat()))
+    return sym, expiry
+
+
+def selected_expiry(path, chat_id):
+    with _db(path) as c:
+        r = c.execute("SELECT symbol,expiry FROM option_desk_state WHERE chat_id=?", (str(chat_id),)).fetchone()
+    return (r["symbol"], r["expiry"]) if r else (None, None)
+
+
+def expiry_text(symbol="NIFTY"):
+    sym, _, dates, _ = expiries(symbol)
+    return f"{sym} available expiries (IST):\n" + "\n".join(f"{i+1}. {x}" for i, x in enumerate(dates)) + f"\n\nSelect one with: /chain {sym} YYYY-MM-DD"
+
+
+def chain_text(path, chat_id, symbol, expiry):
+    sym, expiry = set_expiry(path, chat_id, symbol, expiry)
+    sym, _, _, rows = _chain(sym, expiry)
+    return format_chain(sym, expiry, rows)
+
+
+def _lot_and_meta(contracts, expiry, strike, opt_type):
+    row = _contract_meta(contracts, expiry, strike, opt_type)
+    return int(row["lot_size"]), row
+
+
+def _delta_candidate(symbol, expiry, lots=1):
+    sym, _, contracts, rows = _chain(symbol, expiry)
+    if lots < 1 or lots > MAX_LOTS:
+        raise DeskError(f"Strategy size must be between 1 and configured MANUAL_TRADE_MAX_LOTS={MAX_LOTS} lots.")
+    spots = [float(x.get("underlying_spot_price")) for x in rows if x.get("underlying_spot_price")]
+    if not spots: raise DeskError("Spot price missing from option chain.")
+    spot = spots[0]
+    calls, puts = [], []
+    for row in rows:
+        for side, dest in (("CE", calls), ("PE", puts)):
+            opt = _opt(row, side)
+            if not opt["instrument_key"] or opt["delta"] is None or opt["bid"] <= 0 or opt["ask"] <= 0:
+                continue
+            if opt["volume"] <= 0 or opt["oi"] <= 0: continue
+            spread = (opt["ask"] - opt["bid"]) / max(opt["ask"], 0.01)
+            if spread > SPREAD_LIMIT: continue
+            try:
+                lot, meta = _lot_and_meta(contracts, expiry, opt["strike"], side)
+            except DeskError:
+                continue
+            opt["lot_size"] = lot; opt["meta"] = meta
+            if side == "CE" and opt["strike"] > spot and 0.10 <= opt["delta"] <= 0.25:
+                dest.append(opt)
+            if side == "PE" and opt["strike"] < spot and 0.10 <= abs(opt["delta"]) <= 0.25:
+                dest.append(opt)
+    if not calls or not puts:
+        raise DeskError("No sufficiently liquid OTM CE/PE pair found in 0.10–0.25 absolute delta band. No strategy suggested.")
+    ce = min(calls, key=lambda x: abs(x["delta"] - 0.16))
+    pe = min(puts, key=lambda x: abs(abs(x["delta"]) - 0.16))
+    if ce["lot_size"] != pe["lot_size"]: raise DeskError("Call and put lot sizes differ; strategy preview blocked.")
+    width = float(os.getenv("DELTA_CONDOR_WING_WIDTH", "100"))
+    lc_pool = [x for x in rows if float(x.get("strike_price") or 0) >= ce["strike"] + width]
+    lp_pool = [x for x in rows if float(x.get("strike_price") or 0) <= pe["strike"] - width]
+    if not lc_pool or not lp_pool: raise DeskError("Protective wing strikes are not available in the returned chain.")
+    def wing(pool, side):
+        choices=[]
+        for row in pool:
+            opt=_opt(row,side)
+            if not opt["instrument_key"] or opt["delta"] is None or opt["ask"]<=0 or opt["bid"]<=0 or opt["volume"]<=0 or opt["oi"]<=0:
+                continue
+            if (opt["ask"]-opt["bid"])/max(opt["ask"],0.01)>SPREAD_LIMIT: continue
+            try:
+                lot,meta=_lot_and_meta(contracts,expiry,opt["strike"],side)
+            except DeskError: continue
+            opt["lot_size"]=lot; opt["meta"]=meta; choices.append(opt)
+        if not choices: raise DeskError(f"No liquid protective {side} wing with valid Greeks and quotes.")
+        return min(choices,key=lambda x:x["strike"]) if side=="CE" else max(choices,key=lambda x:x["strike"])
+    lc=wing(lc_pool,"CE"); lp=wing(lp_pool,"PE")
+    lot=ce["lot_size"]
+    if any(x["lot_size"]!=lot for x in (pe,lc,lp)): raise DeskError("Selected legs have inconsistent lot sizes.")
+    credit=ce["bid"]+pe["bid"]-lc["ask"]-lp["ask"]
+    max_width=max(lc["strike"]-ce["strike"],pe["strike"]-lp["strike"])
+    max_profit=max(0,credit)*lot*lots
+    max_loss=max(0,max_width-credit)*lot*lots
+    net_delta=(-ce["delta"]+lc["delta"]-pe["delta"]+lp["delta"])*lot*lots
+    if credit <= 0: raise DeskError("Estimated net credit is not positive after bid/ask; no condor preview created.")
+    max_risk=float(os.getenv("MAX_CONDOR_RISK_INR","10000"))
+    max_delta=float(os.getenv("MAX_ABS_CONDOR_DELTA","20"))
+    if max_loss > max_risk: raise DeskError(f"Estimated per-account max loss ₹{max_loss:,.2f} exceeds MAX_CONDOR_RISK_INR ₹{max_risk:,.2f}.")
+    if abs(net_delta) > max_delta: raise DeskError(f"Estimated position delta {net_delta:.2f} exceeds MAX_ABS_CONDOR_DELTA {max_delta:.2f}.")
+    legs=[
+        {**lp,"action":"BUY","price":round(lp["ask"],2),"role":"protective put wing"},
+        {**lc,"action":"BUY","price":round(lc["ask"],2),"role":"protective call wing"},
+        {**pe,"action":"SELL","price":round(pe["bid"],2),"role":"short put"},
+        {**ce,"action":"SELL","price":round(ce["bid"],2),"role":"short call"},
+    ]
+    for leg in legs: leg["quantity"]=lot*lots
+    return {"symbol":sym,"expiry":expiry,"spot":spot,"lots":lots,"lot_size":lot,
+            "credit_points":credit,"max_profit":max_profit,"max_loss":max_loss,
+            "net_delta":net_delta,"legs":legs}
+
+
+def delta_neutral_text(symbol, expiry, lots=1):
+    c=_delta_candidate(symbol,expiry,lots)
+    lines=[f"FINANDATA DELTA-NEUTRAL IRON CONDOR IDEA | {c['symbol']}",
+           f"Expiry: {expiry} | Spot: {c['spot']:.2f}",
+           f"Size: {lots} lot(s) × {c['lot_size']} units | Estimated net credit: {c['credit_points']:.2f} points",""]
+    for leg in c["legs"]:
+        lines.append(f"{leg['action']} {leg['strike']:.0f} {leg['type']} @ ₹{leg['price']:.2f} — {leg['role']} (Δ {leg['delta']:.3f})")
+    lines += [f"\nIndicative max profit before charges: ₹{c['max_profit']:,.2f}",
+              f"Estimated max loss before charges: ₹{c['max_loss']:,.2f}",
+              f"Estimated position delta: {c['net_delta']:.2f} units",
+              "Research candidate only. Check margin, event risk, existing positions, costs and live quotes."]
+    return "\n".join(lines)
+
+
+def create_delta_preview(path, chat_id, symbol, expiry, lots=1, targets=None):
+    c=_delta_candidate(symbol,expiry,lots)
+    target_keys=targets or ["MASTER","UPSTOX","UPSTOX2","ZERODHA"]
+    allowed={"MASTER","UPSTOX","UPSTOX2","ZERODHA"}
+    if not target_keys or any(x not in allowed for x in target_keys) or len(set(target_keys))!=len(target_keys):
+        raise DeskError("Invalid account targets.")
+    payload={"strategy":"IRON_CONDOR","symbol":c["symbol"],"expiry":expiry,
+             "lots":lots,"lot_size":c["lot_size"],"quantity":c["lot_size"]*lots,
+             "targets":target_keys,"legs":c["legs"],
+             "product_upstox":os.getenv("MANUAL_UPSTOX_PRODUCT",copy_trading.PRODUCT_UPSTOX_DEFAULT),
+             "product_zerodha":os.getenv("MANUAL_ZERODHA_PRODUCT",copy_trading.PRODUCT_KITE_DEFAULT),
+             "max_profit":c["max_profit"],"max_loss":c["max_loss"],"net_delta":c["net_delta"]}
+    pid=hashlib.sha256((str(chat_id)+datetime.now(IST).isoformat()+json.dumps(payload,sort_keys=True)).encode()).hexdigest()[:8].upper()
+    created=datetime.now(IST); expires=created+timedelta(seconds=PREVIEW_SECONDS)
+    with _db(path) as db:
+        db.execute("INSERT INTO option_trade_previews(preview_id,chat_id,payload,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                   (pid,str(chat_id),json.dumps(payload),"PREVIEW",created.isoformat(),expires.isoformat()))
+    lines=[f"FINANDATA DELTA-NEUTRAL MULTI-ACCOUNT PREVIEW {pid}",
+           f"{c['symbol']} | Expiry {expiry} | Spot {c['spot']:.2f} | {lots} lot(s) × {c['lot_size']} units per account",
+           f"Targets: {', '.join(target_keys)}","Protective wings are ordered before short legs:"]
+    for leg in c["legs"]:
+        lines.append(f"{leg['action']} {leg['strike']:.0f} {leg['type']} × {leg['quantity']} @ ₹{leg['price']:.2f} — {leg['role']}")
+    lines += [f"Indicative max profit: ₹{c['max_profit']:,.2f} | Estimated max loss: ₹{c['max_loss']:,.2f}",
+              f"Estimated net delta: {c['net_delta']:.2f} units",f"Expires {expires.strftime('%H:%M:%S')} IST",
+              f"No orders placed. Confirm with /tradeconfirm {pid}. Live gates and broker routing checks apply."]
+    return "\n".join(lines)
+
+def parse_instruction(text, symbol_default="NIFTY"):
+    s = str(text or "").strip().upper()
+    # Examples: SELL NIFTY 25400 PE 2 LOTS; SELL 25400 PE 2 LOTS
+    m = re.fullmatch(r"\s*(BUY|SELL)\s+(?:(NIFTY|BANK\s*NIFTY)\s+)?(\d{4,6})\s+(CE|PE)\s+(\d+)\s+LOTS?\s*", s)
+    if not m:
+        raise DeskError("Trade format: SELL NIFTY 25400 PE 1 LOT (or BUY ...). Select expiry first with /chain.")
+    side, sym, strike, opt_type, lots = m.groups()
+    sym = (sym or symbol_default).replace(" ", "")
+    sym, _ = _underlying(sym)
+    return {"transaction_type": side, "symbol": sym, "strike": float(strike), "option_type": opt_type, "lots": int(lots)}
+
+
+def create_preview(path, chat_id, instruction, targets=None):
+    parsed = parse_instruction(instruction)
+    sym, expiry = selected_expiry(path, chat_id)
+    if not expiry or sym != parsed["symbol"]:
+        raise DeskError(f"Select {parsed['symbol']} expiry first using /expiries {parsed['symbol']} then /chain {parsed['symbol']} YYYY-MM-DD.")
+    if parsed["lots"] > MAX_LOTS:
+        raise DeskError(f"Requested {parsed['lots']} lots exceeds MANUAL_TRADE_MAX_LOTS={MAX_LOTS}. No preview created. Review risk limits before increasing this setting.")
+    sym, _, contracts, rows = _chain(sym, expiry)
+    matches = [r for r in rows if abs(float(r.get("strike_price") or 0)-parsed["strike"])<0.001]
+    if len(matches) != 1: raise DeskError("Requested strike is not uniquely present in the selected expiry chain.")
+    opt = _opt(matches[0], parsed["option_type"])
+    lot, meta = _lot_and_meta(contracts, expiry, parsed["strike"], parsed["option_type"])
+    if not opt["instrument_key"] or opt["bid"] <= 0 or opt["ask"] <= 0:
+        raise DeskError("Live bid/ask or instrument key missing; order preview blocked.")
+    spread = (opt["ask"]-opt["bid"])/max(opt["ask"],0.01)
+    if spread > SPREAD_LIMIT: raise DeskError(f"Bid/ask spread {spread:.1%} exceeds MANUAL_TRADE_MAX_SPREAD_PCT={SPREAD_LIMIT:.0%}.")
+    qty = lot * parsed["lots"]
+    price = opt["bid"] if parsed["transaction_type"] == "SELL" else opt["ask"]
+    if parsed["transaction_type"] == "SELL" and not ALLOW_NAKED_SELLS:
+        raise DeskError("Single-leg option selling is blocked by default. Use /delta for a defined-risk iron-condor idea, or explicitly review and enable ALLOW_NAKED_OPTION_SELLS only after configuring per-account margin and risk controls.")
+    target_keys = targets or ["MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"]
+    allowed = {"MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"}
+    if not target_keys or any(x not in allowed for x in target_keys) or len(set(target_keys)) != len(target_keys):
+        raise DeskError("Invalid account targets.")
+    payload = {**parsed, "expiry": expiry, "instrument_key": opt["instrument_key"],
+               "tradingsymbol": meta.get("trading_symbol") or meta.get("tradingsymbol"),
+               "lot_size": lot, "quantity": qty, "limit_price": round(price,2),
+               "bid": opt["bid"], "ask": opt["ask"], "ltp": opt["ltp"],
+               "delta": opt["delta"], "iv": opt["iv"], "targets": target_keys,
+               "product_upstox": os.getenv("MANUAL_UPSTOX_PRODUCT", copy_trading.PRODUCT_UPSTOX_DEFAULT),
+               "product_zerodha": os.getenv("MANUAL_ZERODHA_PRODUCT", copy_trading.PRODUCT_KITE_DEFAULT)}
+    pid = hashlib.sha256((str(chat_id)+datetime.now(IST).isoformat()+json.dumps(payload,sort_keys=True)).encode()).hexdigest()[:8].upper()
+    created = datetime.now(IST); expires = created + timedelta(seconds=PREVIEW_SECONDS)
+    with _db(path) as c:
+        c.execute("INSERT INTO option_trade_previews(preview_id,chat_id,payload,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                  (pid,str(chat_id),json.dumps(payload),"PREVIEW",created.isoformat(),expires.isoformat()))
+    return (f"FINANDATA ORDER PREVIEW {pid}\n{parsed['transaction_type']} {sym} {parsed['strike']:.0f} {parsed['option_type']} | Expiry {expiry}\n"
+            f"Requested size: {parsed['lots']} lots × {lot} = {qty} units per account\n"
+            f"Snapshot: bid ₹{opt['bid']:.2f} | ask ₹{opt['ask']:.2f} | LTP ₹{opt['ltp']:.2f} | Δ {_fmt_num(opt['delta'],3)} | IV {_fmt_num(opt['iv'],1)}\n"
+            f"Proposed LIMIT price: ₹{price:.2f}\nTargets: {', '.join(target_keys)}\n"
+            f"Accounts configured: MASTER={'yes' if copy_trading.MASTER_TOKEN else 'no'}, UPSTOX={'yes' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'no'}, UPSTOX2={'yes' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'no'}, ZERODHA={'yes' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'no'}\n"
+            f"Preview expires: {expires.strftime('%H:%M:%S')} IST\n\n"
+            f"No order has been placed. Confirm with /tradeconfirm {pid}. This command will be rejected unless all live-trading, risk, market-hours and static-IP gates are enabled.")
+
+
+def _zerodha_contract(symbol, expiry, strike, opt_type):
+    matches = []
+    for row in copy_trading._zerodha_nfo_instruments():
+        try:
+            if row.get("name","").upper() != symbol.upper(): continue
+            if row.get("instrument_type","").upper() != opt_type: continue
+            if abs(float(row.get("strike") or 0)-strike) > 0.001: continue
+            if row.get("expiry") != expiry: continue
+            matches.append(row)
+        except (TypeError, ValueError):
+            continue
+    if len(matches) != 1:
+        raise DeskError(f"Zerodha contract lookup returned {len(matches)} matches for {expiry} {strike:g} {opt_type}; refusing to guess.")
+    return matches[0]
+
+
+def _account_tokens():
+    return {"MASTER": copy_trading.MASTER_TOKEN,
+            "UPSTOX": copy_trading.UPSTOX_FOLLOWER_TOKEN,
+            "UPSTOX2": copy_trading.UPSTOX_FOLLOWER2_TOKEN}
+
+
+def _place_upstox(account, payload, leg, tag):
+    token = _account_tokens().get(account)
+    if not token: raise DeskError(f"{account} Upstox token is not configured.")
+    order = {"quantity": int(leg["quantity"]), "product": payload["product_upstox"],
+             "validity":"DAY", "price":float(leg["price"]), "tag":tag,
+             "instrument_token":leg["instrument_key"], "order_type":"LIMIT",
+             "transaction_type":leg["action"], "disclosed_quantity":0,
+             "trigger_price":0, "is_amo":False, "slice":True}
+    result = copy_trading._upstox_request("POST", "/v3/order/place", token, data=order, order=True)
+    return str(result.get("order_id") or (result.get("order_ids") or [""])[0]), result
+
+
+def _place_zerodha(payload, leg, tag):
+    if os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() != "true":
+        raise DeskError("ZERODHA_STATIC_IP_CONFIRMED is not true; Zerodha live order routing is blocked.")
+    if os.getenv("UPSTOX_SSH_TUNNEL_ENABLED", "false").lower() != "true":
+        raise DeskError("Upstox/Lightsail SSH SOCKS tunnel is not enabled; Zerodha static-IP routing is not verified.")
+    if not copy_trading.KITE_API_KEY or not copy_trading.KITE_ACCESS_TOKEN:
+        raise DeskError("Zerodha API key/access token is not configured.")
+    contract = _zerodha_contract(payload["symbol"], payload["expiry"], leg["strike"], leg["type"])
+    qty = int(leg["quantity"])
+    kite_lot = int(float(contract.get("lot_size") or 0))
+    if kite_lot <= 0 or qty % kite_lot:
+        raise DeskError("Zerodha lot-size metadata is missing or differs from Upstox; refusing to submit.")
+    product = payload["product_zerodha"]
+    if product not in ("MIS", "NRML"):
+        raise DeskError("MANUAL_ZERODHA_PRODUCT must be MIS or NRML.")
+    data = {"exchange":"NFO", "tradingsymbol":contract["tradingsymbol"],
+            "transaction_type":leg["action"], "quantity":qty,
+            "product":product, "order_type":"LIMIT", "validity":"DAY",
+            "price":float(leg["price"]), "tag":tag[:20]}
+    result = copy_trading._kite_request("POST", "/orders/regular", data)
+    return str(result.get("order_id") or ""), result
+
+
+def _validate_fresh_quotes(payload, selected_legs=None):
+    sym, _, _, rows = _chain(payload["symbol"], payload["expiry"])
+    max_drift = float(os.getenv("MANUAL_TRADE_MAX_PRICE_DRIFT_PCT", "0.03"))
+    legs = selected_legs if selected_legs is not None else (payload.get("legs") or [{"strike":payload["strike"],"type":payload["option_type"],
+                                    "action":payload["transaction_type"],"price":payload["limit_price"]}])
+    for leg in legs:
+        match = [r for r in rows if abs(float(r.get("strike_price") or 0)-float(leg["strike"]))<0.001]
+        if len(match) != 1: raise DeskError("Contract disappeared from fresh option chain; request a new preview.")
+        quote = _opt(match[0], leg["type"])
+        live_px = quote["bid"] if leg["action"] == "SELL" else quote["ask"]
+        if live_px <= 0: raise DeskError("Fresh executable bid/ask is unavailable; request a new preview.")
+        old_px = float(leg["price"])
+        drift = abs(live_px-old_px)/max(old_px,0.01)
+        if drift > max_drift:
+            raise DeskError(f"{leg['strike']:.0f}{leg['type']} quote moved {drift:.1%} since preview (limit {max_drift:.1%}); request a fresh preview.")
+
+
+def confirm(path, chat_id, preview_id, kill_switch=False):
+    if kill_switch: raise DeskError("Trading kill switch is ON. No orders submitted.")
+    if not LIVE_ENABLED or os.getenv("TRADING_MODE", "paper").lower() != "live" or os.getenv("LIVE_TRADING_ENABLED", "false").lower() != "true":
+        raise DeskError("Live order gates are OFF. Require MANUAL_TRADE_LIVE_ENABLED=true, TRADING_MODE=live and LIVE_TRADING_ENABLED=true.")
+    if os.getenv("UPSTOX_SSH_TUNNEL_ENABLED", "false").lower() != "true":
+        raise DeskError("Lightsail SSH tunnel is not enabled. Live multi-account execution is blocked to prevent an unverified outbound IP.")
+    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
+        raise DeskError("Explicit TELEGRAM_ALLOWED_CHAT_IDS allow-list is required for live order execution.")
+    n = datetime.now(IST)
+    if n.weekday() >= 5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0) <= n <= n.replace(hour=15,minute=30,second=0,microsecond=0)):
+        raise DeskError("Live manual orders are restricted to regular NSE market hours, weekdays 09:15–15:30 IST.")
+    with _db(path) as c:
+        row = c.execute("SELECT * FROM option_trade_previews WHERE preview_id=? AND chat_id=?", (preview_id,str(chat_id))).fetchone()
+        if not row: raise DeskError("Preview not found for this Telegram chat.")
+        if row["status"] != "PREVIEW": raise DeskError(f"Preview status is {row['status']}; duplicate submission blocked.")
+        if datetime.fromisoformat(row["expires_at"]) < n: raise DeskError("Preview expired. Request a fresh quote and preview.")
+        # Atomic claim: prevent duplicate Telegram updates from submitting twice.
+        changed = c.execute("UPDATE option_trade_previews SET status='EXECUTING' WHERE preview_id=? AND status='PREVIEW'", (preview_id,)).rowcount
+        if changed != 1: raise DeskError("Preview is already being processed; duplicate submission blocked.")
+        payload = json.loads(row["payload"])
+    token_map=_account_tokens()
+    missing=[a for a in payload["targets"] if a in token_map and not token_map[a]]
+    if "ZERODHA" in payload["targets"]:
+        if not (copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN): missing.append("ZERODHA_API_CREDENTIALS")
+        if os.getenv("ZERODHA_STATIC_IP_CONFIRMED","false").lower() != "true": missing.append("ZERODHA_STATIC_IP_CONFIRMED")
+    if missing:
+        with _db(path) as c:
+            c.execute("UPDATE option_trade_previews SET status='PREFLIGHT_FAILED',result=? WHERE preview_id=?",
+                      (json.dumps({"missing":missing}),preview_id))
+        raise DeskError("Preflight failed before any order was sent: " + ", ".join(missing))
+    try:
+        _validate_fresh_quotes(payload)
+    except Exception as exc:
+        with _db(path) as c:
+            c.execute("UPDATE option_trade_previews SET status='STALE',result=? WHERE preview_id=?",
+                      (json.dumps({"reason":str(exc)}),preview_id))
+        raise
+    results=[]; errors=[]
+    if payload.get("strategy") == "IRON_CONDOR":
+        # Stage 1: submit only protective long wings. Short legs are not sent
+        # until the user runs /tradecontinue and every wing is confirmed filled.
+        legs=payload["legs"][:2]
+    elif payload.get("legs"):
+        legs=payload["legs"]
+    else:
+        legs=[{"instrument_key":payload["instrument_key"],"strike":payload["strike"],
+               "type":payload["option_type"],"action":payload["transaction_type"],
+               "quantity":payload["quantity"],"price":payload["limit_price"]}]
+    for account in payload["targets"]:
+        account_results=[]; failed=False
+        for index, leg in enumerate(legs, start=1):
+            tag=("FND"+hashlib.sha256((preview_id+account+str(index)).encode()).hexdigest()[:12]).upper()
+            try:
+                if account == "ZERODHA": oid, raw = _place_zerodha(payload, leg, tag)
+                else: oid, raw = _place_upstox(account, payload, leg, tag)
+                account_results.append({"leg":index,"side":leg["action"],"strike":leg["strike"],"type":leg["type"],"status":"SUBMITTED","order_id":oid})
+            except Exception as exc:
+                account_results.append({"leg":index,"side":leg["action"],"strike":leg["strike"],"type":leg["type"],"status":"FAILED_OR_UNKNOWN","error":str(exc)})
+                failed=True
+                break
+        results.append({"account":account,"status":"PARTIAL_OR_UNKNOWN" if failed else "SUBMITTED","legs":account_results})
+        if failed: errors.append(account)
+    staged = payload.get("strategy") == "IRON_CONDOR"
+    status = ("WINGS_SUBMITTED" if staged and not errors else "PARTIAL_OR_UNKNOWN" if errors else "SUBMITTED")
+    result_doc={"accounts":results,"wings_submitted_at":datetime.now(IST).isoformat() if staged else None}
+    with _db(path) as c:
+        c.execute("UPDATE option_trade_previews SET status=?,result=? WHERE preview_id=?",
+                  (status,json.dumps(result_doc,default=str),preview_id))
+    lines=[f"FINANDATA MULTI-ACCOUNT ORDER RESULT | {preview_id}"]
+    for x in results:
+        lines.append(f"{x['account']}: {x['status']}")
+        for leg_result in x.get("legs", []):
+            lines.append(f"  Leg {leg_result['leg']}: {leg_result['side']} {leg_result['strike']:.0f}{leg_result['type']} | {leg_result['status']} | {leg_result.get('order_id', leg_result.get('error','—'))}")
+    if staged and not errors:
+        lines.append(f"Protective wings submitted. Check that BOTH wings are FILLED in all four accounts, then run /tradecontinue {preview_id}. Short legs have NOT been sent.")
+    else:
+        lines.append("Submitted is not the same as filled. Check each broker order book. FAILED_OR_UNKNOWN must be reconciled before any retry; do not resubmit blindly.")
+    return "\n".join(lines)
+
+
+
+def _account_order_book(account):
+    if account == "ZERODHA":
+        data = copy_trading._kite_request("GET", "/orders")
+        return data if isinstance(data, list) else data.get("orders", [])
+    token = _account_tokens().get(account)
+    if not token: raise DeskError(f"{account} Upstox token is not configured.")
+    data = copy_trading._upstox_request("GET", "/v2/order/retrieve-all", token, order=True)
+    return data if isinstance(data, list) else data.get("orders", data.get("data", []))
+
+
+def continue_delta_trade(path, chat_id, preview_id, kill_switch=False):
+    if kill_switch: raise DeskError("Trading/risk kill switch is ON. No short legs submitted.")
+    if not LIVE_ENABLED or os.getenv("TRADING_MODE", "paper").lower() != "live" or os.getenv("LIVE_TRADING_ENABLED", "false").lower() != "true":
+        raise DeskError("Live order gates are OFF. No short legs submitted.")
+    if os.getenv("UPSTOX_SSH_TUNNEL_ENABLED", "false").lower() != "true":
+        raise DeskError("Lightsail tunnel is not enabled. No short legs submitted.")
+    with _db(path) as c:
+        row=c.execute("SELECT * FROM option_trade_previews WHERE preview_id=? AND chat_id=?",(preview_id,str(chat_id))).fetchone()
+        if not row: raise DeskError("Preview not found for this Telegram chat.")
+        if row["status"] != "WINGS_SUBMITTED": raise DeskError(f"Preview status is {row['status']}; /tradecontinue is only valid after successful wing submission.")
+        payload=json.loads(row["payload"]); result_doc=json.loads(row["result"] or "{}")
+    wing_time=datetime.fromisoformat(result_doc.get("wings_submitted_at") or row["created_at"])
+    if datetime.now(IST)-wing_time > timedelta(minutes=10):
+        raise DeskError("Protective-wing submission is older than 10 minutes. Reconcile/cancel manually; no short legs sent.")
+    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS","").strip():
+        raise DeskError("Explicit TELEGRAM_ALLOWED_CHAT_IDS allow-list is required.")
+    n=datetime.now(IST)
+    if n.weekday()>=5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0)<=n<=n.replace(hour=15,minute=30,second=0,microsecond=0)):
+        raise DeskError("NSE market is closed; no short legs submitted.")
+    missing=[a for a,t in _account_tokens().items() if a in payload["targets"] and not t]
+    if "ZERODHA" in payload["targets"] and not (copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN):
+        missing.append("ZERODHA_API_CREDENTIALS")
+    if missing: raise DeskError("Missing account credentials; no short legs submitted: "+", ".join(missing))
+    if "ZERODHA" in payload["targets"] and os.getenv("ZERODHA_STATIC_IP_CONFIRMED","false").lower() != "true":
+        raise DeskError("Zerodha static IP confirmation is missing; no short legs submitted.")
+    # Verify every protective wing has fully filled before any short option is sent.
+    not_filled=[]
+    account_results={x["account"]:x for x in result_doc.get("accounts",[])}
+    for account in payload["targets"]:
+        account_result=account_results.get(account) or {}
+        submitted=account_result.get("legs",[])
+        if len(submitted)!=2 or any(x.get("status")!="SUBMITTED" or not x.get("order_id") for x in submitted):
+            not_filled.append(f"{account}: missing/uncertain protective wing order IDs")
+            continue
+        try:
+            book=_account_order_book(account)
+            by_id={str(x.get("order_id") or x.get("order_id")):x for x in book if isinstance(x,dict)}
+            for item in submitted:
+                order=by_id.get(str(item["order_id"]))
+                if not order:
+                    not_filled.append(f"{account}: order {item['order_id']} not found in broker order book")
+                    continue
+                st=str(order.get("status") or "").upper()
+                filled=int(order.get("filled_quantity") or order.get("filled",0) or 0)
+                qty=int(order.get("quantity") or order.get("quantity",0) or 0)
+                if st not in ("COMPLETE","COMPLETED","FILLED") and not (qty>0 and filled>=qty):
+                    not_filled.append(f"{account}: wing order {item['order_id']} status {st or 'UNKNOWN'}; filled {filled}/{qty}")
+        except Exception as exc:
+            not_filled.append(f"{account}: order-book check failed ({exc})")
+    if not_filled:
+        return "NO SHORT LEGS SENT. Protective wings must be fully filled in every target account:\n"+"\n".join(not_filled)
+    short_legs=payload.get("legs",[])[2:]
+    if len(short_legs)!=2: raise DeskError("Saved condor preview does not contain the expected two short legs.")
+    _validate_fresh_quotes(payload,short_legs)
+    with _db(path) as c:
+        changed=c.execute("UPDATE option_trade_previews SET status='EXECUTING' WHERE preview_id=? AND status='WINGS_SUBMITTED'",(preview_id,)).rowcount
+        if changed!=1: raise DeskError("Preview already being processed; duplicate short-leg submission blocked.")
+    final_accounts=[]; errors=[]
+    for account in payload["targets"]:
+        leg_results=[]
+        for index,leg in enumerate(short_legs,start=3):
+            tag=("FND"+hashlib.sha256((preview_id+account+str(index)).encode()).hexdigest()[:12]).upper()
+            try:
+                if account=="ZERODHA": oid,raw=_place_zerodha(payload,leg,tag)
+                else: oid,raw=_place_upstox(account,payload,leg,tag)
+                leg_results.append({"leg":index,"side":leg["action"],"strike":leg["strike"],"type":leg["type"],"status":"SUBMITTED","order_id":oid})
+            except Exception as exc:
+                leg_results.append({"leg":index,"side":leg["action"],"strike":leg["strike"],"type":leg["type"],"status":"FAILED_OR_UNKNOWN","error":str(exc)})
+                errors.append(account)
+                break
+        final_accounts.append({"account":account,"short_legs":leg_results})
+    status="PARTIAL_OR_UNKNOWN" if errors else "SUBMITTED"
+    result_doc["short_leg_results"]=final_accounts
+    with _db(path) as c:
+        c.execute("UPDATE option_trade_previews SET status=?,result=? WHERE preview_id=?",(status,json.dumps(result_doc,default=str),preview_id))
+    lines=[f"FINANDATA DELTA-NEUTRAL SHORT-LEG RESULT | {preview_id}"]
+    for account in final_accounts:
+        lines.append(account["account"])
+        for leg in account["short_legs"]:
+            lines.append(f"  {leg['side']} {leg['strike']:.0f}{leg['type']}: {leg['status']} | {leg.get('order_id',leg.get('error','—'))}")
+    lines.append("Check fills and positions in every broker account. A submission is not a fill. Reconcile uncertain orders before any retry.")
+    return "\n".join(lines)

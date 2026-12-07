@@ -10,6 +10,7 @@ import performance
 import risk_engine
 import ai_quant
 import upstox_transport
+import option_desk
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -1044,8 +1045,15 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + FOUR-ACCOUNT DASHBOARD + RISK ENGI
 /technicals - NIFTY post-market support/resistance analysis
 /nifty - NIFTY snapshot
 /banknifty - BANK NIFTY snapshot
-/options - NIFTY option-chain PCR/OI
-/bankoptions - BANK NIFTY option-chain PCR/OI
+/options - NIFTY option-chain PCR/OI snapshot
+/bankoptions - BANK NIFTY option-chain PCR/OI snapshot
+/expiries [NIFTY|BANKNIFTY] - List live option expiries
+/chain NIFTY|BANKNIFTY YYYY-MM-DD - Select expiry and show the full option chain
+/delta [NIFTY|BANKNIFTY] [YYYY-MM-DD] [LOTS] - Delta-neutral defined-risk iron-condor idea
+SELL NIFTY 25400 PE 1 LOT - Create a multi-account limit-order preview for selected expiry
+BUY NIFTY 25400 PE 1 LOT - Create a multi-account limit-order preview for selected expiry
+/tradeconfirm PREVIEW_ID - Submit single order or protective wings (live gates required)
+/tradecontinue PREVIEW_ID - Submit condor short legs only after all protective wings are filled
 /positions [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA] - Account positions, P&L and position Greeks (read-only)
 /greeks [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA] - Delta, Gamma, Vega and Theta by account and combined
 /stress - NIFTY ±200-point, IV ±2-vol-point and one-day Theta portfolio scenarios
@@ -1178,6 +1186,42 @@ def handle_update(update):
         elif cmd=="/banknifty": answer=json.dumps(analyse_symbol("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY),indent=2,default=str)
         elif cmd=="/options": answer=options_report(False)
         elif cmd=="/bankoptions": answer=options_report(True)
+        elif cmd=="/expiries":
+            parts=text_in.split()
+            answer=option_desk.expiry_text(parts[1] if len(parts)>1 else "NIFTY")
+        elif cmd=="/chain":
+            parts=text_in.split()
+            if len(parts)!=3: raise RuntimeError("Usage: /chain NIFTY|BANKNIFTY YYYY-MM-DD")
+            answer=option_desk.chain_text(DB_PATH,chat,parts[1],parts[2])
+        elif cmd=="/delta":
+            parts=text_in.split()
+            selected_symbol, selected_date=option_desk.selected_expiry(DB_PATH,chat)
+            if len(parts)==1:
+                sym, exp = selected_symbol or "NIFTY", selected_date
+                lots=1
+            elif len(parts)==2:
+                sym, exp, lots = parts[1], selected_date, 1
+            elif len(parts)==3:
+                sym, exp, lots = parts[1], parts[2], 1
+            elif len(parts)==4:
+                sym, exp, lots = parts[1], parts[2], int(parts[3])
+            else: raise RuntimeError("Usage: /delta [NIFTY|BANKNIFTY] [YYYY-MM-DD] [LOTS]")
+            if not exp: raise RuntimeError("Select an expiry first with /expiries and /chain.")
+            answer=option_desk.create_delta_preview(DB_PATH,chat,sym,exp,int(lots))
+        elif cmd=="/tradeconfirm":
+            parts=text_in.split()
+            if len(parts)!=2: raise RuntimeError("Usage: /tradeconfirm PREVIEW_ID")
+            answer=option_desk.confirm(DB_PATH,chat,parts[1].strip(),
+                                       trading_killed() or risk_engine.setting(DB_PATH,"risk_lock","0")=="1")
+            audit_trade(chat,"MULTI_ACCOUNT_TRADE_CONFIRM",{"preview_id":parts[1].strip(),"result":answer})
+        elif cmd=="/tradecontinue":
+            parts=text_in.split()
+            if len(parts)!=2: raise RuntimeError("Usage: /tradecontinue PREVIEW_ID")
+            answer=option_desk.continue_delta_trade(DB_PATH,chat,parts[1].strip(),
+                                       trading_killed() or risk_engine.setting(DB_PATH,"risk_lock","0")=="1")
+            audit_trade(chat,"MULTI_ACCOUNT_TRADE_CONTINUE",{"preview_id":parts[1].strip(),"result":answer})
+        elif cmd in ("buy","sell"):
+            answer=option_desk.create_preview(DB_PATH,chat,text_in)
         elif cmd=="/newsstatus": answer=news_source_status()
         elif cmd=="/news":
             collect_news()
@@ -1418,9 +1462,10 @@ def scheduler_loop():
         STOP.wait(10)
 
 def main():
-    # Start the Upstox-only SSH tunnel before any worker thread can call the broker.
+    # Start the restricted Lightsail SOCKS tunnel before Upstox or Kite API calls.
     upstox_transport.start_tunnel()
     init_db()
+    option_desk.init_db(DB_PATH)
     copy_trading.init_db(DB_PATH)
     performance.init_db(DB_PATH)
     risk_engine.init_db(DB_PATH)

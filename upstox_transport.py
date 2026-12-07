@@ -1,7 +1,7 @@
-"""Secure Upstox-only transport through an SSH SOCKS5 tunnel.
+"""Secure broker API transport through an SSH SOCKS5 tunnel.
 
-The tunnel is opt-in. When enabled, all Upstox REST calls use the local SOCKS5
-proxy; Telegram, news feeds, Zerodha and other traffic remain direct.
+The tunnel is opt-in. When enabled, Upstox and Kite API REST calls use the
+local SOCKS5 proxy; Telegram, news feeds and other traffic remain direct.
 SSH host-key checking is strict and requires an explicit known_hosts entry.
 """
 from __future__ import annotations
@@ -144,8 +144,12 @@ def start_tunnel() -> None:
         try:
             _socks_connect_test("api.upstox.com")
             _socks_connect_test("api-hft.upstox.com")
+            check_urls = ["https://api.upstox.com/", "https://api-hft.upstox.com/"]
+            if os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() == "true":
+                _socks_connect_test("api.kite.trade")
+                check_urls.append("https://api.kite.trade/")
             # TLS verification and HTTP response validate the full requests/PySocks path.
-            for url in ("https://api.upstox.com/", "https://api-hft.upstox.com/"):
+            for url in check_urls:
                 response = requests.get(url, proxies=_PROXIES, timeout=10)
                 LOG.info("Upstox tunnel endpoint check %s returned HTTP %s", url, response.status_code)
             LOG.info("Upstox SSH SOCKS tunnel is ready via %s", HOST)
@@ -158,7 +162,7 @@ def start_tunnel() -> None:
 
 
 def request(method: str, url: str, **kwargs: Any) -> requests.Response:
-    """Make an Upstox request through SOCKS when enabled; never proxy other brokers."""
+    """Make broker API requests through the restricted SOCKS tunnel when enabled."""
     if ENABLED:
         if _PROCESS is None or _PROCESS.poll() is not None:
             raise RuntimeError("Upstox SSH tunnel is enabled but is not running; refusing direct API fallback")

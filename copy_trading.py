@@ -98,7 +98,9 @@ def _kite_headers():
 
 
 def _kite_request(method, path, data=None):
-    r = requests.request(method, KITE_API + path, headers=_kite_headers(), data=data, timeout=REQUEST_TIMEOUT)
+    # Route Kite API traffic through the same verified Lightsail SOCKS tunnel
+    # when enabled. The Lightsail PermitOpen allow-list must include api.kite.trade:443.
+    r = upstox_transport.request(method, KITE_API + path, headers=_kite_headers(), data=data, timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     j = r.json()
     if j.get("status") == "error":
@@ -185,7 +187,7 @@ def _zerodha_nfo_instruments():
         return _INSTRUMENT_CACHE["rows"]
     if not KITE_API_KEY or not KITE_ACCESS_TOKEN:
         raise CopyError("Zerodha API credentials are missing; cannot resolve the NIFTY contract.")
-    r = requests.get(KITE_API + "/instruments/NFO", headers={"X-Kite-Version":"3",
+    r = upstox_transport.request("GET", KITE_API + "/instruments/NFO", headers={"X-Kite-Version":"3",
                     "Authorization":f"token {KITE_API_KEY}:{KITE_ACCESS_TOKEN}"}, timeout=30)
     r.raise_for_status()
     rows = list(csv.DictReader(io.StringIO(r.text)))

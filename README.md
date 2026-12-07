@@ -560,3 +560,27 @@ Telegram quantity syntax (exchange units):
 - `/copyqty MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY` — set each follower independently.
 
 The old two-follower syntax remains supported for existing workflows. The new follower starts unconfigured and cannot receive live orders until its own access token is configured and its connection is verified. Historical daily realised-P&L ingestion for this fourth account is not yet included; risk coverage will therefore report incomplete data rather than treating missing P&L as zero. Keep `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false` until all accounts are individually reconciled.
+
+
+## V9.5 Telegram option chain and manual multi-account order desk
+
+New Telegram commands:
+
+- `/expiries NIFTY` or `/expiries BANKNIFTY` lists live contract expiries.
+- `/chain NIFTY YYYY-MM-DD` selects the expiry for this Telegram chat and prints the complete returned chain (CE/PE bid, ask, LTP, OI, delta and IV).
+- `/delta NIFTY YYYY-MM-DD 1` builds a defined-risk, four-leg delta-neutral iron-condor preview using live Greeks and bid/ask. It places no orders until `/tradeconfirm PREVIEW_ID`.
+- Natural-language `BUY NIFTY 25400 PE 1 LOT` or `SELL NIFTY 25400 PE 1 LOT` creates a single-leg multi-account limit-order preview. A single-leg short option is blocked by default; do not enable `ALLOW_NAKED_OPTION_SELLS` without independent margin and risk controls. If no underlying is written, NIFTY is assumed.
+- `/tradeconfirm PREVIEW_ID` confirms a still-valid preview. The default targets are Rakesh (master Upstox), Upstox follower 1, Upstox follower 2 and Manisha (Zerodha).
+- `/tradecontinue PREVIEW_ID` submits the two short legs of a delta-neutral condor only after the bot independently verifies that both protective wings are fully filled in every target account.
+
+Safety defaults: `MANUAL_TRADE_LIVE_ENABLED=false`, `LIVE_TRADING_ENABLED=false`, `COPY_LIVE_ENABLED=false`, `MANUAL_TRADE_MAX_LOTS=1`, and `ALLOW_NAKED_OPTION_SELLS=false`. Every preview is a LIMIT order, expires quickly, is tied to the originating Telegram chat, and can be confirmed only once. All broker orders are submitted sequentially; if a leg fails for an account, later legs for that account are stopped. A failed/unknown result must be reconciled in the broker order book before any retry. A submission acknowledgement is not a fill.
+
+For Zerodha static-IP routing, the Lightsail SSH restricted forwarding rule must include `api.kite.trade:443`. In `/etc/ssh/sshd_config.d/finandata-proxy.conf`, the `PermitOpen` line should include all of:
+
+```text
+PermitOpen api-hft.upstox.com:443 api.upstox.com:443 wsportfolioupdate-api.upstox.com:443 api.kite.trade:443
+```
+
+Validate with `sudo sshd -t` and reload SSH. Do not enable unrestricted forwarding. Set `ZERODHA_STATIC_IP_CONFIRMED=true` only after the Zerodha developer profile shows the Lightsail static IP whitelisted. Zerodha Kite API calls are routed through the same SOCKS transport when the tunnel is enabled.
+
+Live order confirmation requires all of: `MANUAL_TRADE_LIVE_ENABLED=true`, `TRADING_MODE=live`, `LIVE_TRADING_ENABLED=true`, `UPSTOX_SSH_TUNNEL_ENABLED=true`, explicit `TELEGRAM_ALLOWED_CHAT_IDS`, no trading/risk kill switch, and credentials for every target account. Keep live gates OFF until each account has been separately verified and broker/exchange algo permissions are confirmed.
