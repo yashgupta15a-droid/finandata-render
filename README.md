@@ -220,11 +220,11 @@ This package is not certified by Upstox. API schemas, account permissions, excha
 
 # V7 — Three-account historical performance dashboard
 
-V7 adds a read-only historical P&L module without replacing the existing market monitor, Iron Condor workflow, three-account positions view, or NIFTY-options copy engine.
+V7 adds a read-only historical P&L module without replacing the existing market monitor, Iron Condor workflow, four-account positions view, or NIFTY-options copy engine.
 
 ## Historical performance commands
 
-- `/dashboard` — current three-account positions followed by the latest imported historical performance report.
+- `/dashboard` — current four-account positions followed by the latest imported historical performance report.
 - `/performance` — combined realised net P&L for the latest common imported report period.
 - `/optionspnl` — options/F&O net P&L by account and combined.
 - `/equitypnl` — equity realised net P&L by account and combined. Unrealised holdings P&L is excluded.
@@ -273,7 +273,8 @@ V6 adds a separate copy-trading subsystem while preserving the existing V5 marke
 
 - **Master:** Upstox Account 1. Orders are detected from the Upstox Portfolio Stream Feed, including orders placed through the Upstox app/web.
 - **Follower 1:** Upstox Account 2, using its own access token.
-- **Follower 2:** Zerodha Account 3, using its own Kite Connect API key and daily access token.
+- **Follower 2:** Additional Upstox account, using `FOLLOWER2_UPSTOX_ACCESS_TOKEN`.
+- **Follower 3:** Zerodha account, using its own Kite Connect API key and daily access token.
 - **Scope:** NIFTY options only. Other symbols, BANKNIFTY, equities, futures and unsupported varieties are ignored/rejected.
 
 ## Telegram commands
@@ -288,7 +289,7 @@ V6 adds a separate copy-trading subsystem while preserving the existing V5 marke
 - `/copykill` — stop monitoring and request cancellation of mapped pending follower orders. It does not close filled positions.
 - `/copyunkill` — clear the copy kill switch; monitoring remains off until `/copyon`.
 
-The bot prompts for quantities when it detects a new eligible master order. It does not assume a multiplier. A quantity update on the master does not infer follower quantities; it prompts for `/copyresize`. If the master order is already filled before you enter follower quantities, the follower order is necessarily delayed and may execute at a different price. Live MARKET copies are blocked by default.
+The bot prompts for quantities for all three follower accounts when it detects a new eligible master order. It does not assume a multiplier. A quantity update on the master does not infer follower quantities; it prompts for `/copyresize`. If the master order is already filled before you enter follower quantities, the follower order is necessarily delayed and may execute at a different price. Live MARKET copies are blocked by default.
 
 ## Environment variables
 
@@ -366,7 +367,7 @@ The worker automatically attempts a read-only daily realised P&L sync after 15:4
 
 # Finandata V8 — Risk Management Engine
 
-V8 adds a persistent three-account risk-control foundation without replacing the existing market/news, historical P&L, Iron Condor, or copy-trading modules.
+V8 adds a persistent four-account risk-control foundation without replacing the existing market/news, historical P&L, Iron Condor, or copy-trading modules.
 
 ## Initial policy
 - Combined portfolio drawdown threshold: 5%.
@@ -402,7 +403,7 @@ The engine starts in monitoring mode. Configure the actual capital baselines and
 
 ## V9 — AI Quant Trading Assistant (NIFTY only)
 
-V9 adds an on-demand AI research assistant on top of the existing V8 worker. It uses the existing Upstox NIFTY candle and option-chain functions, stored news summaries, three-account position report and V8 risk snapshot as read-only context. It does not add broker tools to the AI model and does not permit the model to place, modify or cancel orders.
+V9 adds an on-demand AI research assistant on top of the existing V8 worker. It uses the existing Upstox NIFTY candle and option-chain functions, stored news summaries, four-account position report and V8 risk snapshot as read-only context. It does not add broker tools to the AI model and does not permit the model to place, modify or cancel orders.
 
 ### Render environment variables
 
@@ -421,7 +422,7 @@ Keep API keys only in Render Environment. Do not commit them to GitHub. Existing
 - `/aipreview QUESTION` — generate and save a non-executable NIFTY trade research preview (15-minute acknowledgement window).
 - `/aiconfirm PREVIEW_ID` — record that the owner has acknowledged the preview for manual review. This command does **not** place, modify, or cancel any broker order.
 
-AI context includes NIFTY candles/indicators, NIFTY option-chain aggregates, latest collected news, available three-account positions and V8 risk status. If a source is unavailable or incomplete, it is labelled as such; missing values are not filled with zero. The model is instructed not to invent premiums, Greeks, probabilities, margin, or market facts.
+AI context includes NIFTY candles/indicators, NIFTY option-chain aggregates, latest collected news, available four-account positions and V8 risk status. If a source is unavailable or incomplete, it is labelled as such; missing values are not filled with zero. The model is instructed not to invent premiums, Greeks, probabilities, margin, or market facts.
 
 ### Trade execution boundary
 
@@ -450,24 +451,27 @@ Before considering a completed master order for any manual late copy, verify the
 
 Follower quantities are **exchange units**, not lots. For live orders, quantities must be valid multiples of the current contract lot size and remain subject to the existing live gate, copy kill switch, risk lock, market-hours check, duplicate protection and broker-specific checks.
 
-- `/copyqty MASTER_ID UPSTOX 75` — target the Upstox follower only.
-- `/copyqty MASTER_ID ZERODHA 75` — target the Zerodha follower only.
-- `/copyqty MASTER_ID ALL 75` — use 75 units on both followers.
+- `/copyqty MASTER_ID UPSTOX 75` — target Upstox follower 1 only.
+- `/copyqty MASTER_ID UPSTOX2 75` — target Upstox follower 2 only.
+- `/copyqty MASTER_ID ZERODHA 75` — target Zerodha only.
+- `/copyqty MASTER_ID ALL 75` — same quantity on all three followers.
+- `/copyqty MASTER_ID ALL 75 150 75` — separate quantities for Upstox 1, Upstox 2 and Zerodha (exchange units).
 - `/copyqty MASTER_ID ALL 75 50` — use 75 Upstox units and 50 Zerodha units.
 - `/copyqty MASTER_ID 75 50` — legacy syntax retained (Upstox, Zerodha).
 - `/copytargets` — show configured follower credentials and live gates.
 
-`/copyresize` supports the same targeting syntax for existing pending follower orders. Selecting one follower preserves the other follower's currently recorded requested quantity. A resize does not create a missing follower mapping.
+`/copyresize` supports the same targeting syntax for existing pending follower orders, including `UPSTOX2`. Selecting one follower preserves the other follower's currently recorded requested quantity. A resize does not create a missing follower mapping.
 
 Only eligible OPEN master orders can enter ordinary `/copyqty`. COMPLETE orders still require read-only late-copy review; PARTIAL orders require reconciliation.
 
 ### Positions and Greeks
 
-- `/positions` or `/positions ALL` — all three accounts, open positions, P&L and position-level Greeks.
+- `/positions` or `/positions ALL` — all four accounts, open positions, P&L and position-level Greeks.
 - `/positions MASTER` — Upstox master.
-- `/positions UPSTOX` — Upstox follower.
+- `/positions UPSTOX` — first Upstox follower.
+- `/positions UPSTOX2` — second Upstox follower.
 - `/positions ZERODHA` — Zerodha follower.
-- `/greeks [ALL|MASTER|UPSTOX|ZERODHA]` — account and portfolio Delta, Gamma, Vega and Theta.
+- `/greeks [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA]` — account and portfolio Delta, Gamma, Vega and Theta.
 - `/stress` — Greek-based NIFTY ±200-point, implied-volatility ±2.0-vol-point and one-day Theta scenarios.
 
 Greeks are signed net quantity multiplied by per-contract option Greeks. Vega is displayed per one implied-volatility percentage point and Theta per day. The report uses available position Greeks first and otherwise maps positions to Upstox NIFTY option-chain Greeks. Missing data is shown as UNKNOWN/PARTIAL, never as zero. Equity positions have no option Greeks. If non-NIFTY options or unsupported expiries cannot be mapped, the relevant portfolio Greek is incomplete.
@@ -526,3 +530,16 @@ The dedicated `finandata-proxy` account should remain restricted to local TCP fo
 ### Safety and rollout
 
 Keep `COPY_LIVE_ENABLED=false`, `LIVE_TRADING_ENABLED=false`, and the copy kill switch ON while deploying and validating. The tunnel's successful `/` HTTP 404 checks prove network/TLS reachability only; they do not prove Upstox account authorization, IP registration, order permissions, or successful order placement. Verify broker IP registration and account-specific access separately before any live order test.
+
+
+## V9.3 — Fourth account / second Upstox follower
+
+Adds an independent second Upstox follower token (`FOLLOWER2_UPSTOX_ACCESS_TOKEN`) while retaining the original Upstox follower and Zerodha follower. The new account supports read-only profile/positions checks, pending-order status reconciliation, cancellation/modification, copy order submission, risk position snapshots and `/copytargets` visibility.
+
+Telegram quantity syntax (exchange units):
+- `/copyqty MASTER_ID UPSTOX QTY` — first Upstox follower.
+- `/copyqty MASTER_ID UPSTOX2 QTY` — second Upstox follower.
+- `/copyqty MASTER_ID ZERODHA QTY` — Zerodha follower.
+- `/copyqty MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY` — set each follower independently.
+
+The old two-follower syntax remains supported for existing workflows. The new follower starts unconfigured and cannot receive live orders until its own access token is configured and its connection is verified. Historical daily realised-P&L ingestion for this fourth account is not yet included; risk coverage will therefore report incomplete data rather than treating missing P&L as zero. Keep `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false` until all accounts are individually reconciled.

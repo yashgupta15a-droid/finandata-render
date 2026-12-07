@@ -1,7 +1,7 @@
 """Finandata V6 NIFTY-options master/follower copy engine.
 
 Default is PAPER mode. Live routing is fail-closed and requires explicit
-COPY_LIVE_ENABLED=true plus independent credentials for both followers.
+COPY_LIVE_ENABLED=true plus independent credentials for each follower account.
 Master events are sourced only from the Upstox master portfolio stream.
 """
 from __future__ import annotations
@@ -19,6 +19,7 @@ UPSTOX_ORDER_API = os.getenv("COPY_UPSTOX_ORDER_URL", "https://api-hft.upstox.co
 KITE_API = "https://api.kite.trade"
 MASTER_TOKEN = os.getenv("MASTER_UPSTOX_ACCESS_TOKEN", os.getenv("UPSTOX_ACCESS_TOKEN", "")).strip()
 UPSTOX_FOLLOWER_TOKEN = os.getenv("FOLLOWER_UPSTOX_ACCESS_TOKEN", "").strip()
+UPSTOX_FOLLOWER2_TOKEN = os.getenv("FOLLOWER2_UPSTOX_ACCESS_TOKEN", "").strip()
 KITE_API_KEY = os.getenv("ZERODHA_API_KEY", "").strip()
 KITE_ACCESS_TOKEN = os.getenv("ZERODHA_ACCESS_TOKEN", "").strip()
 LIVE_ENABLED = os.getenv("COPY_LIVE_ENABLED", "false").lower() == "true"
@@ -285,7 +286,7 @@ def _new_tag(master_id, broker):
     return "FND" + digest
 
 
-def _place_upstox(master, qty, tag):
+def _place_upstox(master, qty, tag, token):
     if master["variety"] not in ("SIMPLE", "REGULAR", ""):
         raise CopyError("Only regular/simple master orders can be copied.")
     payload = {"quantity": int(qty), "product": master["product"] or PRODUCT_UPSTOX_DEFAULT,
@@ -294,7 +295,7 @@ def _place_upstox(master, qty, tag):
                "instrument_token": master["instrument_key"], "order_type": master["order_type"],
                "transaction_type": master["transaction_type"], "disclosed_quantity": 0,
                "is_amo": False, "slice": False}
-    result = _upstox_request("POST", "/v3/order/place", UPSTOX_FOLLOWER_TOKEN, payload, order=True)
+    result = _upstox_request("POST", "/v3/order/place", token, payload, order=True)
     return str(result.get("order_id") or result.get("order_ids", [""])[0] or ""), result
 
 
@@ -359,8 +360,11 @@ def _copy_one(db_path, master, broker, qty):
                       {"mode":"paper", "master":master, "quantity":qty})
         return f"{broker}: PAPER order prepared, qty {qty}"
     try:
-        if broker == "UPSTOX":
-            oid, result = _place_upstox(master, qty, tag)
+        if broker in ("UPSTOX", "UPSTOX2"):
+            token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
+            if not token:
+                raise CopyError(f"{broker} access token is not configured in Render.")
+            oid, result = _place_upstox(master, qty, tag, token)
         elif broker == "ZERODHA":
             contract = _resolve_zerodha_contract(master["raw"])
             lot_size = int(contract.get("lot_size") or 0)
@@ -378,15 +382,16 @@ def _copy_one(db_path, master, broker, qty):
         raise
 
 
-def copy_quantities(db_path, master_order_id, upstox_qty, zerodha_qty):
-    upstox_qty, zerodha_qty = int(upstox_qty), int(zerodha_qty)
-    if upstox_qty < 0 or zerodha_qty < 0:
+def copy_quantities(db_path, master_order_id, upstox_qty, zerodha_qty, upstox2_qty=0):
+    # Preserve legacy positional order (UPSTOX, ZERODHA); new account is optional.
+    qtys = {"UPSTOX": int(upstox_qty), "UPSTOX2": int(upstox2_qty), "ZERODHA": int(zerodha_qty)}
+    if any(q < 0 for q in qtys.values()):
         raise CopyError("Follower quantities cannot be negative. Use 0 to skip a follower.")
-    if upstox_qty == 0 and zerodha_qty == 0:
+    if not any(qtys.values()):
         raise CopyError("Select at least one follower with a quantity greater than zero.")
     if _setting(db_path, "copy_kill", "0") == "1":
         raise CopyError("Copy kill switch is ON.")
-    if not (_is_nifty_option(_get_master_payload(db_path, master_order_id))):
+    if not _is_nifty_option(_get_master_payload(db_path, master_order_id)):
         raise CopyError("This master order is not a recognized NIFTY option order.")
     with _connect(db_path) as c:
         row = c.execute("SELECT payload,copy_state FROM copy_master_orders WHERE master_order_id=?", (str(master_order_id),)).fetchone()
@@ -411,49 +416,37 @@ def copy_quantities(db_path, master_order_id, upstox_qty, zerodha_qty):
         raise CopyError("Master order quantity is invalid.")
     if MODE == "live" and LIVE_ENABLED:
         missing = []
-        if not MASTER_TOKEN: missing.append("master Upstox token")
-        if int(upstox_qty) > 0 and not UPSTOX_FOLLOWER_TOKEN: missing.append("Upstox follower token")
-        if int(zerodha_qty) > 0 and (not KITE_API_KEY or not KITE_ACCESS_TOKEN):
-            missing.append("Zerodha API key/access token")
-        if int(zerodha_qty) > 0 and os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() != "true":
-            missing.append("confirmed Zerodha-whitelisted static outbound IP")
-        if missing:
-            raise CopyError("Live copy preflight blocked. Configure: " + ", ".join(missing) + ".")
+        if qtys["UPSTOX"] and not UPSTOX_FOLLOWER_TOKEN: missing.append("FOLLOWER_UPSTOX_ACCESS_TOKEN")
+        if qtys["UPSTOX2"] and not UPSTOX_FOLLOWER2_TOKEN: missing.append("FOLLOWER2_UPSTOX_ACCESS_TOKEN")
+        if qtys["ZERODHA"] and (not KITE_API_KEY or not KITE_ACCESS_TOKEN): missing.append("Zerodha API key/access token")
+        if qtys["ZERODHA"] and os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() != "true": missing.append("confirmed Zerodha-whitelisted static outbound IP")
+        if missing: raise CopyError("Live copy preflight blocked. Configure: " + ", ".join(missing) + ".")
         if master.get("is_amo"):
             raise CopyError("AMO master orders are not supported in this release; no follower order submitted.")
         n = datetime.now(IST)
         if n.weekday() >= 5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0) <= n <= n.replace(hour=15,minute=30,second=0,microsecond=0)):
             raise CopyError("Live copy execution is restricted to regular NSE market hours (weekdays 09:15–15:30 IST).")
         lot_sizes = []
-        if int(upstox_qty) > 0:
-            lot_sizes.append(_resolve_upstox_lot_size(master))
-        if int(zerodha_qty) > 0:
-            kite_contract = _resolve_zerodha_contract(master["raw"])
-            lot_sizes.append(int(kite_contract.get("lot_size") or 0))
+        if any(qtys[k] for k in ("UPSTOX", "UPSTOX2")): lot_sizes.append(_resolve_upstox_lot_size(master))
+        if qtys["ZERODHA"]: lot_sizes.append(int(_resolve_zerodha_contract(master["raw"]).get("lot_size") or 0))
         if not lot_sizes or any(x <= 0 for x in lot_sizes) or len(set(lot_sizes)) != 1:
             raise CopyError("Follower broker contract lot-size metadata is missing or inconsistent; no order submitted.")
         lot_size = lot_sizes[0]
-        if any(q and q % lot_size for q in (int(upstox_qty), int(zerodha_qty))):
-            raise CopyError(f"Follower quantities must be multiples of the current NIFTY lot size ({lot_size}).")
-        if MAX_COPY_LOTS > 0 and max(int(upstox_qty), int(zerodha_qty)) > lot_size * MAX_COPY_LOTS:
+        if any(q and q % lot_size for q in qtys.values()): raise CopyError(f"Follower quantities must be multiples of the current NIFTY lot size ({lot_size}).")
+        if MAX_COPY_LOTS > 0 and max(qtys.values()) > lot_size * MAX_COPY_LOTS:
             raise CopyError(f"Follower quantity exceeds COPY_MAX_LOTS={MAX_COPY_LOTS} (current lot size {lot_size}). Increase the cap only after testing.")
-    results=[]
-    errors=[]
-    for broker, qty in (("UPSTOX", int(upstox_qty)), ("ZERODHA", int(zerodha_qty))):
-        if qty < 0:
-            raise CopyError("Follower quantities cannot be negative. Use 0 to skip a follower.")
-        try:
-            results.append(_copy_one(db_path, master, broker, qty))
-        except Exception as e:
-            errors.append(f"{broker}: {e}")
+    results=[]; errors=[]
+    for broker in ("UPSTOX", "UPSTOX2", "ZERODHA"):
+        qty = qtys[broker]
+        try: results.append(_copy_one(db_path, master, broker, qty))
+        except Exception as e: errors.append(f"{broker}: {e}")
     state = "COPIED" if not errors else "PARTIAL_OR_FAILED"
     with _connect(db_path) as c:
         c.execute("UPDATE copy_master_orders SET copy_state=? WHERE master_order_id=?", (state, str(master_order_id)))
-    _audit(db_path, str(master_order_id), "QUANTITIES_PROCESSED", {"upstox_qty":upstox_qty,"zerodha_qty":zerodha_qty,"results":results,"errors":errors})
-    return "FINANDATA COPY RESULT\n" + "\n".join(results + errors) + "\nCheck /copyorders and both broker order books. Submitted does not mean filled."
+    _audit(db_path, str(master_order_id), "QUANTITIES_PROCESSED", {"quantities":qtys,"results":results,"errors":errors})
+    return "FINANDATA COPY RESULT\n" + "\n".join(results + errors) + "\nCheck /copyorders and all three follower order books. Submitted does not mean filled."
 
-
-def resize_quantities(db_path, master_order_id, upstox_qty, zerodha_qty):
+def resize_quantities(db_path, master_order_id, upstox_qty, zerodha_qty, upstox2_qty=0):
     mid = str(master_order_id)
     if _setting(db_path, "copy_kill", "0") == "1":
         raise CopyError("Copy kill switch is ON.")
@@ -464,11 +457,13 @@ def resize_quantities(db_path, master_order_id, upstox_qty, zerodha_qty):
     if master_row["copy_state"] != "QUANTITY_UPDATE_REQUIRED":
         raise CopyError(f"This order does not require a quantity update ({master_row['copy_state']}).")
     master = json.loads(master_row["payload"])
-    qtys = {"UPSTOX":int(upstox_qty), "ZERODHA":int(zerodha_qty)}
+    qtys = {"UPSTOX":int(upstox_qty), "UPSTOX2":int(upstox2_qty), "ZERODHA":int(zerodha_qty)}
     if any(q < 0 for q in qtys.values()): raise CopyError("Quantities cannot be negative; use 0 to cancel a pending follower order.")
-    if MODE == "live" and LIVE_ENABLED and qtys["ZERODHA"] > 0:
-        contract = _resolve_zerodha_contract(master["raw"])
-        lot_size = int(contract.get("lot_size") or 0)
+    if MODE == "live" and LIVE_ENABLED and any(qtys.values()):
+        lot_size = _resolve_upstox_lot_size(master)
+        if qtys["ZERODHA"]:
+            kite_lot = int(_resolve_zerodha_contract(master["raw"]).get("lot_size") or 0)
+            if kite_lot != lot_size: raise CopyError("Broker lot-size metadata is inconsistent; resize blocked.")
         if lot_size <= 0 or any(q and q % lot_size for q in qtys.values()):
             raise CopyError(f"Follower quantities must be multiples of current lot size {lot_size}.")
     results=[]
@@ -587,7 +582,7 @@ def _process_master_event(db_path, evt, notify):
         elif master["status"] not in ("CANCELLED", "REJECTED"):
             notify(f"FINANDATA | MASTER NIFTY ORDER DETECTED\nOrder ID: {mid}\n{master['symbol']} | {master['transaction_type']}\n"
                    f"Type: {master['order_type']} | Price: {master['price']} | Master qty: {master['quantity']}\n"
-                   f"Enter follower quantities:\n/copyqty {mid} <UPSTOX_QTY> <ZERODHA_QTY>\nUse 0 to skip a follower. No follower order has been placed yet.")
+                   f"Enter follower quantities (exchange units):\n/copyqty {mid} ALL <UPSTOX1_QTY> <UPSTOX2_QTY> <ZERODHA_QTY>\nOr target one: UPSTOX, UPSTOX2 or ZERODHA. Use 0 to skip. No follower order has been placed yet.")
         _audit(db_path, mid, "MASTER_ORDER_DETECTED", master)
         return
     if became_complete:
@@ -614,8 +609,9 @@ def _process_master_event(db_path, evt, notify):
 def _follower_order_status(broker, order_id):
     if str(order_id).startswith("PAPER-"):
         return {"status":"PAPER", "filled_quantity":0, "pending_quantity":0}
-    if broker == "UPSTOX":
-        data = _upstox_request("GET", "/v2/order/retrieve-all", UPSTOX_FOLLOWER_TOKEN, order=True)
+    if broker in ("UPSTOX", "UPSTOX2"):
+        token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
+        data = _upstox_request("GET", "/v2/order/retrieve-all", token, order=True)
         rows = data if isinstance(data, list) else data.get("orders", data.get("data", []))
         for x in rows:
             if str(x.get("order_id")) == str(order_id): return x
@@ -629,8 +625,9 @@ def _follower_order_status(broker, order_id):
 def _cancel_follower(broker, order_id):
     if str(order_id).startswith("PAPER-"):
         return {"status":"PAPER_CANCELLED"}
-    if broker == "UPSTOX":
-        return _upstox_request("DELETE", "/v3/order/cancel", UPSTOX_FOLLOWER_TOKEN,
+    if broker in ("UPSTOX", "UPSTOX2"):
+        token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
+        return _upstox_request("DELETE", "/v3/order/cancel", token,
                                params={"order_id":order_id}, order=True)
     return _kite_request("DELETE", f"/orders/regular/{order_id}")
 
@@ -638,12 +635,13 @@ def _cancel_follower(broker, order_id):
 def _modify_follower(broker, order_id, master, quantity=None):
     if str(order_id).startswith("PAPER-"):
         return {"status":"PAPER_MODIFIED"}
-    if broker == "UPSTOX":
+    if broker in ("UPSTOX", "UPSTOX2"):
+        token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
         payload = {"order_id":order_id, "order_type":master["order_type"], "validity":master["validity"]}
         if quantity is not None: payload["quantity"] = int(quantity)
         if master["order_type"] in ("LIMIT", "SL"): payload["price"] = master["price"]
         if master["order_type"] in ("SL", "SL-M"): payload["trigger_price"] = master["trigger_price"]
-        return _upstox_request("PUT", "/v3/order/modify", UPSTOX_FOLLOWER_TOKEN, payload, order=True)
+        return _upstox_request("PUT", "/v3/order/modify", token, payload, order=True)
     payload = {"order_type":master["order_type"], "validity":master["validity"]}
     if quantity is not None: payload["quantity"] = int(quantity)
     if master["order_type"] in ("LIMIT", "SL"): payload["price"] = master["price"]
@@ -908,7 +906,8 @@ def _nifty_option_greek_lookup(position_rows):
 def _position_account_specs():
     return {
         "MASTER": ("UPSTOX MASTER", MASTER_TOKEN, os.getenv("MASTER_UPSTOX_LABEL", "Master"), "UPSTOX"),
-        "UPSTOX": ("UPSTOX FOLLOWER", UPSTOX_FOLLOWER_TOKEN, os.getenv("FOLLOWER_UPSTOX_LABEL", "Upstox Follower"), "UPSTOX"),
+        "UPSTOX": ("UPSTOX FOLLOWER 1", UPSTOX_FOLLOWER_TOKEN, os.getenv("FOLLOWER_UPSTOX_LABEL", "Yash Gupta"), "UPSTOX"),
+        "UPSTOX2": ("UPSTOX FOLLOWER 2", UPSTOX_FOLLOWER2_TOKEN, os.getenv("FOLLOWER2_UPSTOX_LABEL", "Upstox Follower 2"), "UPSTOX"),
         "ZERODHA": ("ZERODHA FOLLOWER", bool(KITE_API_KEY and KITE_ACCESS_TOKEN), os.getenv("ZERODHA_FOLLOWER_LABEL", "Zerodha Follower"), "ZERODHA"),
     }
 
@@ -916,7 +915,7 @@ def _position_account_specs():
 def _fetch_position_account(key):
     specs = _position_account_specs()
     if key not in specs:
-        raise CopyError("Unknown account selector. Use MASTER, UPSTOX, ZERODHA or ALL.")
+        raise CopyError("Unknown account selector. Use MASTER, UPSTOX, UPSTOX2, ZERODHA or ALL.")
     role, credential, label, broker = specs[key]
     if not credential:
         return {"key": key, "role": role, "label": label, "status": "NOT_CONFIGURED", "rows": []}
@@ -957,9 +956,9 @@ def positions_snapshot(account="ALL"):
     selector = str(account or "ALL").upper()
     if selector in ("FOLLOWER", "UPSTOX_FOLLOWER"): selector = "UPSTOX"
     if selector in ("UPSTOX_MASTER",): selector = "MASTER"
-    if selector not in ("ALL", "MASTER", "UPSTOX", "ZERODHA"):
-        raise CopyError("Usage: /positions [ALL|MASTER|UPSTOX|ZERODHA]")
-    keys = ["MASTER", "UPSTOX", "ZERODHA"] if selector == "ALL" else [selector]
+    if selector not in ("ALL", "MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"):
+        raise CopyError("Usage: /positions [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA]")
+    keys = ["MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"] if selector == "ALL" else [selector]
     accounts = [_fetch_position_account(k) for k in keys]
     all_rows = [row for acc in accounts for row in acc["rows"]]
     lookup = _nifty_option_greek_lookup(all_rows)
@@ -1039,7 +1038,7 @@ def positions_report(account="ALL", greek_only=False):
                 lines.append("Account P&L: INCOMPLETE (one or more position P&L fields unavailable)")
                 pnl_complete = False
         lines.append("Account option Greeks: " + _format_greek_totals(analysis))
-    greek_heading = "COMBINED THREE-ACCOUNT GREEKS" if snap["selector"] == "ALL" else "SELECTED ACCOUNT GREEKS"
+    greek_heading = "COMBINED FOUR-ACCOUNT GREEKS" if snap["selector"] == "ALL" else "SELECTED ACCOUNT GREEKS"
     lines.append("\n" + greek_heading + ": " + _format_greek_totals(snap["combined"]))
     if not greek_only:
         if pnl_complete and all(a["status"] == "OK" for a in snap["accounts"]):
@@ -1061,13 +1060,13 @@ def stress_report():
     combined = snap["combined"]
     if not combined["greeks_complete"]:
         return ("FINANDATA | PORTFOLIO STRESS TEST\n"
-                "UNAVAILABLE: complete Greeks for all three accounts are required.\n"
+                "UNAVAILABLE: complete Greeks for all four accounts are required.\n"
                 "Review /positions and broker data coverage first. Missing Greeks are never treated as zero.\n"
                 "Note: India VIX percentage changes cannot be translated directly into implied-volatility point changes without a calibrated relationship.")
     import portfolio_analytics
     scenarios = portfolio_analytics.stress_scenarios(combined["greeks"])
     lines = ["FINANDATA | PORTFOLIO STRESS TEST (GREEK APPROXIMATION)",
-             "Combined three-account portfolio | NIFTY spot shocks ±200 points; IV shocks ±2.0 vol points; theta 1 day.",
+             "Combined four-account portfolio | NIFTY spot shocks ±200 points; IV shocks ±2.0 vol points; theta 1 day.",
              "India VIX +20%/-10% is not modelled as an equal IV percentage-point move."]
     for item in scenarios:
         lines.append(f"{item['scenario']} → Estimated P&L ₹{item['estimated_pnl']:+,.2f}")
@@ -1096,6 +1095,15 @@ def test_connections(db_path):
             results.append(f"Upstox follower: OK ({user})")
         except Exception as e:
             results.append(f"Upstox follower: FAILED ({type(e).__name__}: {e})")
+    if not UPSTOX_FOLLOWER2_TOKEN:
+        results.append("Upstox follower 2: NOT CONFIGURED (FOLLOWER2_UPSTOX_ACCESS_TOKEN)")
+    else:
+        try:
+            data = _upstox_request("GET", "/v2/user/profile", UPSTOX_FOLLOWER2_TOKEN)
+            user = data.get("user_name") or data.get("user_id") or "profile returned" if isinstance(data, dict) else "profile returned"
+            results.append(f"Upstox follower 2: OK ({user})")
+        except Exception as e:
+            results.append(f"Upstox follower 2: FAILED ({type(e).__name__}: {e})")
     if not KITE_API_KEY or not KITE_ACCESS_TOKEN:
         results.append("Zerodha follower: NOT CONFIGURED (ZERODHA_API_KEY / ZERODHA_ACCESS_TOKEN)")
     else:
@@ -1119,7 +1127,8 @@ def status_text(db_path):
             f"Monitor: {'ON' if _setting(db_path,'monitor_enabled')=='1' else 'OFF'}\n"
             f"Kill switch: {'ON' if _setting(db_path,'copy_kill')=='1' else 'OFF'}\n"
             f"Master token configured: {'Yes' if MASTER_TOKEN else 'No'}\n"
-            f"Upstox follower token configured: {'Yes' if UPSTOX_FOLLOWER_TOKEN else 'No'}\n"
+            f"Upstox follower 1 token configured: {'Yes' if UPSTOX_FOLLOWER_TOKEN else 'No'}\n"
+            f"Upstox follower 2 token configured: {'Yes' if UPSTOX_FOLLOWER2_TOKEN else 'No'}\n"
             f"Zerodha API key/token configured: {'Yes' if KITE_API_KEY and KITE_ACCESS_TOKEN else 'No'}\n"
             "Master orders: " + (", ".join(f"{x['copy_state']}={x['n']}" for x in counts) or "none") + "\n"
             "Follower mappings: " + (", ".join(f"{x['broker']} {x['status']}={x['n']}" for x in maps) or "none"))
@@ -1159,47 +1168,44 @@ def unkill(db_path):
 
 
 def handle_quantity_command(db_path, args):
-    """Support legacy two-follower quantities and explicit target selection.
-
-    Syntax: ID UPSTOX_QTY ZERODHA_QTY (legacy)
-            ID UPSTOX QTY | ID ZERODHA QTY
-            ID ALL QTY | ID ALL UPSTOX_QTY ZERODHA_QTY
+    """New syntax: ID UPSTOX|UPSTOX2|ZERODHA QTY; ID ALL Q1 Q2 Q3.
+    Legacy ID UPSTOX_QTY ZERODHA_QTY remains supported.
     """
     parts = args.split()
-    if len(parts) == 3 and parts[1].upper() not in ("ALL", "UPSTOX", "ZERODHA"):
-        return copy_quantities(db_path, parts[0], int(parts[1]), int(parts[2]))
-    if len(parts) == 3 and parts[1].upper() in ("UPSTOX", "ZERODHA"):
-        qty = int(parts[2])
-        if parts[1].upper() == "UPSTOX":
-            return copy_quantities(db_path, parts[0], qty, 0)
-        return copy_quantities(db_path, parts[0], 0, qty)
+    if len(parts) == 3 and parts[1].upper() in ("UPSTOX", "UPSTOX2", "ZERODHA"):
+        target, qty = parts[1].upper(), int(parts[2])
+        vals = {"UPSTOX":0,"UPSTOX2":0,"ZERODHA":0}; vals[target] = qty
+        return copy_quantities(db_path, parts[0], vals["UPSTOX"], vals["ZERODHA"]) if target != "UPSTOX2" else copy_quantities(db_path, parts[0], 0, 0, qty)
     if len(parts) == 3 and parts[1].upper() == "ALL":
-        qty = int(parts[2])
-        return copy_quantities(db_path, parts[0], qty, qty)
+        q = int(parts[2]); return copy_quantities(db_path, parts[0], q, q, q)
+    if len(parts) == 5 and parts[1].upper() == "ALL":
+        return copy_quantities(db_path, parts[0], int(parts[2]), int(parts[4]), int(parts[3]))
     if len(parts) == 4 and parts[1].upper() == "ALL":
         return copy_quantities(db_path, parts[0], int(parts[2]), int(parts[3]))
-    raise CopyError("Usage: /copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY (legacy) | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
+    if len(parts) == 3:
+        # Legacy: ID UPSTOX_QTY ZERODHA_QTY
+        return copy_quantities(db_path, parts[0], int(parts[1]), int(parts[2]))
+    raise CopyError("Usage: /copyqty ID UPSTOX|UPSTOX2|ZERODHA QTY | ID ALL QTY | ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY | legacy: ID UPSTOX_QTY ZERODHA_QTY")
 
 
 def handle_resize_command(db_path, args):
     parts = args.split()
-    if len(parts) == 3 and parts[1].upper() not in ("ALL", "UPSTOX", "ZERODHA"):
-        return resize_quantities(db_path, parts[0], int(parts[1]), int(parts[2]))
-    if len(parts) == 3 and parts[1].upper() in ("UPSTOX", "ZERODHA"):
+    if len(parts) == 3 and parts[1].upper() in ("UPSTOX", "UPSTOX2", "ZERODHA"):
         mid, target, qty = parts[0], parts[1].upper(), int(parts[2])
         with _connect(db_path) as c:
             rows = c.execute("SELECT broker,requested_qty FROM copy_mappings WHERE master_order_id=?", (mid,)).fetchall()
         current = {r["broker"]: int(r["requested_qty"] or 0) for r in rows}
-        if target == "UPSTOX": current["UPSTOX"] = qty
-        else: current["ZERODHA"] = qty
-        return resize_quantities(db_path, mid, current.get("UPSTOX", 0), current.get("ZERODHA", 0))
+        current[target] = qty
+        return resize_quantities(db_path, mid, current.get("UPSTOX",0), current.get("ZERODHA",0), current.get("UPSTOX2",0))
     if len(parts) == 3 and parts[1].upper() == "ALL":
-        qty = int(parts[2])
-        return resize_quantities(db_path, parts[0], qty, qty)
+        q=int(parts[2]); return resize_quantities(db_path,parts[0],q,q,q)
+    if len(parts) == 5 and parts[1].upper() == "ALL":
+        return resize_quantities(db_path,parts[0],int(parts[2]),int(parts[4]),int(parts[3]))
     if len(parts) == 4 and parts[1].upper() == "ALL":
-        return resize_quantities(db_path, parts[0], int(parts[2]), int(parts[3]))
-    raise CopyError("Usage: /copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
-
+        return resize_quantities(db_path,parts[0],int(parts[2]),int(parts[3]))
+    if len(parts) == 3:
+        return resize_quantities(db_path,parts[0],int(parts[1]),int(parts[2]))
+    raise CopyError("Usage: /copyresize ID UPSTOX|UPSTOX2|ZERODHA QTY | ID ALL QTY | ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY | legacy: ID UPSTOX_QTY ZERODHA_QTY")
 
 def start_background(db_path, notify, stop_event):
     init_db(db_path)

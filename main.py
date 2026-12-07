@@ -680,7 +680,7 @@ def ai_quant_context(include_positions=False):
                            "risk_lock": risk_engine.setting(DB_PATH, "risk_lock", "0"),
                            "trading_kill_switch": "ON" if trading_killed() else "OFF"}
         if not evaluation.get("data_complete"):
-            context["data_quality_notes"].append("V8 three-account risk data is incomplete; do not infer missing exposure as zero.")
+            context["data_quality_notes"].append("V8 four-account risk data is incomplete; do not infer missing exposure as zero.")
     except Exception as exc:
         context["data_quality_notes"].append(f"V8 risk snapshot unavailable ({type(exc).__name__}).")
     if include_positions:
@@ -688,7 +688,7 @@ def ai_quant_context(include_positions=False):
             context["portfolio_positions"] = copy_trading.all_accounts_positions_report()
         except Exception as exc:
             context["portfolio_positions"] = f"UNAVAILABLE ({type(exc).__name__}); do not infer zero positions."
-            context["data_quality_notes"].append("Three-account position detail could not be retrieved.")
+            context["data_quality_notes"].append("Four-account position detail could not be retrieved.")
     return context
 
 
@@ -831,7 +831,8 @@ def risk_collect_snapshot():
     """Fetch fresh broker positions; unavailable accounts remain UNKNOWN."""
     positions = {}
     for key, token in (("MASTER", copy_trading.MASTER_TOKEN),
-                       ("UPSTOX", copy_trading.UPSTOX_FOLLOWER_TOKEN)):
+                       ("UPSTOX", copy_trading.UPSTOX_FOLLOWER_TOKEN),
+                       ("UPSTOX2", copy_trading.UPSTOX_FOLLOWER2_TOKEN)):
         if not token:
             positions[key] = None
             continue
@@ -899,7 +900,7 @@ def risk_cycle():
         risk_emergency_protection(evaluation["breaches"])
 
 
-HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS COPY ENGINE
+HELP = """FINANDATA V9 | AI QUANT ASSISTANT + FOUR-ACCOUNT DASHBOARD + RISK ENGINE + NIFTY OPTIONS COPY ENGINE
 /start - Register this chat (when allow-list is empty)
 /help - Commands
 /status - Bot, database and live trading gate status
@@ -909,10 +910,10 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENG
 /banknifty - BANK NIFTY snapshot
 /options - NIFTY option-chain PCR/OI
 /bankoptions - BANK NIFTY option-chain PCR/OI
-/positions [ALL|MASTER|UPSTOX|ZERODHA] - Account positions, P&L and position Greeks (read-only)
-/greeks [ALL|MASTER|UPSTOX|ZERODHA] - Delta, Gamma, Vega and Theta by account and combined
+/positions [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA] - Account positions, P&L and position Greeks (read-only)
+/greeks [ALL|MASTER|UPSTOX|UPSTOX2|ZERODHA] - Delta, Gamma, Vega and Theta by account and combined
 /stress - NIFTY ±200-point, IV ±2-vol-point and one-day Theta portfolio scenarios
-/dashboard - Current three-account positions plus historical realised P&L
+/dashboard - Current four-account positions plus available historical realised P&L
 /performance - Historical baseline plus automatically appended daily realised P&L
 /optionspnl - Historical options/F&O net P&L
 /equitypnl - Historical equity net realised P&L (unrealised excluded)
@@ -923,10 +924,10 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENG
 /pnlstatus - Recent automatic daily P&L sync status
 /pnlimport - Instructions for importing broker XLSX reports
 /orders - Recent Upstox orders and statuses
-/risk - Three-account risk dashboard
+/risk - Four-account risk dashboard
 /risk on|off - Enable/disable risk monitoring
 /riskdaily COMBINED|ACCOUNT AMOUNT - Configure daily loss limit
-/riskcapital COMBINED|MASTER|UPSTOX|ZERODHA AMOUNT - Set drawdown baseline
+/riskcapital COMBINED|MASTER|UPSTOX|UPSTOX2|ZERODHA AMOUNT - Set drawdown baseline
 /riskresume - Clear risk lock after reviewing /risk
 /ask QUESTION - Ask the NIFTY AI Quant Assistant
 /ai [QUESTION] - NIFTY market intelligence or a custom question
@@ -939,12 +940,12 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENG
 /unkill - Remove Iron Condor kill switch (authorized owner only)
 /copyon - Start Upstox master NIFTY-options order monitoring
 /copyoff - Stop new copy monitoring
-/copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY - Set both follower quantities (legacy syntax)
-/copyqty MASTER_ID UPSTOX|ZERODHA QTY - Target one follower only
-/copyqty MASTER_ID ALL QTY|UPSTOX_QTY ZERODHA_QTY - Same or separate quantities for both
+/copyqty MASTER_ID UPSTOX|UPSTOX2|ZERODHA QTY - Target one follower
+/copyqty MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY - Set all follower quantities
+/copyqty MASTER_ID ALL QTY - Same quantity for all three followers (legacy two-account syntax remains supported)
 /copytargets - Show configured follower accounts and execution gates
 /copylatepreview MASTER_ID - Read-only review of a completed master order
-/copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY or MASTER_ID UPSTOX|ZERODHA QTY - Resize selected pending follower orders
+/copyresize MASTER_ID UPSTOX|UPSTOX2|ZERODHA QTY or MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY - Resize pending follower orders
 /copystatus - Copy engine status
 /copyorders - Master/follower order mappings
 /copytest - Read-only API authentication/profile/order-book checks; no orders placed
@@ -1104,7 +1105,7 @@ def handle_update(update):
             risk_engine.configure_daily_limit(DB_PATH,parts[1],float(parts[2])); answer=f"Daily loss limit configured for {parts[1].upper()}: ₹{float(parts[2]):,.2f}"
         elif cmd=="/riskcapital":
             parts=text_in.split()
-            if len(parts)!=3: raise RuntimeError("Usage: /riskcapital COMBINED|MASTER|UPSTOX|ZERODHA AMOUNT")
+            if len(parts)!=3: raise RuntimeError("Usage: /riskcapital COMBINED|MASTER|UPSTOX|UPSTOX2|ZERODHA AMOUNT")
             risk_engine.configure_capital(DB_PATH,parts[1],float(parts[2])); answer=f"Capital baseline saved for {parts[1].upper()}: ₹{float(parts[2]):,.2f}. Drawdown is measured from this baseline date using complete imported daily realised P&L plus open-position P&L."
         elif cmd=="/riskresume":
             snap=risk_collect_snapshot(); ev=risk_engine.evaluate(DB_PATH,snap)
@@ -1149,24 +1150,26 @@ def handle_update(update):
             if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
                 raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
             parts=text_in.split(maxsplit=1)
-            if len(parts)!=2: raise RuntimeError("Usage: /copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
+            if len(parts)!=2: raise RuntimeError("Usage: /copyqty MASTER_ID UPSTOX|UPSTOX2|ZERODHA QTY | MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY | legacy: MASTER_ID UPSTOX_QTY ZERODHA_QTY")
             answer=copy_trading.handle_quantity_command(DB_PATH,parts[1])
         elif cmd=="/copyresize":
             if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
                 raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
             parts=text_in.split(maxsplit=1)
-            if len(parts)!=2: raise RuntimeError("Usage: /copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
+            if len(parts)!=2: raise RuntimeError("Usage: /copyresize MASTER_ID UPSTOX|UPSTOX2|ZERODHA QTY | MASTER_ID ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY")
             answer=copy_trading.handle_resize_command(DB_PATH,parts[1])
         elif cmd=="/copystatus": answer=copy_trading.status_text(DB_PATH)
         elif cmd=="/copytargets":
             answer=("FINANDATA COPY TARGETS\n"
-                    f"Master: Upstox | {os.getenv('MASTER_UPSTOX_LABEL', 'Master')}\n"
-                    f"Follower UPSTOX: {os.getenv('FOLLOWER_UPSTOX_LABEL', 'Upstox Follower')} | "
+                    f"Master: Upstox | {os.getenv('MASTER_UPSTOX_LABEL', 'Rakesh Gupta')}\n"
+                    f"Follower UPSTOX: {os.getenv('FOLLOWER_UPSTOX_LABEL', 'Yash Gupta')} | "
                     f"{'CONFIGURED' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'NOT CONFIGURED'}\n"
+                    f"Follower UPSTOX2: {os.getenv('FOLLOWER2_UPSTOX_LABEL', 'Upstox Follower 2')} | "
+                    f"{'CONFIGURED' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'NOT CONFIGURED'}\n"
                     f"Follower ZERODHA: {os.getenv('ZERODHA_FOLLOWER_LABEL', 'Zerodha Follower')} | "
                     f"{'CONFIGURED' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'NOT CONFIGURED'}\n"
                     f"Mode: {copy_trading.MODE.upper()} | Live gate: {'ON' if copy_trading.LIVE_ENABLED else 'OFF'}\n"
-                    "Target syntax: /copyqty MASTER_ID UPSTOX QTY | ZERODHA QTY | ALL QTY | ALL UPSTOX_QTY ZERODHA_QTY")
+                    "Target syntax: /copyqty MASTER_ID UPSTOX|UPSTOX2|ZERODHA QTY | ALL UPSTOX1_QTY UPSTOX2_QTY ZERODHA_QTY")
         elif cmd=="/copyorders": answer=copy_trading.orders_text(DB_PATH)
         elif cmd=="/copylatepreview":
             parts=text_in.split(maxsplit=1)

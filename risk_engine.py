@@ -5,14 +5,15 @@ never interpreted as zero exposure. Daily realised P&L is sourced from the exist
 performance.daily_pnl table; open-position P&L is kept separately.
 """
 from __future__ import annotations
-import json, sqlite3
+import json, sqlite3, os
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 ACCOUNT_KEYS = {
     "MASTER": ("53CXHB", "Rakesh Gupta", "UPSTOX MASTER"),
-    "UPSTOX": ("743256", "Yash Gupta", "UPSTOX FOLLOWER"),
+    "UPSTOX": ("743256", "Yash Gupta", "UPSTOX FOLLOWER 1"),
+    "UPSTOX2": (os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", "UPSTOX2"), os.getenv("FOLLOWER2_UPSTOX_LABEL", "Upstox Follower 2"), "UPSTOX FOLLOWER 2"),
     "ZERODHA": ("ES1839", "Manisha Gupta", "ZERODHA FOLLOWER"),
 }
 
@@ -119,7 +120,7 @@ def collect_snapshot(db_path, positions_by_account):
             combined["daily_realised"]+=realised; combined["unrealised"]+=unrealised; combined["total_daily"]+=total
         if capital: combined["capital"]+=capital
     if not combined["coverage"]:
-        # Never display or evaluate a partial three-account total as if it were complete.
+        # Never display or evaluate a partial four-account total as if it were complete.
         combined["daily_realised"] = None
         combined["unrealised"] = None
         combined["total_daily"] = None
@@ -212,7 +213,7 @@ def configure_daily_limit(db_path, scope, amount):
 def configure_capital(db_path, scope, amount):
     if amount<=0: raise RiskError("Capital baseline must be greater than zero.")
     scope=scope.upper()
-    if scope not in ("COMBINED",*ACCOUNT_KEYS.keys()): raise RiskError("Use COMBINED, MASTER, UPSTOX or ZERODHA.")
+    if scope not in ("COMBINED",*ACCOUNT_KEYS.keys()): raise RiskError("Use COMBINED, MASTER, UPSTOX, UPSTOX2 or ZERODHA.")
     targets=list(ACCOUNT_KEYS) if scope=="COMBINED" else [scope]
     # Combined capital is allocated equally only if account baselines have not been entered separately.
     # To avoid fabricating account allocations, COMBINED sets only the combined baseline.
