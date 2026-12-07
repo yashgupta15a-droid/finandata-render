@@ -727,12 +727,15 @@ def _upstox_stream_url():
     data = j.get("data", {})
     url = data.get("authorized_redirect_uri") or data.get("authorizedRedirectUri")
     if not url:
-        raise CopyError(f"Upstox did not return an authorized portfolio WebSocket URL: {j}")
-    from urllib.parse import urlparse
+        raise CopyError("Upstox did not return an authorized portfolio WebSocket URL.")
 
-host = urlparse(url).hostname
-LOG.info("Upstox portfolio WebSocket hostname: %s", host)
-return url
+    # Log only the hostname; never log the temporary authorization URL/token.
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname
+    if not host:
+        raise CopyError("Upstox returned an invalid portfolio WebSocket URL.")
+    LOG.info("Upstox portfolio WebSocket hostname: %s", host)
+    return url
 
 
 def stream_loop(db_path, notify, stop_event):
