@@ -43,13 +43,26 @@ if not TELEGRAM_TOKEN:
 TG = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 UP = "https://api.upstox.com"
 
+# Hybrid news stack: primary-source Indian feeds + global aggregator + legacy Google fallback.
+# TrueData's public product page confirms a News API delivered by WebSockets/webhooks,
+# but production endpoint/authentication details are issued after API onboarding; do not guess them.
 NEWS_FEEDS = {
-    "NIFTY / Indian Markets": "https://news.google.com/rss/search?q=NIFTY+OR+Sensex+OR+Indian+stock+market&hl=en-IN&gl=IN&ceid=IN:en",
-    "Banking / BANK NIFTY": "https://news.google.com/rss/search?q=Indian+banks+OR+BANK+NIFTY+OR+RBI+banking&hl=en-IN&gl=IN&ceid=IN:en",
-    "RBI / SEBI / Policy": "https://news.google.com/rss/search?q=RBI+OR+SEBI+OR+India+economic+policy&hl=en-IN&gl=IN&ceid=IN:en",
-    "Global / Macro": "https://news.google.com/rss/search?q=Federal+Reserve+OR+US+markets+OR+China+economy+OR+global+markets&hl=en-IN&gl=IN&ceid=IN:en",
-    "Commodities / Geopolitics": "https://news.google.com/rss/search?q=crude+oil+OR+gold+OR+geopolitical+markets&hl=en-IN&gl=IN&ceid=IN:en",
+    "NSE / Corporate Announcements": "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml",
+    "NSE / Circulars": "https://nsearchives.nseindia.com/content/RSS/Circulars.xml",
+    "RBI / Press Releases": "https://rbi.org.in/pressreleases_rss.xml",
+    "RBI / Notifications": "https://rbi.org.in/notifications_rss.xml",
+    # Last-resort aggregator feeds retained for breadth during official-feed outages.
+    "Google fallback / Indian Markets": "https://news.google.com/rss/search?q=NIFTY+OR+Sensex+OR+Indian+stock+market&hl=en-IN&gl=IN&ceid=IN:en",
+    "Google fallback / Banking": "https://news.google.com/rss/search?q=Indian+banks+OR+BANK+NIFTY+OR+RBI+banking&hl=en-IN&gl=IN&ceid=IN:en",
 }
+GDELT_ENDPOINT = "https://api.gdeltproject.org/api/v2/doc/doc"
+GDELT_QUERIES = {
+    "Global / Macro": '(Federal Reserve OR US markets OR US inflation OR China economy OR global markets OR crude oil OR geopolitics)',
+    "India / Markets": '(India stock market OR NIFTY OR RBI OR Indian economy OR Indian banks OR rupee)',
+}
+NEWS_USER_AGENT = "FinandataNewsBot/2.0 (+https://finandata.example)"
+NEWS_TIMEOUT_SECONDS = int(os.getenv("NEWS_TIMEOUT_SECONDS", "15"))
+NEWS_RETRIES = max(1, int(os.getenv("NEWS_RETRIES", "3")))
 POS = ["beat estimates", "strong results", "upgrade", "inflow", "easing", "growth", "record high", "surge", "rally", "bullish", "rate cut"]
 NEG = ["miss estimates", "downgrade", "outflow", "inflation", "sanction", "war", "crash", "fall", "selloff", "bearish", "rate hike", "default"]
 
@@ -90,6 +103,9 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS option_data(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, expiry TEXT, payload TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS news_source_health(
+            source TEXT PRIMARY KEY, status TEXT NOT NULL, checked_at TEXT NOT NULL,
+            items_seen INTEGER DEFAULT 0, error TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS pending_trades(
             preview_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, candidate TEXT NOT NULL,
             status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -574,43 +590,163 @@ def latest_news(limit=NEWS_LIMIT, cluster=None):
                 "EDITORIAL NOTE: Sentiment and impact are news interpretations, not trading signals. Confirm with live price, volume and option-chain data.\n\n")
     return overview + "\n\n".join(sections)
 
-def collect_news():
-    inserted = fetched = 0
+def _record_news_source_health(source, status, items_seen=0, error=""):
+    try:
+        with db() as c:
+            c.execute("""INSERT OR REPLACE INTO news_source_health
+                (source,status,checked_at,items_seen,error) VALUES(?,?,?,?,?)""",
+                (source, status, now().isoformat(), int(items_seen or 0), str(error or "")[:500]))
+    except Exception:
+        log.exception("Could not record news source health for %s", source)
+
+
+def news_source_status():
+    with db() as c:
+        rows = c.execute("SELECT source,status,checked_at,items_seen,error FROM news_source_health ORDER BY source").fetchall()
+    if not rows:
+        return "FINANDATA | NEWS SOURCE STATUS\nNo source checks recorded yet. Run /news first."
+    lines = ["FINANDATA | NEWS SOURCE STATUS"]
+    for row in rows:
+        mark = "OK" if row["status"] == "OK" else ("INGESTED" if row["status"] == "INGESTED" else "DEGRADED")
+        lines.append(f"{mark} | {row['source']} | items: {row['items_seen']} | {row['checked_at']}")
+        if row["error"]:
+            lines.append(f"  Last error: {row['error'][:180]}")
+    lines.append("\nA healthy feed means the endpoint responded; it does not guarantee every market event is covered.")
+    return "\n".join(lines)
+
+
+def ingest_truedata_news(payload):
+    """Normalize a TrueData News API WebSocket/webhook event after vendor access is provisioned."""
+    events = payload if isinstance(payload, list) else [payload]
+    inserted = 0
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        tags = event.get("Tags") or {}
+        tickers = tags.get("ticker", []) if isinstance(tags, dict) else []
+        category = event.get("Category") or ("TrueData / " + ",".join(tickers[:3]) if tickers else "TrueData / Markets")
+        title = event.get("Headline") or event.get("headline") or event.get("title") or ""
+        summary = event.get("Summary") or event.get("summary") or event.get("news_body") or ""
+        published = event.get("PublishedAt") or event.get("published_at") or event.get("timestamp") or ""
+        source = event.get("Source") or event.get("source") or "TrueData News API"
+        link = event.get("URL") or event.get("url") or event.get("link") or ""
+        inserted += _store_news_item(category, title, link, source, published, summary)
+    _record_news_source_health("TrueData News API (ingestion adapter)", "INGESTED", len(events), "")
+    return inserted
+
+
+def _store_news_item(category, title, link, source_name, published="", excerpt=""):
+    title = BeautifulSoup(str(title or ""), "html.parser").get_text(" ", strip=True).strip()
+    if not title:
+        return 0
+    link = str(link or "").strip()
+    source_name = clean_source_name(source_name, link)
+    excerpt = BeautifulSoup(str(excerpt or ""), "html.parser").get_text(" ", strip=True)
+    with db() as c:
+        cur = c.execute("""INSERT OR IGNORE INTO news
+            (published,category,title,link,source,score,collected_at,rss_summary)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (str(published or ""), category, title, link, source_name,
+             sentiment(title), now().isoformat(), excerpt))
+        return cur.rowcount
+
+
+def _request_with_retry(url, *, params=None):
+    last_error = None
+    for attempt in range(NEWS_RETRIES):
+        try:
+            response = requests.get(
+                url, params=params,
+                headers={"User-Agent": NEWS_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/json, text/xml, */*"},
+                timeout=NEWS_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            # Do not hammer a source during an outage or rate limit.
+            if attempt + 1 < NEWS_RETRIES:
+                retry_after = getattr(getattr(exc, "response", None), "headers", {}).get("Retry-After")
+                try:
+                    delay = min(30.0, float(retry_after)) if retry_after else min(12.0, 1.5 * (2 ** attempt))
+                except (TypeError, ValueError):
+                    delay = min(12.0, 1.5 * (2 ** attempt))
+                if status not in (429, 500, 502, 503, 504) and status is not None:
+                    break
+                time.sleep(delay)
+    if last_error:
+        raise last_error
+    raise RuntimeError("News request failed without a response")
+
+
+def _collect_rss_news():
+    fetched = inserted = failed = 0
     for category, url in NEWS_FEEDS.items():
         try:
-            response = None
-            for attempt in range(3):
-                try:
-                    response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 FinandataNewsBot/1.0"}, timeout=15)
-                    response.raise_for_status()
-                    break
-                except requests.RequestException:
-                    if attempt == 2: raise
-                    time.sleep(1.5 * (2 ** attempt))
+            response = _request_with_retry(url)
             feed = feedparser.parse(response.content)
             if getattr(feed, "bozo", False):
-                log.warning("RSS feed parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
-            entries = getattr(feed, "entries", [])
+                log.warning("RSS parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
+            entries = getattr(feed, "entries", []) or []
             fetched += len(entries)
-            if not entries: log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
+            _record_news_source_health(category, "OK", len(entries), "")
+            if not entries:
+                log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
             for item in entries[:NEWS_LIMIT]:
-                title = item.get("title", "").strip()
-                if not title: continue
-                link = item.get("link", "").strip()
                 source_obj = item.get("source", {})
                 raw_source = source_obj.get("title", "") if isinstance(source_obj, dict) else ""
-                source_name = clean_source_name(raw_source, link)
-                excerpt = BeautifulSoup(str(item.get("summary", "")), "html.parser").get_text(" ", strip=True)
-                with db() as c:
-                    cur = c.execute("""INSERT OR IGNORE INTO news
-                        (published,category,title,link,source,score,collected_at,rss_summary)
-                        VALUES(?,?,?,?,?,?,?,?)""",
-                        (item.get("published", ""), category, title, link, source_name,
-                         sentiment(title), now().isoformat(), excerpt))
-                    inserted += cur.rowcount
-        except Exception:
-            log.exception("News feed failed: %s", category)
-    log.info("News collection complete; fetched=%s entries; inserted=%s new headlines", fetched, inserted)
+                link = item.get("link", "")
+                source = raw_source or ("Google News" if "news.google.com" in url else category.split(" / ")[0])
+                inserted += _store_news_item(
+                    category, item.get("title", ""), link, source,
+                    item.get("published", item.get("updated", "")), item.get("summary", ""))
+        except Exception as exc:
+            failed += 1
+            _record_news_source_health(category, "ERROR", 0, f"{type(exc).__name__}: {exc}")
+            log.warning("News source unavailable: %s | %s: %s", category, type(exc).__name__, str(exc)[:240])
+    return fetched, inserted, failed
+
+
+def _collect_gdelt_news():
+    """Global + India news backup via GDELT DOC 2.0 JSON article search."""
+    fetched = inserted = failed = 0
+    for query_index, (category, query) in enumerate(GDELT_QUERIES.items()):
+        try:
+            if query_index:
+                time.sleep(5.0)
+            response = _request_with_retry(GDELT_ENDPOINT, params={
+                "query": query, "mode": "ArtList", "format": "json",
+                "maxrecords": min(NEWS_LIMIT, 50), "timespan": "1d", "sort": "DateDesc",
+            })
+            payload = response.json()
+            articles = payload.get("articles", []) if isinstance(payload, dict) else []
+            fetched += len(articles)
+            _record_news_source_health(f"GDELT | {category}", "OK", len(articles), "")
+            for article in articles[:NEWS_LIMIT]:
+                if not isinstance(article, dict):
+                    continue
+                title = article.get("title") or article.get("name") or ""
+                link = article.get("url") or article.get("link") or ""
+                source = article.get("domain") or article.get("sourceCountry") or "GDELT"
+                published = article.get("seendate") or article.get("seenDate") or article.get("date") or ""
+                inserted += _store_news_item(category, title, link, source, published, article.get("excerpt", ""))
+        except Exception as exc:
+            failed += 1
+            _record_news_source_health(f"GDELT | {category}", "ERROR", 0, f"{type(exc).__name__}: {exc}")
+            log.warning("GDELT source unavailable: %s | %s: %s", category, type(exc).__name__, str(exc)[:240])
+    return fetched, inserted, failed
+
+
+def collect_news():
+    """Collect from official Indian feeds, global GDELT, then legacy Google RSS fallback."""
+    rss_fetched, rss_inserted, rss_failed = _collect_rss_news()
+    gdelt_fetched, gdelt_inserted, gdelt_failed = _collect_gdelt_news()
+    fetched = rss_fetched + gdelt_fetched
+    inserted = rss_inserted + gdelt_inserted
+    failed = rss_failed + gdelt_failed
+    log.info("News collection complete; fetched=%s entries; inserted=%s new headlines; failed_sources=%s",
+             fetched, inserted, failed)
     return inserted
 
 
@@ -952,6 +1088,7 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + FOUR-ACCOUNT DASHBOARD + RISK ENGI
 /copykill - Stop copy monitoring and cancel pending follower orders (not positions)
 /copyunkill - Remove copy kill switch
 /news [positive|negative|neutral|important|nifty|sectors|events] - Institutional news intelligence brief
+/newsstatus - Health of official, global and backup news sources
 /summary - AI news summary (if OpenAI key configured)
 /confirmnews - News + price context
 /full - Full market, options and news report
@@ -1041,6 +1178,7 @@ def handle_update(update):
         elif cmd=="/banknifty": answer=json.dumps(analyse_symbol("BANK NIFTY",BANKNIFTY_KEY,BANKNIFTY_FUT_KEY),indent=2,default=str)
         elif cmd=="/options": answer=options_report(False)
         elif cmd=="/bankoptions": answer=options_report(True)
+        elif cmd=="/newsstatus": answer=news_source_status()
         elif cmd=="/news":
             collect_news()
             news_parts = text_in.split(maxsplit=1)

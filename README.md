@@ -10,7 +10,7 @@ This package runs a Python Telegram market-monitoring worker on Render. It is de
 - `.gitignore`: keeps secrets and local databases out of Git
 
 ## Important scope note
-This is a cloud-ready implementation of the V4 workflow described in the project handoff. It includes Telegram commands, Google News RSS collection, Upstox candle/option-chain calls, SQLite persistence, scheduled market monitoring, and optional OpenAI headline summaries. It is not a byte-for-byte conversion of the earlier notebook cell. Validate Upstox instrument keys and API response compatibility in paper/observation mode before relying on its outputs. It does not place orders.
+This is a cloud-ready implementation of the V4 workflow described in the project handoff. It includes Telegram commands, hybrid news collection (NSE/RBI official RSS, GDELT global/India search, and Google News fallback), Upstox candle/option-chain calls, SQLite persistence, scheduled market monitoring, and optional OpenAI headline summaries. It is not a byte-for-byte conversion of the earlier notebook cell. Validate Upstox instrument keys and API response compatibility in paper/observation mode before relying on its outputs. It does not place orders.
 
 ## 1. Create Telegram bot
 1. In Telegram, open `@BotFather`.
@@ -89,7 +89,24 @@ Check Render → worker → **Logs** if any command fails.
 ## 7. Persistent database
 The Render disk mount is `/var/data`. The app writes its SQLite file to `/var/data/finandata_v4.db`. Only files under the mount path persist across restarts and deploys. Keep one worker instance when using this SQLite disk; do not scale it horizontally.
 
-## 8. Operational notes
+## 8. Hybrid news architecture
+
+The worker now collects news from independent sources:
+
+1. **NSE official RSS** — online announcements and circulars.
+2. **RBI official RSS** — press releases and notifications.
+3. **GDELT DOC 2.0** — global macro and India-market article discovery, queried with a one-day window.
+4. **Google News RSS** — retained as a tertiary fallback, not the only source.
+
+Temporary HTTP errors (including 429/5xx) use bounded retries and `Retry-After` when supplied. Headlines are deduplicated by title in the existing SQLite `news` table, so existing news history and AI summaries remain intact. Use `/newsstatus` to inspect the latest provider checks.
+
+### TrueData production connection
+
+TrueData publicly documents a Live Market News API with ticker tagging, sector classification, sentiment and WebSocket/webhook delivery. However, the public product page does not disclose the actual production connection URL, authentication handshake or complete subscription schema; those are provided during API onboarding. The code therefore includes `ingest_truedata_news(payload)` to normalize the documented event shape into the existing news database, but it does **not** invent a URL or open a fake connection. After TrueData approves the API subscription and supplies the official connection details, wire its stream callback to this function and test it in observation mode. The TrueData production stream is **not connected by this ZIP alone**. Confirm licensing for internal/proprietary use and any Telegram distribution before enabling it: TrueData's published terms restrict redistribution and third-party access unless the required approvals/licensing are obtained.
+
+Useful vendor links: [TrueData News/API information](https://www.truedata.in/products/marketdataapi) · [TrueData API pricing and approval notes](https://www.truedata.in/information/pricing) · [NSE RSS feed directory](https://www.nseindia.in/static/rss-feed) · [RBI RSS directory](https://rbi.org.in/Scripts/rss.aspx).
+
+## 9. Operational notes
 - The worker is intended to run continuously; your computer can be off.
 - Render Background Workers do not expose a public website URL.
 - A persistent disk is required for SQLite data to survive deploys/restarts.
@@ -98,30 +115,30 @@ The Render disk mount is `/var/data`. The app writes its SQLite file to `/var/da
 - News RSS collection continues every five minutes after market hours; weekday broadcasts are scheduled for 4:00 PM and 7:00 PM IST.
 - NIFTY post-market technical report is broadcast at 3:40 PM IST. It uses daily candles and calculates next-session classic pivot support/resistance from the previous trading day's OHLC. Use `/technicals` to request it manually.
 - Daily pivot levels are reference zones, not guaranteed support/resistance or trading signals.
-- Headlines come from Google News RSS; this is not a complete exchange-announcement/news terminal.
+- News uses a hybrid stack: official NSE announcement/circular RSS, official RBI press-release/notification RSS, GDELT DOC 2.0 for global and India news discovery, and Google News RSS as a tertiary fallback. These sources are not a guaranteed complete or exchange-certified real-time news terminal. `/newsstatus` reports the last health check for each source. GDELT is rate-limited and is used as a discovery/backup source, not a tick-level event feed.
 - Sentiment is a simple keyword score, not a calibrated prediction.
 - Option-chain endpoints and response schemas can change; confirm current Upstox documentation and inspect logs.
 - The India VIX command is intentionally not wired to a guessed instrument key in this package.
 - If the Upstox token expires, market/option calls stop until you replace it.
 - Back up important SQLite data periodically. Render disk snapshots/backup behavior depends on your service plan and current Render offering.
 
-## 9. Updating the bot
+## 10. Updating the bot
 Edit `main.py`, commit and push to `main`. Render auto-deploys when enabled. Since a persistent disk is attached, Render stops the old instance before starting the replacement to protect disk data.
 
-## Troubleshooting
+## 11. Troubleshooting
 - **Worker exits immediately**: inspect logs; missing `TELEGRAM_BOT_TOKEN` is fatal.
 - **Telegram 401**: check bot token.
 - **Upstox 401**: renew access token and update Render environment.
 - **No candles**: verify instrument key, token scopes, and market session.
 - **Option chain empty**: verify underlying key, expiry availability, and API entitlement.
-- **No news**: check outbound network access and Google News RSS response in logs.
+- **No news**: run `/newsstatus` and check Render logs for the individual NSE, RBI and GDELT source results.
 - **Bot says access denied**: add the numeric chat ID to `TELEGRAM_ALLOWED_CHAT_IDS`.
 
 
 ### News collection troubleshooting
 - `/news` and `/summary` trigger an immediate RSS refresh before responding.
 - RSS requests use an explicit user-agent and timeout; logs report feed failures, parse warnings, fetched entries and newly inserted headlines.
-- If no headlines appear, inspect Render Logs for `News feed failed` or `RSS feed returned zero entries`. A Google News RSS outage, network restriction, or empty search response can still result in no headlines.
+- If no headlines appear, inspect Render Logs and `/newsstatus`. Individual sources can be temporarily unavailable; the other providers should continue independently.
 
 
 ### NIFTY candle fallback
@@ -483,7 +500,7 @@ No new broker execution route is introduced by V9.2. `/positions`, `/greeks`, `/
 
 ## Upstox static-egress SSH tunnel (Render → Lightsail)
 
-V9.2 can route Upstox REST requests and the Upstox portfolio WebSocket through a restricted SSH SOCKS5 tunnel. Telegram, Google News, OpenAI, Zerodha/Kite and other non-Upstox traffic continue to use Render's normal network. When the tunnel is enabled, the code fails closed: it will not silently send Upstox requests directly if the SSH process exits.
+V9.2 can route Upstox REST requests and the Upstox portfolio WebSocket through a restricted SSH SOCKS5 tunnel. Telegram, news providers (including Google News and GDELT), OpenAI, Zerodha/Kite and other non-Upstox traffic continue to use Render's normal network. When the tunnel is enabled, the code fails closed: it will not silently send Upstox requests directly if the SSH process exits.
 
 ### Render environment variables
 
