@@ -4,5 +4,5 @@ openai>=1.66,<3
 websocket-client>=1.8,<2
 openpyxl>=3.1,<4
 beautifulsoup4>=4.12,<5
-
+python-socks
 PySocks>=1.7.1,<2
