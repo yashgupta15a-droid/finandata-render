@@ -475,3 +475,54 @@ Greeks are signed net quantity multiplied by per-contract option Greeks. Vega is
 Stress results are local Greek approximations, not full repricing. The India VIX percentage move is not assumed to equal the same implied-volatility point move; the report uses an explicit ±2.0 vol-point scenario instead. Results exclude higher-order effects, volatility skew changes, changing Greeks, execution costs and slippage.
 
 No new broker execution route is introduced by V9.2. `/positions`, `/greeks`, `/stress` and `/copytargets` are read-only. All existing V9.1 copy safety gates remain in force.
+
+
+## Upstox static-egress SSH tunnel (Render → Lightsail)
+
+V9.2 can route Upstox REST requests and the Upstox portfolio WebSocket through a restricted SSH SOCKS5 tunnel. Telegram, Google News, OpenAI, Zerodha/Kite and other non-Upstox traffic continue to use Render's normal network. When the tunnel is enabled, the code fails closed: it will not silently send Upstox requests directly if the SSH process exits.
+
+### Render environment variables
+
+Set these on the `finandata-telegram-bot` worker only after the Lightsail SSH endpoint and host key have been verified:
+
+- `UPSTOX_SSH_TUNNEL_ENABLED=true`
+- `UPSTOX_SSH_HOST=54.191.31.96` (the Lightsail static IP)
+- `UPSTOX_SSH_USER=finandata-proxy`
+- `UPSTOX_SSH_PORT=22`
+- `UPSTOX_SSH_LOCAL_PORT=1080`
+- `UPSTOX_SSH_PRIVATE_KEY_B64` = base64 encoding of the dedicated OpenSSH private key; never commit it
+- `UPSTOX_SSH_KNOWN_HOSTS` = verified known_hosts line for `54.191.31.96`, not an unverified `ssh-keyscan` result
+
+The Render build command installs `openssh-client`; `requests[socks]` installs PySocks for SOCKS support. On startup, Finandata verifies the SSH process, both permitted Upstox hostnames, and TLS/HTTP connectivity before starting worker threads.
+
+### Generate the Render secret values safely
+
+On the Mac that holds the private key, encode it without printing the private key itself:
+
+```bash
+base64 < ~/.ssh/finandata_lightsail | tr -d '\n'
+```
+
+Copy that output directly into the Render secret `UPSTOX_SSH_PRIVATE_KEY_B64`. Do not paste it into chat, GitHub, or this README.
+
+To prepare a host-key pin, first get the server's ED25519 host-key fingerprint in the Lightsail browser SSH terminal:
+
+```bash
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Then, on the Mac, obtain the candidate known_hosts line:
+
+```bash
+ssh-keyscan -t ed25519 54.191.31.96
+```
+
+Compare the fingerprint from `ssh-keyscan` with the fingerprint shown by `ssh-keygen`. Only after they match, put the complete `ssh-keyscan` line into Render's `UPSTOX_SSH_KNOWN_HOSTS` secret. This prevents accepting an unverified server key.
+
+### SSH server restrictions
+
+The dedicated `finandata-proxy` account should remain restricted to local TCP forwarding and the Upstox destinations on port 443. Its SSH `Match User` configuration should retain `AllowTcpForwarding local`, `PermitOpen api.upstox.com:443 api-hft.upstox.com:443`, `AllowAgentForwarding no`, `X11Forwarding no`, `PermitTTY no`, `PasswordAuthentication no`, and preferably `ForceCommand /usr/sbin/nologin` so this key is for forwarding only (the `ssh -N` tunnel does not request a shell). Do not enable unrestricted forwarding or open a public SOCKS port.
+
+### Safety and rollout
+
+Keep `COPY_LIVE_ENABLED=false`, `LIVE_TRADING_ENABLED=false`, and the copy kill switch ON while deploying and validating. The tunnel's successful `/` HTTP 404 checks prove network/TLS reachability only; they do not prove Upstox account authorization, IP registration, order permissions, or successful order placement. Verify broker IP registration and account-specific access separately before any live order test.

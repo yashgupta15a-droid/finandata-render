@@ -14,6 +14,7 @@ import logging
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
+import upstox_transport
 from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any
@@ -280,7 +281,10 @@ def import_report(db_path: str, file_bytes: bytes, filename: str):
 
 
 def _api_json(method, url, headers, params=None):
-    response = requests.request(method, url, headers=headers, params=params, timeout=20)
+    if url.startswith(UPSTOX_API + "/"):
+        response = upstox_transport.request(method, url, headers=headers, params=params, timeout=20)
+    else:
+        response = requests.request(method, url, headers=headers, params=params, timeout=20)
     response.raise_for_status()
     payload = response.json()
     if payload.get("status") == "error" or payload.get("errors"):

@@ -3,7 +3,7 @@ services:
     name: finandata-telegram-bot
     runtime: python
     plan: starter
-    buildCommand: pip install -r requirements.txt
+    buildCommand: apt-get update && apt-get install -y openssh-client && pip install -r requirements.txt
     startCommand: python -u main.py
     autoDeploy: true
     disk:
@@ -30,6 +30,20 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: UPSTOX_ACCESS_TOKEN
+        sync: false
+      - key: UPSTOX_SSH_TUNNEL_ENABLED
+        value: "false"
+      - key: UPSTOX_SSH_HOST
+        value: "54.191.31.96"
+      - key: UPSTOX_SSH_USER
+        value: "finandata-proxy"
+      - key: UPSTOX_SSH_PORT
+        value: "22"
+      - key: UPSTOX_SSH_LOCAL_PORT
+        value: "1080"
+      - key: UPSTOX_SSH_PRIVATE_KEY_B64
+        sync: false
+      - key: UPSTOX_SSH_KNOWN_HOSTS
         sync: false
       - key: UPSTOX_ORDER_ACCESS_TOKEN
         sync: false

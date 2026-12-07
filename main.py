@@ -9,6 +9,7 @@ import copy_trading
 import performance
 import risk_engine
 import ai_quant
+import upstox_transport
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -127,8 +128,8 @@ def authorized(chat_id):
 def up_get(path, params=None):
     if not UPSTOX_TOKEN:
         raise RuntimeError("UPSTOX_ACCESS_TOKEN is not configured.")
-    r = requests.get(UP + path, headers={"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept":"application/json"},
-                     params=params, timeout=20)
+    r = upstox_transport.request("GET", UP + path, headers={"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept":"application/json"},
+                                 params=params, timeout=20)
     r.raise_for_status()
     j = r.json()
     if j.get("status") == "error":
@@ -1276,6 +1277,8 @@ def scheduler_loop():
         STOP.wait(10)
 
 def main():
+    # Start the Upstox-only SSH tunnel before any worker thread can call the broker.
+    upstox_transport.start_tunnel()
     init_db()
     copy_trading.init_db(DB_PATH)
     performance.init_db(DB_PATH)

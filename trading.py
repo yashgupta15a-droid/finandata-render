@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 import requests
+import upstox_transport
 
 IST = ZoneInfo("Asia/Kolkata")
 UP = "https://api.upstox.com"
@@ -31,14 +32,14 @@ class TradeError(RuntimeError): pass
 
 def api_get(path, params=None):
     if not TOKEN: raise TradeError("UPSTOX_ACCESS_TOKEN is not configured")
-    r = requests.get(UP + path, headers={"Authorization": f"Bearer {TOKEN}", "Accept": "application/json"}, params=params, timeout=20)
+    r = upstox_transport.request("GET", UP + path, headers={"Authorization": f"Bearer {TOKEN}", "Accept": "application/json"}, params=params, timeout=20)
     r.raise_for_status(); j = r.json()
     if j.get("status") == "error": raise TradeError(str(j))
     return j.get("data", j)
 
 def api_order(payload):
     if not ORDER_TOKEN: raise TradeError("UPSTOX_ORDER_ACCESS_TOKEN (or UPSTOX_ACCESS_TOKEN fallback) is not configured")
-    r = requests.post(ORDER_URL + "/v3/order/place", headers={"Authorization": f"Bearer {ORDER_TOKEN}", "Accept": "application/json", "Content-Type": "application/json"}, json=payload, timeout=25)
+    r = upstox_transport.request("POST", ORDER_URL + "/v3/order/place", headers={"Authorization": f"Bearer {ORDER_TOKEN}", "Accept": "application/json", "Content-Type": "application/json"}, json=payload, timeout=25)
     r.raise_for_status(); j = r.json()
     if j.get("status") == "error" or j.get("errors"):
         raise TradeError(f"Upstox order rejected: {j}")
@@ -50,7 +51,7 @@ def positions():
 
 def orders():
     if not ORDER_TOKEN: raise TradeError("Order access token is not configured")
-    r=requests.get(ORDER_URL+"/v2/order/retrieve-all",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},timeout=20)
+    r=upstox_transport.request("GET", ORDER_URL+"/v2/order/retrieve-all",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},timeout=20)
     r.raise_for_status(); j=r.json()
     if j.get("status")=="error": raise TradeError(str(j))
     data=j.get("data",j)
@@ -224,5 +225,5 @@ def submit_condor(candidate):
 
 def cancel_order(order_id):
     if not ORDER_TOKEN: raise TradeError("UPSTOX_ORDER_ACCESS_TOKEN is not configured")
-    r=requests.delete(ORDER_URL+"/v3/order/cancel",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},params={"order_id":order_id},timeout=20)
+    r=upstox_transport.request("DELETE", ORDER_URL+"/v3/order/cancel",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},params={"order_id":order_id},timeout=20)
     r.raise_for_status(); return r.json()

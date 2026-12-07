@@ -10,6 +10,7 @@ from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 import requests
+import upstox_transport
 
 IST = ZoneInfo("Asia/Kolkata")
 LOG = logging.getLogger("finandata.copy")
@@ -108,8 +109,8 @@ def _upstox_request(method, path, token, data=None, params=None, order=False):
     if not token:
         raise CopyError("Upstox follower token is not configured in Render.")
     base = UPSTOX_ORDER_API if order else UPSTOX_API
-    r = requests.request(method, base + path, headers=_headers_up(token), json=data,
-                         params=params, timeout=REQUEST_TIMEOUT)
+    r = upstox_transport.request(method, base + path, headers=_headers_up(token), json=data,
+                                 params=params, timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     j = r.json()
     if j.get("status") == "error" or j.get("errors"):
@@ -718,9 +719,9 @@ def _reconcile(db_path, notify):
 def _upstox_stream_url():
     if not MASTER_TOKEN:
         raise CopyError("MASTER_UPSTOX_ACCESS_TOKEN (or UPSTOX_ACCESS_TOKEN) is missing.")
-    r = requests.get(UPSTOX_API + "/v2/feed/portfolio-stream-feed/authorize",
-                     headers={"Authorization":f"Bearer {MASTER_TOKEN}", "Accept":"application/json"},
-                     params={"update_types":"order"}, timeout=REQUEST_TIMEOUT)
+    r = upstox_transport.request("GET", UPSTOX_API + "/v2/feed/portfolio-stream-feed/authorize",
+                                 headers={"Authorization":f"Bearer {MASTER_TOKEN}", "Accept":"application/json"},
+                                 params={"update_types":"order"}, timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     j = r.json()
     data = j.get("data", {})
@@ -746,7 +747,8 @@ def stream_loop(db_path, notify, stop_event):
         ws = None
         try:
             url = _upstox_stream_url()
-            ws = websocket.create_connection(url, timeout=30, enable_multithread=True, suppress_origin=True)
+            ws = websocket.create_connection(url, timeout=30, enable_multithread=True, suppress_origin=True,
+                                              **upstox_transport.websocket_proxy_kwargs())
             LOG.info("Upstox master portfolio order stream connected")
             notify("FINANDATA COPY MONITOR: connected to Upstox master order stream. NIFTY options only.")
             while not stop_event.is_set() and _setting(db_path, "monitor_enabled", "0") == "1" and _setting(db_path, "copy_kill", "0") != "1":
