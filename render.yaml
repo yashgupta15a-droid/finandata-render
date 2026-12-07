@@ -2,8 +2,9 @@ services:
   - type: worker
     name: finandata-telegram-bot
     runtime: python
+    runtime: python
     plan: starter
-    buildCommand: apt-get update && apt-get install -y openssh-client && pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt
     startCommand: python -u main.py
     autoDeploy: true
     disk:
