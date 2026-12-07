@@ -430,3 +430,48 @@ AI-generated trade previews are research artifacts only. Acknowledging one with 
 ### Scope and schedule
 
 V9 AI analysis is NIFTY-only and on-demand. Existing market polling, news collection, scheduled legacy news digests, P&L capture, risk monitoring, copy-trading monitoring and broker authentication services are retained unchanged. The V9 assistant does not create scheduled AI reports.
+
+## Copy-trading late/partial fill safety update
+
+The copy engine now separates unfilled, partially filled, and completed master orders:
+
+- `OPEN` master orders may enter the normal `AWAITING_QTY` workflow.
+- `PARTIAL` master orders enter `PARTIAL_RECONCILIATION_REQUIRED`; ordinary `/copyqty` is blocked.
+- `COMPLETE` master orders enter `LATE_COPY_REVIEW_REQUIRED`; ordinary `/copyqty` is blocked.
+- `/copylatepreview MASTER_ORDER_ID` displays the captured master order details only. It is read-only and does not place follower orders.
+- Existing database rows with `status=COMPLETE` or `status=PARTIAL` and `copy_state=AWAITING_QTY` are migrated automatically when the worker starts.
+
+Before considering a completed master order for any manual late copy, verify the master account's current net position, all same-day trades and exits, and both follower accounts' current positions directly with the brokers. This release intentionally does not provide automatic late-copy execution.
+
+
+## V9.2 — Flexible follower targeting and portfolio Greeks
+
+### Copy quantity commands
+
+Follower quantities are **exchange units**, not lots. For live orders, quantities must be valid multiples of the current contract lot size and remain subject to the existing live gate, copy kill switch, risk lock, market-hours check, duplicate protection and broker-specific checks.
+
+- `/copyqty MASTER_ID UPSTOX 75` — target the Upstox follower only.
+- `/copyqty MASTER_ID ZERODHA 75` — target the Zerodha follower only.
+- `/copyqty MASTER_ID ALL 75` — use 75 units on both followers.
+- `/copyqty MASTER_ID ALL 75 50` — use 75 Upstox units and 50 Zerodha units.
+- `/copyqty MASTER_ID 75 50` — legacy syntax retained (Upstox, Zerodha).
+- `/copytargets` — show configured follower credentials and live gates.
+
+`/copyresize` supports the same targeting syntax for existing pending follower orders. Selecting one follower preserves the other follower's currently recorded requested quantity. A resize does not create a missing follower mapping.
+
+Only eligible OPEN master orders can enter ordinary `/copyqty`. COMPLETE orders still require read-only late-copy review; PARTIAL orders require reconciliation.
+
+### Positions and Greeks
+
+- `/positions` or `/positions ALL` — all three accounts, open positions, P&L and position-level Greeks.
+- `/positions MASTER` — Upstox master.
+- `/positions UPSTOX` — Upstox follower.
+- `/positions ZERODHA` — Zerodha follower.
+- `/greeks [ALL|MASTER|UPSTOX|ZERODHA]` — account and portfolio Delta, Gamma, Vega and Theta.
+- `/stress` — Greek-based NIFTY ±200-point, implied-volatility ±2.0-vol-point and one-day Theta scenarios.
+
+Greeks are signed net quantity multiplied by per-contract option Greeks. Vega is displayed per one implied-volatility percentage point and Theta per day. The report uses available position Greeks first and otherwise maps positions to Upstox NIFTY option-chain Greeks. Missing data is shown as UNKNOWN/PARTIAL, never as zero. Equity positions have no option Greeks. If non-NIFTY options or unsupported expiries cannot be mapped, the relevant portfolio Greek is incomplete.
+
+Stress results are local Greek approximations, not full repricing. The India VIX percentage move is not assumed to equal the same implied-volatility point move; the report uses an explicit ±2.0 vol-point scenario instead. Results exclude higher-order effects, volatility skew changes, changing Greeks, execution costs and slippage.
+
+No new broker execution route is introduced by V9.2. `/positions`, `/greeks`, `/stress` and `/copytargets` are read-only. All existing V9.1 copy safety gates remain in force.

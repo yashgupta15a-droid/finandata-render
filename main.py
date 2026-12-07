@@ -751,9 +751,8 @@ def audit_trade(chat, action, details):
         c.execute("INSERT INTO trade_audit(ts,chat_id,action,details) VALUES(?,?,?,?)",
                   (now().isoformat(), str(chat), action, json.dumps(details, default=str)))
 
-def positions_report():
-    # Consolidated, read-only report across Upstox master, Upstox follower and Zerodha follower.
-    return copy_trading.all_accounts_positions_report()
+def positions_report(account="ALL", greek_only=False):
+    return copy_trading.positions_report(account, greek_only=greek_only)
 
 def orders_report():
     rows=trading.orders()
@@ -909,7 +908,9 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENG
 /banknifty - BANK NIFTY snapshot
 /options - NIFTY option-chain PCR/OI
 /bankoptions - BANK NIFTY option-chain PCR/OI
-/positions - Current positions and P&L across all three accounts (read-only)
+/positions [ALL|MASTER|UPSTOX|ZERODHA] - Account positions, P&L and position Greeks (read-only)
+/greeks [ALL|MASTER|UPSTOX|ZERODHA] - Delta, Gamma, Vega and Theta by account and combined
+/stress - NIFTY ±200-point, IV ±2-vol-point and one-day Theta portfolio scenarios
 /dashboard - Current three-account positions plus historical realised P&L
 /performance - Historical baseline plus automatically appended daily realised P&L
 /optionspnl - Historical options/F&O net P&L
@@ -937,8 +938,12 @@ HELP = """FINANDATA V9 | AI QUANT ASSISTANT + THREE-ACCOUNT DASHBOARD + RISK ENG
 /unkill - Remove Iron Condor kill switch (authorized owner only)
 /copyon - Start Upstox master NIFTY-options order monitoring
 /copyoff - Stop new copy monitoring
-/copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY - Set follower quantities
-/copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY - Resize pending follower orders after master quantity change
+/copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY - Set both follower quantities (legacy syntax)
+/copyqty MASTER_ID UPSTOX|ZERODHA QTY - Target one follower only
+/copyqty MASTER_ID ALL QTY|UPSTOX_QTY ZERODHA_QTY - Same or separate quantities for both
+/copytargets - Show configured follower accounts and execution gates
+/copylatepreview MASTER_ID - Read-only review of a completed master order
+/copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY or MASTER_ID UPSTOX|ZERODHA QTY - Resize selected pending follower orders
 /copystatus - Copy engine status
 /copyorders - Master/follower order mappings
 /copytest - Read-only API authentication/profile/order-book checks; no orders placed
@@ -1047,7 +1052,15 @@ def handle_update(update):
             collect_news()
             answer=openai_summary()
         elif cmd=="/confirmnews": answer=confirm_report()
-        elif cmd=="/positions": answer=positions_report()
+        elif cmd=="/positions":
+            args=text_in.split()
+            selector=args[1].upper() if len(args)>1 else "ALL"
+            answer=positions_report(selector)
+        elif cmd=="/greeks":
+            args=text_in.split()
+            selector=args[1].upper() if len(args)>1 else "ALL"
+            answer=positions_report(selector, greek_only=True)
+        elif cmd=="/stress": answer=copy_trading.stress_report()
         elif cmd=="/dashboard": answer=performance.performance_report(DB_PATH) + "\n\n" + positions_report()
         elif cmd in ("/performance", "/performance8m"): answer=performance.performance_report(DB_PATH)
         elif cmd=="/optionspnl": answer=performance.segment_report(DB_PATH, "OPTIONS")
@@ -1135,16 +1148,29 @@ def handle_update(update):
             if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
                 raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
             parts=text_in.split(maxsplit=1)
-            if len(parts)!=2: raise RuntimeError("Usage: /copyqty MASTER_ORDER_ID UPSTOX_QTY ZERODHA_QTY (use 0 to skip a follower).")
+            if len(parts)!=2: raise RuntimeError("Usage: /copyqty MASTER_ID UPSTOX_QTY ZERODHA_QTY | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
             answer=copy_trading.handle_quantity_command(DB_PATH,parts[1])
         elif cmd=="/copyresize":
             if copy_trading.MODE=="live" and copy_trading.LIVE_ENABLED and not AUTHORIZED_CHAT_IDS:
                 raise RuntimeError("Live copy trading requires TELEGRAM_ALLOWED_CHAT_IDS explicitly configured in Render.")
             parts=text_in.split(maxsplit=1)
-            if len(parts)!=2: raise RuntimeError("Usage: /copyresize MASTER_ORDER_ID NEW_UPSTOX_QTY NEW_ZERODHA_QTY.")
+            if len(parts)!=2: raise RuntimeError("Usage: /copyresize MASTER_ID UPSTOX_QTY ZERODHA_QTY | MASTER_ID UPSTOX|ZERODHA QTY | MASTER_ID ALL QTY | MASTER_ID ALL UPSTOX_QTY ZERODHA_QTY")
             answer=copy_trading.handle_resize_command(DB_PATH,parts[1])
         elif cmd=="/copystatus": answer=copy_trading.status_text(DB_PATH)
+        elif cmd=="/copytargets":
+            answer=("FINANDATA COPY TARGETS\n"
+                    f"Master: Upstox | {os.getenv('MASTER_UPSTOX_LABEL', 'Master')}\n"
+                    f"Follower UPSTOX: {os.getenv('FOLLOWER_UPSTOX_LABEL', 'Upstox Follower')} | "
+                    f"{'CONFIGURED' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'NOT CONFIGURED'}\n"
+                    f"Follower ZERODHA: {os.getenv('ZERODHA_FOLLOWER_LABEL', 'Zerodha Follower')} | "
+                    f"{'CONFIGURED' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'NOT CONFIGURED'}\n"
+                    f"Mode: {copy_trading.MODE.upper()} | Live gate: {'ON' if copy_trading.LIVE_ENABLED else 'OFF'}\n"
+                    "Target syntax: /copyqty MASTER_ID UPSTOX QTY | ZERODHA QTY | ALL QTY | ALL UPSTOX_QTY ZERODHA_QTY")
         elif cmd=="/copyorders": answer=copy_trading.orders_text(DB_PATH)
+        elif cmd=="/copylatepreview":
+            parts=text_in.split(maxsplit=1)
+            if len(parts)!=2: raise RuntimeError("Usage: /copylatepreview MASTER_ORDER_ID")
+            answer=copy_trading.late_copy_preview_text(DB_PATH,parts[1].strip())
         elif cmd=="/copytest": answer=copy_trading.test_connections(DB_PATH)
         elif cmd=="/copykill":
             copy_trading.kill(DB_PATH,lambda m:broadcast(m))
