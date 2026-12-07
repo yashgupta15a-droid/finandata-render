@@ -11,6 +11,7 @@ import risk_engine
 import ai_quant
 import upstox_transport
 import option_desk
+import web_ui
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
@@ -1470,7 +1471,8 @@ def main():
     performance.init_db(DB_PATH)
     risk_engine.init_db(DB_PATH)
     ai_quant.init_db(DB_PATH)
-    log.info("Finandata cloud worker starting. DB=%s",DB_PATH)
+    web_ui.start_background(DB_PATH)
+    log.info("Finandata cloud worker + private web terminal starting. DB=%s",DB_PATH)
     log.info("IST=%s | market polling=%ss | news polling=%ss | options=%ss | post-market technicals=15:40 | news digests=16:00,19:00", now(),POLL_SECONDS,NEWS_SECONDS,OPTION_SECONDS)
     if not UPSTOX_TOKEN: log.warning("UPSTOX_ACCESS_TOKEN missing; market and option commands will not work.")
     if not AUTHORIZED_CHAT_IDS: log.warning("TELEGRAM_ALLOWED_CHAT_IDS empty; any chat that messages /start can use the bot. Set allow-list for production.")

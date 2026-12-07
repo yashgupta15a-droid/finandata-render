@@ -7,3 +7,5 @@ beautifulsoup4>=4.12,<5
 
 PySocks>=1.7.1,<2
 python-socks>=2.4,<3
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1

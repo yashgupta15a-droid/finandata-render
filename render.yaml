@@ -1,10 +1,11 @@
 services:
-  - type: worker
+  - type: web
     name: finandata-telegram-bot
     runtime: python
     plan: starter
-    buildCommand: apt-get update && apt-get install -y openssh-client && pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt
     startCommand: python -u main.py
+    healthCheckPath: /healthz
     autoDeploy: true
     disk:
       name: finandata-data
@@ -27,12 +28,16 @@ services:
         value: "15:30"
       - key: NEWS_LIMIT
         value: "12"
+      - key: FINANDATA_WEB_USERNAME
+        sync: false
+      - key: FINANDATA_WEB_PASSWORD
+        sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: UPSTOX_ACCESS_TOKEN
         sync: false
       - key: UPSTOX_SSH_TUNNEL_ENABLED
-        value: "false"
+        value: "true"
       - key: UPSTOX_SSH_HOST
         value: "54.191.31.96"
       - key: UPSTOX_SSH_USER
@@ -69,7 +74,7 @@ services:
         value: "1200"
 
       - key: TRADING_MODE
-        value: "live"
+        value: "paper"
       - key: LIVE_TRADING_ENABLED
         value: "false"
       - key: UPSTOX_ORDER_URL
@@ -118,4 +123,11 @@ services:
       - key: COPY_MAX_LOTS
         value: "1"
       - key: COPY_ALLOW_MARKET
+        value: "false"
+
+      - key: MANUAL_TRADE_LIVE_ENABLED
+        value: "false"
+      - key: MANUAL_TRADE_MAX_LOTS
+        value: "1"
+      - key: ALLOW_NAKED_OPTION_SELLS
         value: "false"

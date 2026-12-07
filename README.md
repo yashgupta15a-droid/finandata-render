@@ -584,3 +584,37 @@ PermitOpen api-hft.upstox.com:443 api.upstox.com:443 wsportfolioupdate-api.upsto
 Validate with `sudo sshd -t` and reload SSH. Do not enable unrestricted forwarding. Set `ZERODHA_STATIC_IP_CONFIRMED=true` only after the Zerodha developer profile shows the Lightsail static IP whitelisted. Zerodha Kite API calls are routed through the same SOCKS transport when the tunnel is enabled.
 
 Live order confirmation requires all of: `MANUAL_TRADE_LIVE_ENABLED=true`, `TRADING_MODE=live`, `LIVE_TRADING_ENABLED=true`, `UPSTOX_SSH_TUNNEL_ENABLED=true`, explicit `TELEGRAM_ALLOWED_CHAT_IDS`, no trading/risk kill switch, and credentials for every target account. Keep live gates OFF until each account has been separately verified and broker/exchange algo permissions are confirmed.
+
+## Private Finandata Web Terminal (V9.6)
+
+The Render service now runs as a **Web Service** while retaining the existing Telegram bot, scheduler, broker connections, persistent SQLite database, option desk, risk engine and copy-trading background worker in the same process.
+
+### Render configuration
+
+1. Change/deploy the service as a Render **Web Service** using the updated `render.yaml`.
+2. Set `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD` in Render Environment. Use a long unique password. Do not put broker credentials in the browser.
+3. Keep the existing broker credentials, SSH tunnel settings, Telegram token and persistent disk configuration unchanged.
+4. Open the Render service URL in Chrome. The browser will request the web username/password using HTTP Basic authentication.
+5. Render's `PORT` environment variable is used automatically; `/healthz` is the health-check endpoint.
+
+### Web terminal features
+
+- Overview of the four configured accounts, trading gates, copy-trading status and recent news.
+- Full CE/PE option-chain table for NIFTY and BANK NIFTY, using the existing Upstox master market-data connection and selected expiry.
+- Natural-language manual-order preview and explicit confirmation using the existing option desk and its broker/risk/market-hours/static-IP checks.
+- Delta-neutral Iron Condor preview with the existing protective-wing-first staged execution flow.
+- Read-only positions/P&L view, hybrid news feed and source-health view.
+- Emergency stop that sets the copy kill switch and risk lock. It does not cancel broker orders or close positions.
+
+### Important deployment/safety notes
+
+- This UI uses the existing SQLite DB and broker client modules; do not create a second worker with a separate database for the same strategy state.
+- Option-chain data is a REST snapshot and is refreshed on demand; this version does not claim a streaming WebSocket option chain.
+- The UI labels credential configuration separately from a verified live broker connection.
+- Manual execution remains fail-closed. `TRADING_MODE=paper`, `LIVE_TRADING_ENABLED=false`, `MANUAL_TRADE_LIVE_ENABLED=false`, `COPY_MODE=paper`, and `COPY_LIVE_ENABLED=false` are the defaults.
+- Keep `FINANDATA_WEB_PASSWORD` private. Never put broker tokens/API secrets in frontend files or browser local storage.
+- The emergency stop is a new-order interlock only; it does not cancel open/pending broker orders or flatten positions.
+
+### Existing Render Background Worker migration warning
+
+The current deployment is a Render Background Worker with a persistent SQLite disk. A Background Worker has no public inbound URL, so the browser terminal requires a Render Web Service. Do **not** create and run a second copy of the full bot against a new empty disk while the old worker is still running: that can create two Telegram pollers/schedulers/copy monitors and split order state. Render documents that a persistent disk is accessible to only one service instance and cannot be shared with another service. Before changing service type or creating a replacement service, take a verified SQLite backup of `/var/data/finandata_v4.db` and plan a controlled migration to the Web Service's disk. Keep the existing worker available until the backup is verified; do not delete the old service or disk during the first deployment attempt.
