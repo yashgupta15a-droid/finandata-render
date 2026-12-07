@@ -618,3 +618,16 @@ The Render service now runs as a **Web Service** while retaining the existing Te
 ### Existing Render Background Worker migration warning
 
 The current deployment is a Render Background Worker with a persistent SQLite disk. A Background Worker has no public inbound URL, so the browser terminal requires a Render Web Service. Do **not** create and run a second copy of the full bot against a new empty disk while the old worker is still running: that can create two Telegram pollers/schedulers/copy monitors and split order state. Render documents that a persistent disk is accessible to only one service instance and cannot be shared with another service. Before changing service type or creating a replacement service, take a verified SQLite backup of `/var/data/finandata_v4.db` and plan a controlled migration to the Web Service's disk. Keep the existing worker available until the backup is verified; do not delete the old service or disk during the first deployment attempt.
+
+## 10. Private web-terminal gateway through Lightsail (optional)
+
+The web terminal runs inside the existing worker process and uses the same SQLite database. A Background Worker has no public URL. To publish the terminal without creating a second worker, the existing SSH connection can optionally carry a restricted reverse forward to Lightsail. This requires the Lightsail SSH account to allow `PermitListen 127.0.0.1:18080` and Nginx to proxy to `http://127.0.0.1:18080`. Keep `GatewayPorts no`; do not bind the reverse port to `0.0.0.0`.
+
+Set these Render variables only after the Lightsail SSH restriction and Nginx configuration are in place:
+
+- `FINANDATA_WEB_REVERSE_TUNNEL_ENABLED=true`
+- `FINANDATA_WEB_REVERSE_REMOTE_PORT=18080`
+- `FINANDATA_WEB_REVERSE_LOCAL_PORT=10000` (or the actual `PORT` used by Uvicorn)
+
+The reverse forward is added to the existing SSH process, preserving the local SOCKS5 broker tunnel. It does not create another bot, database, scheduler, or copy-trading process. Keep web authentication enabled with `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD`. Do not expose the dashboard over plain HTTP: first restrict Nginx to a health-only test, then configure HTTPS before allowing login or dashboard routes.
+

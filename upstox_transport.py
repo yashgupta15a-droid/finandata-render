@@ -27,6 +27,9 @@ HOST = os.getenv("UPSTOX_SSH_HOST", "54.191.31.96").strip()
 USER = os.getenv("UPSTOX_SSH_USER", "finandata-proxy").strip()
 PORT = int(os.getenv("UPSTOX_SSH_PORT", "22"))
 LOCAL_PORT = int(os.getenv("UPSTOX_SSH_LOCAL_PORT", "1080"))
+WEB_REVERSE_ENABLED = os.getenv("FINANDATA_WEB_REVERSE_TUNNEL_ENABLED", "false").strip().lower() == "true"
+WEB_REVERSE_REMOTE_PORT = int(os.getenv("FINANDATA_WEB_REVERSE_REMOTE_PORT", "18080"))
+WEB_REVERSE_LOCAL_PORT = int(os.getenv("FINANDATA_WEB_REVERSE_LOCAL_PORT", os.getenv("PORT", "10000")))
 CONNECT_TIMEOUT = int(os.getenv("UPSTOX_SSH_CONNECT_TIMEOUT", "15"))
 
 _PROCESS: subprocess.Popen | None = None
@@ -77,9 +80,18 @@ def _socks_connect_test(host: str, port: int = 443, timeout: float = 5.0) -> Non
         _recv_exact(sock, 2)
 
 
+def web_reverse_forward_spec() -> str | None:
+    """Return the loopback-only SSH -R mapping when the web gateway is enabled."""
+    if not WEB_REVERSE_ENABLED:
+        return None
+    return f"127.0.0.1:{WEB_REVERSE_REMOTE_PORT}:127.0.0.1:{WEB_REVERSE_LOCAL_PORT}"
+
+
 def start_tunnel() -> None:
     """Start and verify the SSH tunnel. Raises if enabled but not secure/ready."""
     global _PROCESS, _TEMP_DIR
+    if WEB_REVERSE_ENABLED and not ENABLED:
+        raise RuntimeError("Finandata web reverse tunnel requires UPSTOX_SSH_TUNNEL_ENABLED=true")
     if not ENABLED:
         LOG.info("Upstox SSH tunnel disabled; Upstox requests will use direct transport")
         return
@@ -130,6 +142,13 @@ def start_tunnel() -> None:
         "-o", "TCPKeepAlive=yes",
         f"{USER}@{HOST}",
     ]
+    if WEB_REVERSE_ENABLED:
+        # Keep the remote listener on Lightsail loopback only. Nginx on the same
+        # host can reach it; the public internet cannot. SSHD PermitListen must
+        # restrict this exact address and port.
+        cmd[1:1] = ["-R", web_reverse_forward_spec()]
+        LOG.info("Finandata web reverse tunnel requested: Lightsail 127.0.0.1:%s -> Render 127.0.0.1:%s",
+                 WEB_REVERSE_REMOTE_PORT, WEB_REVERSE_LOCAL_PORT)
     _PROCESS = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
 
@@ -153,6 +172,8 @@ def start_tunnel() -> None:
                 response = requests.get(url, proxies=_PROXIES, timeout=10)
                 LOG.info("Upstox tunnel endpoint check %s returned HTTP %s", url, response.status_code)
             LOG.info("Upstox SSH SOCKS tunnel is ready via %s", HOST)
+            if WEB_REVERSE_ENABLED:
+                LOG.info("Finandata web reverse tunnel is active on Lightsail loopback port %s", WEB_REVERSE_REMOTE_PORT)
             return
         except Exception as exc:
             last_error = exc
