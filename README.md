@@ -715,3 +715,7 @@ The endpoint is `GET /api/margins`. It is read-only and does not submit, modify 
 ### Candlestick chart
 
 The Overview market chart supports NIFTY 50 and BANK NIFTY, 1/5/15-minute intervals, OHLC candlesticks with volume bars, and an optional close-price line view. Candles are read-only market data from the configured Upstox market-data connection; no orders are sent.
+
+### Interactive chart controls
+
+The Overview candlestick chart supports mouse-wheel and button zoom, drag-to-pan, reset view, horizontal price-line and trendline annotations, undo-last-drawing, and clear-drawings controls. These annotations are browser-session chart overlays and do not alter market data or place orders.
