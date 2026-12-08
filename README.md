@@ -724,7 +724,11 @@ The Overview candlestick chart supports mouse-wheel and button zoom, drag-to-pan
 
 The Positions page provides a payoff selector for portfolio-by-underlying/expiry, account-by-underlying/expiry, and each identifiable individual NIFTY/BANKNIFTY option position. The expiry chart marks interpolated breakeven levels and the zero-P&L line. Individual position Greeks are signed net quantity multiplied by available per-contract broker/option-chain Greeks. Delta and Gamma are quantity-adjusted contract Greeks; Vega is per one implied-volatility percentage point and Theta is per day, subject to the broker feed's units. Missing Greeks remain unavailable rather than being treated as zero. Payoff excludes charges, slippage, early exit and exercise costs.
 
+### GIFT NIFTY, crude oil and Market Intelligence
 
-### Position table: one-lot Greeks
+The Overview page includes Upstox GIFT NIFTY global-index quotes and the nearest unexpired MCX CRUDEOIL futures contract. GIFT NIFTY uses `GLOBAL_INDEX|SGX NIFTY` by default (Upstox's instrument master identifies this key as GIFT NIFTY); its documented global feed refresh latency is approximately 120 seconds, so it is not tick-by-tick. MCX CRUDEOIL is resolved from Upstox's daily MCX JSON instrument master and cached in memory for six hours; `CRUDEOIL_INSTRUMENT_KEY` can override this. Quotes are read-only.
+
+Market Intelligence now sorts by published timestamp (falling back to collection timestamp) newest first and offers text search, sentiment, impact, importance and sort filters. The source-health panel remains visible. News timestamps are parsed chronologically rather than compared as raw strings.
+
 
 The `Greeks / 1 Lot` columns display the raw option-analysis/Upstox Greek values in their native units. They are not multiplied by the exchange lot size and are not divided by the position's lot count. The separate `Position Greeks` columns remain signed, quantity-adjusted exposures.

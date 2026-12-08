@@ -6,6 +6,9 @@ broker clients, SSH tunnel, risk engine and copy-trading state are reused.
 from __future__ import annotations
 
 import hmac
+import gzip
+import time
+import urllib.request
 import json
 import os
 import re
@@ -33,6 +36,99 @@ WEB_PASSWORD = os.getenv("FINANDATA_WEB_PASSWORD", "")
 WEB_CHAT_ID = "finandata-web-terminal"
 security = HTTPBasic(auto_error=False)
 app = FastAPI(title="Finandata Trading Terminal", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+
+_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None}
+_MACRO_INSTRUMENT_LOCK = threading.Lock()
+
+def _resolve_mcx_crude_instrument():
+    """Resolve the nearest unexpired MCX CRUDEOIL future from Upstox's daily master."""
+    override = os.getenv("CRUDEOIL_INSTRUMENT_KEY", "").strip()
+    if override:
+        return {"instrument_key": override, "trading_symbol": os.getenv("CRUDEOIL_TRADING_SYMBOL", "CRUDEOIL FUT"),
+                "expiry": os.getenv("CRUDEOIL_EXPIRY", "") or None}
+    now = time.time()
+    with _MACRO_INSTRUMENT_LOCK:
+        if _MACRO_INSTRUMENT_CACHE["crude_key"] and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600:
+            return {"instrument_key": _MACRO_INSTRUMENT_CACHE["crude_key"],
+                    "trading_symbol": _MACRO_INSTRUMENT_CACHE["crude_symbol"],
+                    "expiry": _MACRO_INSTRUMENT_CACHE["crude_expiry"]}
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
+        request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 market-data"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            raw = gzip.decompress(response.read())
+        payload = json.loads(raw.decode("utf-8"))
+        rows = payload if isinstance(payload, list) else payload.get("data", payload.get("instruments", []))
+        today = datetime.now(IST).date()
+        candidates = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            symbol = str(row.get("underlying_symbol") or row.get("trading_symbol") or row.get("name") or "").upper()
+            if row.get("segment") != "MCX_FO" or str(row.get("instrument_type") or "").upper() != "FUT":
+                continue
+            if str(row.get("underlying_symbol") or "").upper() != "CRUDEOIL" and not str(row.get("trading_symbol") or "").upper().startswith("CRUDEOIL FUT"):
+                continue
+            expiry_raw = row.get("expiry")
+            expiry = None
+            try:
+                if isinstance(expiry_raw, (int, float)):
+                    expiry = datetime.fromtimestamp(float(expiry_raw)/1000, IST).date()
+                elif expiry_raw:
+                    expiry = datetime.fromisoformat(str(expiry_raw)[:10]).date()
+            except Exception:
+                expiry = None
+            if expiry and expiry >= today and row.get("instrument_key"):
+                candidates.append((expiry, row))
+        if not candidates:
+            raise RuntimeError("No unexpired MCX CRUDEOIL futures contract found in Upstox instrument master.")
+        expiry, row = min(candidates, key=lambda x: x[0])
+        _MACRO_INSTRUMENT_CACHE.update({"loaded_at": now, "crude_key": row["instrument_key"],
+            "crude_symbol": row.get("trading_symbol") or "CRUDEOIL FUT", "crude_expiry": expiry.isoformat()})
+        return {"instrument_key": _MACRO_INSTRUMENT_CACHE["crude_key"],
+                "trading_symbol": _MACRO_INSTRUMENT_CACHE["crude_symbol"], "expiry": _MACRO_INSTRUMENT_CACHE["crude_expiry"]}
+
+def _extract_market_quote(data, instrument_key):
+    if not isinstance(data, dict):
+        return None
+    item = data.get(instrument_key)
+    if item is None:
+        for candidate in data.values():
+            if isinstance(candidate, dict) and (candidate.get("instrument_token") == instrument_key
+                    or candidate.get("instrument_key") == instrument_key):
+                item = candidate
+                break
+    if item is None and len(data) == 1:
+        item = next(iter(data.values()))
+    return item if isinstance(item, dict) else None
+
+def _quote_payload(market_service, instrument_key):
+    q = market_service.up_get("/v2/market-quote/quotes", params={"instrument_key": instrument_key})
+    data = q.get("data", q) if isinstance(q, dict) else q
+    item = _extract_market_quote(data, instrument_key)
+    if item and item.get("last_price") is not None:
+        return item
+    q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": instrument_key})
+    data = q.get("data", q) if isinstance(q, dict) else q
+    item = _extract_market_quote(data, instrument_key)
+    if item and item.get("last_price") is not None:
+        return item
+    raise RuntimeError("No last price returned by Upstox for this instrument.")
+
+def _normalise_market_quote(item):
+    last = float(item["last_price"])
+    net = item.get("net_change")
+    if net is None:
+        close = (item.get("ohlc") or {}).get("close")
+        net = last - float(close) if close not in (None, 0, "0") else None
+    net = float(net) if net is not None else None
+    prev = last - net if net is not None else None
+    pct = (net / prev * 100) if net is not None and prev not in (None, 0) else None
+    return {"last_price": last, "change": net, "change_pct": pct,
+            "open": (item.get("ohlc") or {}).get("open"), "high": (item.get("ohlc") or {}).get("high"),
+            "low": (item.get("ohlc") or {}).get("low"), "previous_close": (item.get("ohlc") or {}).get("close"),
+            "timestamp": item.get("timestamp") or item.get("last_trade_time")}
 
 
 def _db():
@@ -89,7 +185,7 @@ def _ensure_news_summaries(limit=8):
     try:
         import main as news_service
         with _db() as c:
-            rows = c.execute("SELECT * FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?",
+            rows = c.execute("SELECT * FROM news ORDER BY COALESCE(julianday(published),julianday(collected_at),0) DESC, rowid DESC LIMIT ?",
                              (max(1, min(int(limit), 20)),)).fetchall()
         for row in rows:
             if not row["summary"] or not row["sentiment_label"] or not row["market_impact"]:
@@ -107,7 +203,7 @@ def overview(_: str = Depends(_auth)):
     _ensure_news_summaries(5)
     with _db() as c:
         news_count = c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        latest = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT 5").fetchall()
+        latest = c.execute("SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(julianday(published),julianday(collected_at),0) DESC, rowid DESC LIMIT 5").fetchall()
         copy_orders = c.execute("SELECT copy_state,COUNT(*) n FROM copy_master_orders GROUP BY copy_state").fetchall()
         copy_maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
         risk = c.execute("SELECT ts,account_key,daily_realised,unrealised,total_daily,coverage FROM risk_snapshots ORDER BY id DESC LIMIT 4").fetchall()
@@ -233,6 +329,33 @@ def performance_summary(_: str = Depends(_auth)):
     return {"realised": realised, "historical_reports": reports,
             "updated_at": datetime.now(IST).isoformat()}
 
+
+
+@app.get("/api/macro-quotes")
+def macro_quotes(_: str = Depends(_auth)):
+    """Read-only GIFT NIFTY and nearest-expiry MCX CRUDEOIL futures quotes."""
+    try:
+        import main as market_service
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Market service unavailable: {type(exc).__name__}: {str(exc)[:160]}")
+    gift_key = os.getenv("GIFT_NIFTY_INSTRUMENT_KEY", "GLOBAL_INDEX|SGX NIFTY").strip()
+    result = {"updated_at": datetime.now(IST).isoformat(), "gift_nifty": None, "crude_oil": None}
+    try:
+        item = _quote_payload(market_service, gift_key)
+        result["gift_nifty"] = {**_normalise_market_quote(item), "instrument_key": gift_key,
+            "symbol": "GIFT NIFTY", "source": "Upstox Global Index",
+            "feed_latency": "Provider instrument refresh is approximately 120 seconds"}
+    except Exception as exc:
+        result["gift_nifty"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}", "instrument_key": gift_key}
+    try:
+        contract = _resolve_mcx_crude_instrument()
+        item = _quote_payload(market_service, contract["instrument_key"])
+        result["crude_oil"] = {**_normalise_market_quote(item), **contract,
+            "symbol": "MCX CRUDEOIL", "source": "Upstox MCX futures"}
+    except Exception as exc:
+        result["crude_oil"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
+    return result
 
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
@@ -408,7 +531,6 @@ def _position_greeks(enriched, quantity):
             out[key] = None
     return out
 
-
 def _position_lot_size(symbol, position=None, enriched=None):
     """Resolve exchange lot size from broker/analysis metadata, with NIFTY fallback."""
     for source in (position, enriched):
@@ -443,6 +565,7 @@ def _position_lot_greeks(enriched):
         except (TypeError, ValueError):
             out[key] = None
     return out
+
 
 def _parse_option_position(position):
     name = str(position.get("trading_symbol") or position.get("tradingsymbol") or position.get("symbol") or "").upper().replace("_", " ")
@@ -854,13 +977,23 @@ def paper_orders(limit: int = 100, _: str = Depends(_auth)):
 
 
 @app.get("/api/news")
-def news(limit: int = 30, _: str = Depends(_auth)):
-    limit = max(1, min(int(limit), 100))
-    _ensure_news_summaries(min(limit, 12))
+def news(limit: int = 100, sort: str = "latest", _: str = Depends(_auth)):
+    limit = max(1, min(int(limit), 200))
+    sort = sort.lower().strip()
+    if sort not in ("latest", "oldest", "importance"):
+        raise HTTPException(status_code=400, detail="sort must be latest, oldest or importance.")
+    _ensure_news_summaries(min(limit, 20))
+    chronological = "COALESCE(julianday(published),julianday(collected_at),0)"
+    if sort == "oldest":
+        order = f"{chronological} ASC, rowid ASC"
+    elif sort == "importance":
+        order = f"CASE UPPER(COALESCE(importance,'')) WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 1 ELSE 0 END DESC, {chronological} DESC, rowid DESC"
+    else:
+        order = f"{chronological} DESC, rowid DESC"
     with _db() as c:
-        rows = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?", (limit,)).fetchall()
+        rows = c.execute(f"SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY {order} LIMIT ?", (limit,)).fetchall()
         health = c.execute("SELECT source,status,checked_at,items_seen,error FROM news_source_health ORDER BY source").fetchall()
-    return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health]}
+    return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health], "sort": sort}
 
 
 @app.post("/api/trades/preview", dependencies=[Depends(_auth), Depends(_write_guard)])
