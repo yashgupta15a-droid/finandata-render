@@ -10,6 +10,7 @@ import gzip
 import time
 import urllib.request
 import json
+import math
 import os
 import re
 import sqlite3
@@ -490,6 +491,68 @@ def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
 
 
 
+def _bs_option_value(spot, strike, years, volatility, option_type, rate=0.06):
+    """European Black-Scholes value used only for indicative time-decay scenarios."""
+    spot, strike = max(float(spot), 0.0), float(strike)
+    if years <= 0 or volatility <= 0 or spot <= 0:
+        return max(spot - strike, 0.0) if option_type == "CE" else max(strike - spot, 0.0)
+    sigma_sqrt_t = volatility * math.sqrt(years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * volatility * volatility) * years) / sigma_sqrt_t
+    d2 = d1 - sigma_sqrt_t
+    cdf = lambda z: 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    if option_type == "CE":
+        return spot * cdf(d1) - strike * math.exp(-rate * years) * cdf(d2)
+    return strike * math.exp(-rate * years) * cdf(-d2) - spot * cdf(-d1)
+
+
+def _time_decay_curves(legs, spot, expiry, points=61):
+    """Scenario P&L curves at selected days elapsed, holding IV/rates constant."""
+    ivs = []
+    for leg in legs:
+        try:
+            iv = float(leg.get("iv") or 0)
+        except (TypeError, ValueError):
+            iv = 0.0
+        if iv > 3:
+            iv /= 100.0  # Upstox option_greeks.iv is commonly expressed in percent.
+        if iv <= 0 or iv > 5:
+            return [], "Time-decay view unavailable: valid implied volatility is missing for one or more selected legs."
+        ivs.append(iv)
+    try:
+        expiry_date = date.fromisoformat(str(expiry)[:10])
+    except ValueError:
+        return [], "Time-decay view unavailable: expiry date could not be parsed."
+    days_left = max((expiry_date - datetime.now(IST).date()).days, 0)
+    # A compact set of useful snapshots, with the expiry curve always included.
+    elapsed_days = sorted({0, min(1, days_left), min(3, days_left), min(7, days_left), max(0, days_left // 2), days_left})
+    strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
+    center = float(spot)
+    span = max(center * 0.06, (max(strikes) - min(strikes)) * 1.5 if strikes else 0, 100.0)
+    lo, hi = max(0.0, center - span), center + span
+    rate = float(os.getenv("STRATEGY_RISK_FREE_RATE", "0.06"))
+    scenarios = []
+    for elapsed in elapsed_days:
+        remaining = max(days_left - elapsed, 0)
+        years = remaining / 365.0
+        curve = []
+        for i in range(points):
+            terminal = lo + (hi - lo) * i / (points - 1)
+            pnl = 0.0
+            for leg, iv in zip(legs, ivs):
+                strike = float(leg["strike"])
+                typ = str(leg.get("type") or leg.get("option_type") or "").upper()
+                action = str(leg.get("action") or "SELL").upper()
+                entry = float(leg.get("price", leg.get("average_price", 0)) or 0)
+                qty = abs(float(leg.get("quantity") or 0))
+                theoretical = _bs_option_value(terminal, strike, years, iv, typ, rate)
+                pnl += ((entry - theoretical) if action == "SELL" else (theoretical - entry)) * qty
+            curve.append({"underlying": round(terminal, 2), "pnl": round(pnl, 2)})
+        label = "Expiry" if remaining == 0 else f"{elapsed} day(s) elapsed · {remaining} DTE"
+        scenarios.append({"days_elapsed": elapsed, "days_remaining": remaining,
+                          "label": label, "payoff": curve, "breakevens": _payoff_breakevens(curve)})
+    return scenarios, "Indicative Black-Scholes scenarios: spot varies across the x-axis; implied volatility and interest rate are held constant, with zero dividend yield. Not a live MTM forecast."
+
+
 def _payoff_curve(legs, spot, points=61, span_pct=0.06):
     strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
     if not strikes or not spot or float(spot) <= 0:
@@ -655,6 +718,12 @@ def strategy_preview(body: dict, _: str = Depends(_auth)):
         raise HTTPException(status_code=400, detail=str(exc))
     candidate["payoff_per_account"] = curve
     candidate["payoff"] = [{"underlying": x["underlying"], "pnl": round(x["pnl"] * len(targets), 2)} for x in curve]
+    time_scenarios, time_model_note = _time_decay_curves(candidate["legs"], candidate["spot"], expiry)
+    for scenario in time_scenarios:
+        scenario["payoff"] = [{"underlying": x["underlying"], "pnl": round(x["pnl"] * len(targets), 2)} for x in scenario["payoff"]]
+        scenario["breakevens"] = _payoff_breakevens(scenario["payoff"])
+    candidate["time_decay_scenarios"] = time_scenarios
+    candidate["time_decay_note"] = time_model_note
     candidate["targets"] = targets
     candidate["selected_account_count"] = len(targets)
     candidate["max_profit_per_account"] = candidate["max_profit"]
