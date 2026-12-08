@@ -442,12 +442,29 @@ def risk_summary(_: str = Depends(_auth)):
         import main as market_service
         snap = market_service.risk_collect_snapshot()
         evaluation = risk_engine.evaluate(DB_PATH, snap)
-        return {"snapshot": snap, "evaluation": evaluation,
+        configured = {scope: risk_engine.setting(DB_PATH, "capital_" + scope) for scope in ("COMBINED", "MASTER", "UPSTOX", "UPSTOX2", "ZERODHA")}
+        return {"snapshot": snap, "evaluation": evaluation, "capital_baselines": configured,
+                "risk_lock": risk_engine.setting(DB_PATH, "risk_lock", "0") == "1",
                 "updated_at": datetime.now(IST).isoformat(),
-                "drawdown_note": "Drawdown is measured against the configured capital baseline. Peak-to-trough maximum drawdown requires a complete historical equity curve."}
+                "drawdown_note": "Baseline drawdown is estimated from the configured capital and P&L recorded since the baseline date. It is not peak-to-trough maximum drawdown; that requires a complete historical equity curve."}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Risk snapshot unavailable: {type(exc).__name__}: {str(exc)[:220]}")
 
+
+
+@app.post("/api/risk/capital", dependencies=[Depends(_auth), Depends(_write_guard)])
+async def risk_configure_capital(request: Request):
+    """Set an explicit starting-capital baseline; no capital amount is inferred."""
+    try:
+        payload = await request.json()
+        scope = str(payload.get("scope", "")).upper().strip()
+        amount = float(payload.get("amount", 0))
+        risk_engine.configure_capital(DB_PATH, scope, amount)
+        return {"ok": True, "scope": scope, "amount": amount,
+                "baseline_date": datetime.now(IST).date().isoformat(),
+                "note": "Capital baseline saved. Drawdown remains unavailable until required P&L history is complete."}
+    except (ValueError, TypeError, risk_engine.RiskError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/expiries")
@@ -931,6 +948,76 @@ def account_margins(_: str = Depends(_auth)):
         accounts.append(row)
     return {"accounts": accounts, "updated_at": datetime.now(IST).isoformat(),
             "note": "Live broker-reported balances. Cash available and total margin available are distinct; pledged collateral may contribute to total margin. Values are read-only and can change during market hours."}
+
+
+@app.get("/api/broker-health")
+def broker_health(_: str = Depends(_auth)):
+    """Read-only per-account authentication and order-book connectivity checks."""
+    specs = [
+        ("MASTER", os.getenv("MASTER_UPSTOX_LABEL", "Rakesh — Upstox Master"), copy_trading.MASTER_TOKEN, "UPSTOX", "Master"),
+        ("UPSTOX", os.getenv("FOLLOWER_UPSTOX_LABEL", "Yash — Upstox Follower 1"), copy_trading.UPSTOX_FOLLOWER_TOKEN, "UPSTOX", "Follower 1"),
+        ("UPSTOX2", os.getenv("FOLLOWER2_UPSTOX_LABEL", "Garima — Upstox Follower 2"), copy_trading.UPSTOX_FOLLOWER2_TOKEN, "UPSTOX", "Follower 2"),
+        ("ZERODHA", os.getenv("ZERODHA_ACCOUNT_LABEL", "Manisha — Zerodha"), None, "ZERODHA", "Follower 3"),
+    ]
+    results = []
+    for key, label, token, broker, role in specs:
+        configured = bool(token) if broker == "UPSTOX" else bool(copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN)
+        row = {"key": key, "label": label, "broker": broker, "role": role,
+               "configured": configured, "connection": "NOT_CONFIGURED" if not configured else "CHECKING",
+               "profile_check": "NOT_RUN", "orderbook_check": "NOT_RUN",
+               "latest_order_time": None, "latest_order_status": None, "latest_order_symbol": None,
+               "order_count": None, "mapping_counts": [], "checked_at": datetime.now(IST).isoformat(), "error": None}
+        if configured:
+            try:
+                if broker == "UPSTOX":
+                    copy_trading._upstox_request("GET", "/v2/user/profile", token, broker_label=f"UPSTOX_{key}")
+                else:
+                    copy_trading._kite_request("GET", "/user/profile")
+                row["profile_check"] = "OK"
+                book = option_desk._account_order_book(key)
+                orders_list = book if isinstance(book, list) else []
+                row["orderbook_check"] = "OK"
+                row["order_count"] = len(orders_list)
+                if orders_list:
+                    def _order_stamp(item):
+                        return str(item.get("order_timestamp") or item.get("exchange_timestamp") or item.get("created_at") or "")
+                    latest = max(orders_list, key=_order_stamp)
+                    row["latest_order_time"] = _order_stamp(latest) or None
+                    row["latest_order_status"] = latest.get("status")
+                    row["latest_order_symbol"] = latest.get("trading_symbol") or latest.get("tradingsymbol") or latest.get("instrument_token")
+                row["connection"] = "CONNECTED"
+            except Exception as exc:
+                row["connection"] = "FAILED"
+                row["error"] = str(exc)[:350]
+                if row["profile_check"] == "OK":
+                    row["orderbook_check"] = "FAILED"
+                else:
+                    row["profile_check"] = "FAILED"
+        results.append(row)
+    try:
+        with _db() as c:
+            maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
+        mapping_summary = [{"broker": x["broker"], "status": x["status"], "count": x["n"]} for x in maps]
+    except Exception:
+        mapping_summary = []
+    return {"accounts": results, "mapping_summary": mapping_summary,
+            "updated_at": datetime.now(IST).isoformat(),
+            "live_gate": copy_trading.LIVE_ENABLED, "copy_mode": copy_trading.MODE.upper(),
+            "note": "Connected means both broker profile authentication and read-only order-book access succeeded. This does not prove order placement permission or guarantee fills."}
+
+
+@app.post("/api/copy/reconcile")
+def reconcile_copy(_: str = Depends(_auth), __: None = Depends(_write_guard)):
+    """Manually refresh statuses for known follower order IDs; never submits orders."""
+    before = None
+    with _db() as c:
+        before = c.execute("SELECT COUNT(*) FROM copy_mappings WHERE status IN ('SUBMITTED','PARTIAL','OPEN','CANCEL_REQUESTED','PAPER') AND follower_order_id IS NOT NULL").fetchone()[0]
+    copy_trading._reconcile(DB_PATH, lambda _message: None)
+    with _db() as c:
+        after = c.execute("SELECT COUNT(*) FROM copy_mappings WHERE status IN ('SUBMITTED','PARTIAL','OPEN','CANCEL_REQUESTED','PAPER') AND follower_order_id IS NOT NULL").fetchone()[0]
+    return {"checked_orders": before, "still_open_or_pending": after,
+            "updated_at": datetime.now(IST).isoformat(),
+            "note": "Read-only broker order-status reconciliation completed. No new orders were submitted."}
 
 
 @app.get("/api/orders")

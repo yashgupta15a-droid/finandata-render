@@ -736,3 +736,22 @@ The `Greeks / 1 Lot` columns display the raw option-analysis/Upstox Greek values
 ### Open-position expiry payoff selector and chart
 
 The Positions & P&L page loads `/api/positions/payoff` into a grouped selector for the all-account portfolio, each account/expiry combination, and each individual open option position. The selector renderer is defined once (avoid duplicate same-name browser functions, which silently override one another). The payoff chart uses the underlying price as its x-coordinate, interpolates breakeven crossings, marks each breakeven with a vertical guide and label, and distinguishes positive/negative P&L zones around the zero-P&L line. Estimates remain expiry-only and exclude charges, slippage and exercise costs.
+
+## Broker Connectivity & Copy Trading Monitor (V9.9)
+
+The Accounts & Copy Trading page now includes a read-only connectivity check for each configured account. It tests broker profile authentication and order-book access independently, reports the latest order activity available in the broker order book, and displays saved follower mapping counts by broker. A successful check confirms authenticated read access only; it does not prove live order-placement permission or guarantee fills.
+
+The **Reconcile follower orders** action invokes the existing copy engine's reconciliation routine for known follower order IDs. It reads broker order statuses and updates the local mapping ledger; it does not place, modify, cancel, or retry orders. Unknown/failed orders still require manual broker-side review before any retry.
+
+Endpoints:
+- `GET /api/broker-health` — read-only account connectivity and order-book checks.
+- `POST /api/copy/reconcile` — guarded manual reconciliation of existing follower order IDs.
+
+## Portfolio risk & drawdown monitor
+
+- The risk page separates fully reconciled daily net realised P&L from broker-reported partial realised values and open-position unrealised P&L. A partial realised value is labelled as known/partial and is never promoted to a complete daily net P&L.
+- Combined unrealised P&L remains visible when every account's positions are available, even if one broker's realised P&L is incomplete. Combined daily P&L remains unavailable until realised and unrealised coverage are complete for all four accounts.
+- Missing broker data and ambiguous P&L fields remain UNKNOWN; they are not treated as zero. The page displays the account and component causing partial coverage. An incomplete snapshot explicitly says risk thresholds cannot be fully evaluated.
+- Configure an actual starting-capital baseline in the Risk Manager page for the combined portfolio or an individual account. Finandata does not infer capital. Baseline drawdown uses recorded P&L since the selected baseline date; it is not peak-to-trough maximum drawdown, which requires a complete historical equity curve.
+- Zerodha's Kite day-position realised field may omit delivery-equity back-office P&L and charges. The dashboard therefore discloses this as partial and does not count it as complete net realised P&L. Upload/reconcile the daily Zerodha Console report through the existing daily P&L workflow to complete that coverage.
+- Capital baselines are saved through the authenticated, request-guarded `POST /api/risk/capital` endpoint. This is a configuration action only; it does not submit broker orders or alter copy-trading settings.

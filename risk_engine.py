@@ -71,16 +71,32 @@ def _position_unrealised(rows):
             return None
     return total
 
-def _daily_realised(db_path, account_id, trade_date):
+def _daily_realised_detail(db_path, account_id, trade_date):
+    """Return fully reconciled net P&L and separately disclose any partial broker figure."""
     with connect(db_path) as c:
         exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_pnl'").fetchone()
-        if not exists: return None, "daily_pnl table unavailable"
-        rows=c.execute("SELECT net_pnl,coverage_status,coverage_note FROM daily_pnl WHERE account_id=? AND trade_date=?",
+        if not exists:
+            return None, None, "daily_pnl table unavailable", "UNKNOWN"
+        rows=c.execute("SELECT net_pnl,gross_pnl,coverage_status,coverage_note FROM daily_pnl WHERE account_id=? AND trade_date=?",
                        (account_id,trade_date)).fetchall()
-    if not rows: return None, "no daily realised P&L record"
-    bad=[r for r in rows if str(r["coverage_status"]).upper() not in ("COMPLETE","OK","SUCCESS")]
-    if bad: return None, "; ".join(str(r["coverage_note"] or r["coverage_status"]) for r in bad)
-    return sum(_num(r["net_pnl"]) for r in rows), "complete"
+    if not rows:
+        return None, None, "no daily realised P&L record", "MISSING"
+    known=[]
+    for row in rows:
+        value=row["net_pnl"] if row["net_pnl"] is not None else row["gross_pnl"]
+        if value is not None:
+            known.append(_num(value))
+    known_total=sum(known) if known else None
+    bad=[r for r in rows if str(r["coverage_status"]).upper() not in ("COMPLETE","OK","SUCCESS") or r["net_pnl"] is None]
+    if bad:
+        notes="; ".join(str(r["coverage_note"] or r["coverage_status"]) for r in bad)
+        return None, known_total, notes or "realised P&L coverage is partial", "PARTIAL"
+    return sum(_num(r["net_pnl"]) for r in rows), known_total, "complete", "COMPLETE"
+
+
+def _daily_realised(db_path, account_id, trade_date):
+    realised, _known, note, _status = _daily_realised_detail(db_path, account_id, trade_date)
+    return realised, note
 
 def _cumulative_realised(db_path, account_id, since):
     with connect(db_path) as c:
@@ -91,20 +107,34 @@ def _cumulative_realised(db_path, account_id, since):
     return sum(_num(r["net_pnl"]) for r in rows)
 
 def collect_snapshot(db_path, positions_by_account):
-    """positions_by_account: dict account key -> normalized broker position rows."""
-    day=date.today().isoformat(); out={}; combined={"daily_realised":0.0,"unrealised":0.0,"total_daily":0.0,"capital":0.0,"coverage":True}
+    """Fetch-derived snapshot; keep realised and unrealised coverage independent."""
+    day=datetime.now(IST).date().isoformat(); out={}
+    combined={"daily_realised":None,"known_realised":0.0,"unrealised":None,"total_daily":None,
+              "capital":0.0,"coverage":True,"realised_complete":True,"unrealised_complete":True,
+              "coverage_details":[]}
+    known_realised_any=False
     for key,(account_id,label,broker_label) in ACCOUNT_KEYS.items():
         if key not in positions_by_account or positions_by_account[key] is None:
-            out[key]={"label":label,"coverage":"BROKER DATA UNAVAILABLE","daily_realised":None,"unrealised":None,"total_daily":None}
-            combined["coverage"]=False; continue
+            out[key]={"label":label,"coverage":"BROKER DATA UNAVAILABLE","daily_realised":None,
+                      "known_realised":None,"realised_status":"UNKNOWN","unrealised":None,
+                      "total_daily":None,"positions":None}
+            combined["coverage"]=False; combined["realised_complete"]=False; combined["unrealised_complete"]=False
+            combined["coverage_details"].append(f"{label}: broker positions unavailable")
+            continue
         rows=positions_by_account[key]
-        realised,note=_daily_realised(db_path,account_id,day)
+        realised,known_realised,realised_note,realised_status=_daily_realised_detail(db_path,account_id,day)
         unrealised=_position_unrealised(rows)
         capital_raw=setting(db_path,"capital_"+key)
         capital=_num(capital_raw) if capital_raw else None
         coverage=[]
-        if realised is None: coverage.append("realised P&L: "+note)
-        if unrealised is None: coverage.append("unrealised P&L ambiguous in broker response")
+        if realised is None:
+            coverage.append("realised P&L "+realised_status.lower()+": "+realised_note)
+            combined["realised_complete"]=False
+        if known_realised is not None:
+            combined["known_realised"]+=known_realised; known_realised_any=True
+        if unrealised is None:
+            coverage.append("unrealised P&L unavailable/ambiguous")
+            combined["unrealised_complete"]=False
         total=(realised+unrealised) if realised is not None and unrealised is not None else None
         dd=None
         baseline_date=setting(db_path,"baseline_date_"+key)
@@ -112,36 +142,40 @@ def collect_snapshot(db_path, positions_by_account):
             cumulative=_cumulative_realised(db_path,account_id,baseline_date)
             if cumulative is not None and unrealised is not None:
                 dd=max(0.0,-(cumulative+unrealised)/capital*100.0)
-        out[key]={"label":label,"daily_realised":realised,"unrealised":unrealised,"total_daily":total,
-                  "capital":capital,"drawdown_pct":dd,"coverage":"; ".join(coverage) if coverage else "COMPLETE",
+        out[key]={"label":label,"daily_realised":realised,"known_realised":known_realised,
+                  "realised_status":realised_status,"realised_note":realised_note,
+                  "unrealised":unrealised,"total_daily":total,"capital":capital,
+                  "drawdown_pct":dd,"coverage":"; ".join(coverage) if coverage else "COMPLETE",
                   "positions":len([r for r in rows if _num(r.get('quantity',r.get('net_quantity',0)))!=0])}
-        if total is None: combined["coverage"]=False
-        else:
-            combined["daily_realised"]+=realised; combined["unrealised"]+=unrealised; combined["total_daily"]+=total
         if capital: combined["capital"]+=capital
-    if not combined["coverage"]:
-        # Never display or evaluate a partial four-account total as if it were complete.
-        combined["daily_realised"] = None
-        combined["unrealised"] = None
-        combined["total_daily"] = None
+        if coverage:
+            combined["coverage"]=False
+            combined["coverage_details"].append(f"{label}: "+"; ".join(coverage))
+    combined["known_realised"]=combined["known_realised"] if known_realised_any else None
+    if combined["realised_complete"]:
+        combined["daily_realised"]=sum(a["daily_realised"] for a in out.values())
+    if combined["unrealised_complete"]:
+        combined["unrealised"]=sum(a["unrealised"] for a in out.values())
+    if combined["realised_complete"] and combined["unrealised_complete"]:
+        combined["total_daily"]=combined["daily_realised"]+combined["unrealised"]
     combined_capital_raw=setting(db_path,"capital_COMBINED")
     combined_baseline=setting(db_path,"baseline_date_COMBINED")
-    if combined_capital_raw and combined_baseline and combined["coverage"]:
+    if combined_capital_raw and combined_baseline and combined["unrealised_complete"]:
         cumulative_values=[]
         for account_id,_,_ in ACCOUNT_KEYS.values():
             value=_cumulative_realised(db_path,account_id,combined_baseline)
             if value is None:
-                cumulative_values=[]
-                break
+                cumulative_values=[]; break
             cumulative_values.append(value)
-        if cumulative_values and all(a.get("unrealised") is not None for a in out.values()):
+        if cumulative_values:
             combined["capital"]=_num(combined_capital_raw)
-            cumulative_total=sum(cumulative_values)+sum(a["unrealised"] for a in out.values())
+            cumulative_total=sum(cumulative_values)+combined["unrealised"]
             combined["drawdown_pct"]=max(0.0,-cumulative_total/combined["capital"]*100.0) if combined["capital"]>0 else None
-    elif combined["capital"]>0 and combined["coverage"]:
-        # Individual capital baselines may be summed only when each account has one.
-        if all(a.get("capital") for a in out.values()):
-            combined["drawdown_pct"]=max(0.0,-combined["total_daily"]/combined["capital"]*100.0)
+    elif combined["capital"]>0 and combined["coverage"] is False and all(a.get("capital") for a in out.values()) and combined["total_daily"] is not None:
+        combined["drawdown_pct"]=max(0.0,-combined["total_daily"]/combined["capital"]*100.0)
+    elif combined["capital"]>0 and combined["coverage"] and all(a.get("capital") for a in out.values()) and combined["total_daily"] is not None:
+        combined["drawdown_pct"]=max(0.0,-combined["total_daily"]/combined["capital"]*100.0)
+    combined["coverage_label"]="COMPLETE" if combined["coverage"] else "PARTIAL"
     return {"accounts":out,"combined":combined,"asof":datetime.now(IST).isoformat()}
 
 def evaluate(db_path,snapshot):
@@ -171,7 +205,7 @@ def evaluate(db_path,snapshot):
         if setting(db_path,"capital_"+key) and snapshot["accounts"][key].get("drawdown_pct") is None:
             required_complete=False
     return {"breaches":breaches,"limits":limits,"data_complete":bool(c.get("coverage")),
-            "required_data_complete":required_complete}
+            "required_data_complete":required_complete, "risk_evaluation_status": "EVALUATED" if c.get("total_daily") is not None else "INCOMPLETE_DATA"}
 
 def record_snapshot(db_path,snapshot):
     with connect(db_path) as c:
@@ -218,9 +252,9 @@ def configure_capital(db_path, scope, amount):
     # Combined capital is allocated equally only if account baselines have not been entered separately.
     # To avoid fabricating account allocations, COMBINED sets only the combined baseline.
     if scope=="COMBINED":
-        set_setting(db_path,"capital_COMBINED",amount); set_setting(db_path,"baseline_date_COMBINED",date.today().isoformat())
+        set_setting(db_path,"capital_COMBINED",amount); set_setting(db_path,"baseline_date_COMBINED",datetime.now(IST).date().isoformat())
     else:
-        set_setting(db_path,"capital_"+scope,amount); set_setting(db_path,"baseline_date_"+scope,date.today().isoformat())
+        set_setting(db_path,"capital_"+scope,amount); set_setting(db_path,"baseline_date_"+scope,datetime.now(IST).date().isoformat())
     audit(db_path,"INFO","CAPITAL_BASELINE_UPDATED",{"scope":scope,"amount":amount})
 
 def unlock(db_path):
