@@ -6,6 +6,9 @@ broker clients, SSH tunnel, risk engine and copy-trading state are reused.
 from __future__ import annotations
 
 import hmac
+import gzip
+import time
+import urllib.request
 import json
 import os
 import re
@@ -33,6 +36,97 @@ WEB_PASSWORD = os.getenv("FINANDATA_WEB_PASSWORD", "")
 WEB_CHAT_ID = "finandata-web-terminal"
 security = HTTPBasic(auto_error=False)
 app = FastAPI(title="Finandata Trading Terminal", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+
+_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None}
+_MACRO_INSTRUMENT_LOCK = threading.Lock()
+
+def _resolve_mcx_crude_instrument():
+    """Resolve the nearest unexpired MCX CRUDEOIL future from Upstox's daily master."""
+    override = os.getenv("CRUDEOIL_INSTRUMENT_KEY", "").strip()
+    if override:
+        return {"instrument_key": override, "trading_symbol": os.getenv("CRUDEOIL_TRADING_SYMBOL", "CRUDEOIL FUT"),
+                "expiry": os.getenv("CRUDEOIL_EXPIRY", "") or None}
+    now = time.time()
+    with _MACRO_INSTRUMENT_LOCK:
+        if _MACRO_INSTRUMENT_CACHE["crude_key"] and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600:
+            return {k: _MACRO_INSTRUMENT_CACHE[k] for k in ("instrument_key", "trading_symbol", "expiry")}
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
+        request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 market-data"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            raw = gzip.decompress(response.read())
+        payload = json.loads(raw.decode("utf-8"))
+        rows = payload if isinstance(payload, list) else payload.get("data", payload.get("instruments", []))
+        today = datetime.now(IST).date()
+        candidates = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            symbol = str(row.get("underlying_symbol") or row.get("trading_symbol") or row.get("name") or "").upper()
+            if row.get("segment") != "MCX_FO" or str(row.get("instrument_type") or "").upper() != "FUT":
+                continue
+            if str(row.get("underlying_symbol") or "").upper() != "CRUDEOIL" and not str(row.get("trading_symbol") or "").upper().startswith("CRUDEOIL FUT"):
+                continue
+            expiry_raw = row.get("expiry")
+            expiry = None
+            try:
+                if isinstance(expiry_raw, (int, float)):
+                    expiry = datetime.fromtimestamp(float(expiry_raw)/1000, IST).date()
+                elif expiry_raw:
+                    expiry = datetime.fromisoformat(str(expiry_raw)[:10]).date()
+            except Exception:
+                expiry = None
+            if expiry and expiry >= today and row.get("instrument_key"):
+                candidates.append((expiry, row))
+        if not candidates:
+            raise RuntimeError("No unexpired MCX CRUDEOIL futures contract found in Upstox instrument master.")
+        expiry, row = min(candidates, key=lambda x: x[0])
+        _MACRO_INSTRUMENT_CACHE.update({"loaded_at": now, "crude_key": row["instrument_key"],
+            "crude_symbol": row.get("trading_symbol") or "CRUDEOIL FUT", "crude_expiry": expiry.isoformat()})
+        return {"instrument_key": _MACRO_INSTRUMENT_CACHE["crude_key"],
+                "trading_symbol": _MACRO_INSTRUMENT_CACHE["crude_symbol"], "expiry": _MACRO_INSTRUMENT_CACHE["crude_expiry"]}
+
+def _extract_market_quote(data, instrument_key):
+    if not isinstance(data, dict):
+        return None
+    item = data.get(instrument_key)
+    if item is None:
+        for candidate in data.values():
+            if isinstance(candidate, dict) and (candidate.get("instrument_token") == instrument_key
+                    or candidate.get("instrument_key") == instrument_key):
+                item = candidate
+                break
+    if item is None and len(data) == 1:
+        item = next(iter(data.values()))
+    return item if isinstance(item, dict) else None
+
+def _quote_payload(market_service, instrument_key):
+    q = market_service.up_get("/v2/market-quote/quotes", params={"instrument_key": instrument_key})
+    data = q.get("data", q) if isinstance(q, dict) else q
+    item = _extract_market_quote(data, instrument_key)
+    if item and item.get("last_price") is not None:
+        return item
+    q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": instrument_key})
+    data = q.get("data", q) if isinstance(q, dict) else q
+    item = _extract_market_quote(data, instrument_key)
+    if item and item.get("last_price") is not None:
+        return item
+    raise RuntimeError("No last price returned by Upstox for this instrument.")
+
+def _normalise_market_quote(item):
+    last = float(item["last_price"])
+    net = item.get("net_change")
+    if net is None:
+        close = (item.get("ohlc") or {}).get("close")
+        net = last - float(close) if close not in (None, 0, "0") else None
+    net = float(net) if net is not None else None
+    prev = last - net if net is not None else None
+    pct = (net / prev * 100) if net is not None and prev not in (None, 0) else None
+    return {"last_price": last, "change": net, "change_pct": pct,
+            "open": (item.get("ohlc") or {}).get("open"), "high": (item.get("ohlc") or {}).get("high"),
+            "low": (item.get("ohlc") or {}).get("low"), "previous_close": (item.get("ohlc") or {}).get("close"),
+            "timestamp": item.get("timestamp") or item.get("last_trade_time")}
 
 
 def _db():
@@ -89,7 +183,7 @@ def _ensure_news_summaries(limit=8):
     try:
         import main as news_service
         with _db() as c:
-            rows = c.execute("SELECT * FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?",
+            rows = c.execute("SELECT * FROM news ORDER BY COALESCE(julianday(published),julianday(collected_at),0) DESC, rowid DESC LIMIT ?",
                              (max(1, min(int(limit), 20)),)).fetchall()
         for row in rows:
             if not row["summary"] or not row["sentiment_label"] or not row["market_impact"]:
@@ -107,7 +201,7 @@ def overview(_: str = Depends(_auth)):
     _ensure_news_summaries(5)
     with _db() as c:
         news_count = c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        latest = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT 5").fetchall()
+        latest = c.execute("SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(julianday(published),julianday(collected_at),0) DESC, rowid DESC LIMIT 5").fetchall()
         copy_orders = c.execute("SELECT copy_state,COUNT(*) n FROM copy_master_orders GROUP BY copy_state").fetchall()
         copy_maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
         risk = c.execute("SELECT ts,account_key,daily_realised,unrealised,total_daily,coverage FROM risk_snapshots ORDER BY id DESC LIMIT 4").fetchall()
@@ -233,6 +327,33 @@ def performance_summary(_: str = Depends(_auth)):
     return {"realised": realised, "historical_reports": reports,
             "updated_at": datetime.now(IST).isoformat()}
 
+
+
+@app.get("/api/macro-quotes")
+def macro_quotes(_: str = Depends(_auth)):
+    """Read-only GIFT NIFTY and nearest-expiry MCX CRUDEOIL futures quotes."""
+    try:
+        import main as market_service
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Market service unavailable: {type(exc).__name__}: {str(exc)[:160]}")
+    gift_key = os.getenv("GIFT_NIFTY_INSTRUMENT_KEY", "GLOBAL_INDEX|SGX NIFTY").strip()
+    result = {"updated_at": datetime.now(IST).isoformat(), "gift_nifty": None, "crude_oil": None}
+    try:
+        item = _quote_payload(market_service, gift_key)
+        result["gift_nifty"] = {**_normalise_market_quote(item), "instrument_key": gift_key,
+            "symbol": "GIFT NIFTY", "source": "Upstox Global Index",
+            "feed_latency": "Provider instrument refresh is approximately 120 seconds"}
+    except Exception as exc:
+        result["gift_nifty"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}", "instrument_key": gift_key}
+    try:
+        contract = _resolve_mcx_crude_instrument()
+        item = _quote_payload(market_service, contract["instrument_key"])
+        result["crude_oil"] = {**_normalise_market_quote(item), **contract,
+            "symbol": "MCX CRUDEOIL", "source": "Upstox MCX futures"}
+    except Exception as exc:
+        result["crude_oil"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
+    return result
 
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
@@ -374,6 +495,40 @@ def _payoff_curve(legs, spot, points=61, span_pct=0.06):
     return curve
 
 
+
+def _payoff_breakevens(curve):
+    """Interpolate zero-P&L crossings from an expiry payoff curve."""
+    points = sorted(
+        [(float(x["underlying"]), float(x["pnl"])) for x in curve],
+        key=lambda item: item[0],
+    )
+    roots = []
+    for (x1, y1), (x2, y2) in zip(points, points[1:]):
+        if y1 == 0:
+            roots.append(x1)
+        elif y1 * y2 < 0:
+            roots.append(x1 + (0.0 - y1) * (x2 - x1) / (y2 - y1))
+    if points and points[-1][1] == 0:
+        roots.append(points[-1][0])
+    unique = []
+    for value in roots:
+        if not unique or abs(value - unique[-1]) > 0.01:
+            unique.append(round(value, 2))
+    return unique
+
+
+def _position_greeks(enriched, quantity):
+    """Convert per-contract option Greeks into signed position Greeks."""
+    raw = enriched.get("_greeks") if isinstance(enriched, dict) else None
+    out = {}
+    for key in ("delta", "gamma", "vega", "theta"):
+        try:
+            value = raw.get(key) if isinstance(raw, dict) else None
+            out[key] = round(float(value) * float(quantity), 6) if value is not None else None
+        except (TypeError, ValueError):
+            out[key] = None
+    return out
+
 def _parse_option_position(position):
     name = str(position.get("trading_symbol") or position.get("tradingsymbol") or position.get("symbol") or "").upper().replace("_", " ")
     name = re.sub(r"\s+", " ", name).strip()
@@ -416,7 +571,8 @@ def _parse_option_position(position):
     if qty == 0 or avg <= 0:
         return None
     return {"underlying": underlying, "expiry": expiry, "strike": strike_value,
-            "type": compact.group(6) if compact else side_match.group(1), "quantity": qty, "average_price": avg}
+            "type": compact.group(6) if compact else side_match.group(1), "quantity": qty, "average_price": avg,
+}
 
 
 @app.post("/api/strategy/preview")
@@ -452,39 +608,133 @@ def strategy_preview(body: dict, _: str = Depends(_auth)):
     return candidate
 
 
+
+
 @app.get("/api/positions/payoff")
 def positions_payoff(_: str = Depends(_auth)):
-    """Expiry payoff of currently open NIFTY/BANKNIFTY option positions, grouped by expiry."""
+    """Expiry payoff selector: portfolio, account/expiry, and individual option legs."""
     snap = copy_trading.positions_snapshot("ALL")
     grouped = {}
+    account_groups = {}
+    series = []
     unmatched = []
+    individual_index = 0
+
     for account in snap.get("accounts", []):
+        account_key = account.get("key") or "UNKNOWN"
+        account_label = account.get("label") or account_key
+        analysis_rows = snap.get("analyses", {}).get(account_key, {}).get("positions", [])
         for position in account.get("rows", []):
-            parsed = _parse_option_position(position)
-            if not parsed:
-                symbol = position.get("trading_symbol") or position.get("tradingsymbol") or position.get("instrument_key") or "Unknown instrument"
-                if float(position.get("quantity", position.get("net_quantity", 0)) or 0) != 0:
-                    unmatched.append({"account": account.get("label") or account.get("key"), "symbol": str(symbol)})
+            quantity = position.get("quantity", position.get("net_quantity", 0))
+            try:
+                quantity = float(quantity or 0)
+            except (TypeError, ValueError):
+                quantity = 0
+            if quantity == 0:
                 continue
+            parsed = _parse_option_position(position)
+            symbol = (position.get("trading_symbol") or position.get("tradingsymbol")
+                      or position.get("instrument_key") or position.get("instrument_token")
+                      or "Unknown instrument")
+            if not parsed:
+                unmatched.append({"account": account_label, "symbol": str(symbol)})
+                continue
+
+            enriched = next((row for row in analysis_rows
+                             if str(row.get("trading_symbol") or row.get("tradingsymbol") or row.get("symbol")
+                                    or row.get("instrument_key") or "") == str(symbol)
+                             and abs(float(row.get("_quantity", row.get("quantity", row.get("net_quantity", 0))) or 0) - quantity) < 1e-8), {})
+            pos_greeks = _position_greeks(enriched, quantity)
+            leg = {
+                **parsed,
+                "price": parsed["average_price"],
+                "action": "BUY" if quantity > 0 else "SELL",
+                "account_key": account_key,
+                "account": account_label,
+                "symbol": str(symbol),
+                "position_greeks": pos_greeks,
+            }
             key = (parsed["underlying"], parsed["expiry"])
-            group = grouped.setdefault(key, {"underlying": parsed["underlying"], "expiry": parsed["expiry"], "legs": [], "accounts": set()})
-            group["legs"].append({**parsed, "price": parsed["average_price"], "action": "BUY" if parsed["quantity"] > 0 else "SELL"})
-            group["accounts"].add(account.get("label") or account.get("key") or "Account")
+            group = grouped.setdefault(key, {
+                "underlying": parsed["underlying"], "expiry": parsed["expiry"],
+                "legs": [], "accounts": set(),
+            })
+            group["legs"].append(leg)
+            group["accounts"].add(account_label)
+
+            account_group = account_groups.setdefault((account_key, parsed["underlying"], parsed["expiry"]), {
+                "underlying": parsed["underlying"], "expiry": parsed["expiry"],
+                "account_key": account_key, "account": account_label, "legs": [],
+            })
+            account_group["legs"].append(leg)
+
+            individual_index += 1
+            individual_curve = _payoff_curve([leg], parsed["strike"], points=81, span_pct=0.06)
+            individual_breakevens = _payoff_breakevens(individual_curve)
+            series.append({
+                "id": f"POSITION-{individual_index}",
+                "kind": "position",
+                "label": f"{account_label} · {symbol} · Qty {quantity:g}",
+                "underlying": parsed["underlying"], "expiry": parsed["expiry"],
+                "account": account_label, "account_key": account_key,
+                "legs_count": 1, "legs": [leg], "payoff": individual_curve,
+                "breakevens": individual_breakevens,
+                "max_profit_in_sample": round(max(x["pnl"] for x in individual_curve), 2),
+                "max_loss_in_sample": round(min(x["pnl"] for x in individual_curve), 2),
+                "greeks": pos_greeks,
+                "note": "Single-position expiry payoff estimate using current net quantity and average price. Excludes charges, slippage and exercise costs.",
+            })
+
     results = []
     for group in grouped.values():
         strikes = [x["strike"] for x in group["legs"]]
         mid = (min(strikes) + max(strikes)) / 2
         span = max((max(strikes) - min(strikes)) * 1.5, mid * 0.06, 100)
         lo, hi = max(0, min(strikes) - span), max(strikes) + span
-        curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=61, span_pct=0.0)
-        results.append({"underlying": group["underlying"], "expiry": group["expiry"],
-                        "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
-                        "legs": group["legs"], "payoff": curve,
-                        "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
-                        "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
-                        "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded."})
-    return {"groups": results, "unmatched": unmatched, "updated_at": snap.get("updated_at"),
-            "note": "Only identifiable NIFTY/BANKNIFTY option positions are charted. In-sample extrema are not guaranteed maximum profit/loss."}
+        curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=121, span_pct=0.0)
+        breakevens = _payoff_breakevens(curve)
+        result = {
+            "underlying": group["underlying"], "expiry": group["expiry"],
+            "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
+            "legs": group["legs"], "payoff": curve, "breakevens": breakevens,
+            "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
+            "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
+            "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded.",
+        }
+        results.append(result)
+        series.append({
+            **result,
+            "id": f"ALL-{group['underlying']}-{group['expiry']}",
+            "kind": "portfolio",
+            "label": f"All accounts · {group['underlying']} · {group['expiry']}",
+            "greeks": None,
+        })
+
+    for (account_key, underlying, expiry), group in account_groups.items():
+        strikes = [x["strike"] for x in group["legs"]]
+        mid = (min(strikes) + max(strikes)) / 2
+        span = max((max(strikes) - min(strikes)) * 1.5, mid * 0.06, 100)
+        curve = _payoff_curve(group["legs"], (max(0, min(strikes)-span) + max(strikes)+span) / 2,
+                              points=121, span_pct=0.0)
+        series.append({
+            "id": f"ACCOUNT-{account_key}-{underlying}-{expiry}",
+            "kind": "account",
+            "label": f"{group['account']} · {underlying} · {expiry}",
+            "underlying": underlying, "expiry": expiry,
+            "account": group["account"], "account_key": account_key,
+            "legs_count": len(group["legs"]), "legs": group["legs"],
+            "payoff": curve, "breakevens": _payoff_breakevens(curve),
+            "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
+            "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
+            "greeks": None,
+            "note": "Account-specific expiry payoff estimate; excludes charges, slippage and exercise costs.",
+        })
+
+    return {
+        "groups": results, "series": series, "unmatched": unmatched,
+        "updated_at": snap.get("updated_at"),
+        "note": "Only identifiable NIFTY/BANKNIFTY option positions are charted. Breakevens are interpolated from the displayed expiry payoff curve; in-sample extrema are not guaranteed maximum profit/loss.",
+    }
 
 
 @app.get("/api/positions")
@@ -497,20 +747,29 @@ def positions(_: str = Depends(_auth)):
         rows = []
         account_pnl = 0.0
         pnl_complete = acc.get("status") == "OK"
+        analysis_rows = snap.get("analyses", {}).get(acc.get("key"), {}).get("positions", [])
         for p in acc.get("rows", []):
             pnl = copy_trading._position_pnl(p)
             if pnl is None:
                 pnl_complete = False
             else:
                 account_pnl += float(pnl)
+            symbol = p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token")
+            quantity = p.get("quantity", p.get("net_quantity"))
+            enriched = next((row for row in analysis_rows
+                             if str(row.get("trading_symbol") or row.get("tradingsymbol") or row.get("symbol")
+                                    or row.get("instrument_key") or "") == str(symbol)
+                             and abs(float(row.get("_quantity", row.get("quantity", row.get("net_quantity", 0))) or 0)
+                                     - float(quantity or 0)) < 1e-8), {})
             rows.append({
-                "symbol": p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token"),
+                "symbol": symbol,
                 "instrument_key": p.get("instrument_key"),
-                "quantity": p.get("quantity", p.get("net_quantity")),
+                "quantity": quantity,
                 "average_price": p.get("average_price", p.get("buy_price")),
                 "ltp": p.get("last_price", p.get("ltp")),
                 "pnl": pnl,
                 "product": p.get("product"),
+                "position_greeks": _position_greeks(enriched, quantity or 0),
             })
         if not pnl_complete:
             all_accounts_ok = False
@@ -674,13 +933,23 @@ def paper_orders(limit: int = 100, _: str = Depends(_auth)):
 
 
 @app.get("/api/news")
-def news(limit: int = 30, _: str = Depends(_auth)):
-    limit = max(1, min(int(limit), 100))
-    _ensure_news_summaries(min(limit, 12))
+def news(limit: int = 100, sort: str = "latest", _: str = Depends(_auth)):
+    limit = max(1, min(int(limit), 200))
+    sort = sort.lower().strip()
+    if sort not in ("latest", "oldest", "importance"):
+        raise HTTPException(status_code=400, detail="sort must be latest, oldest or importance.")
+    _ensure_news_summaries(min(limit, 20))
+    chronological = "COALESCE(julianday(published),julianday(collected_at),0)"
+    if sort == "oldest":
+        order = f"{chronological} ASC, rowid ASC"
+    elif sort == "importance":
+        order = f"CASE UPPER(COALESCE(importance,'')) WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 1 ELSE 0 END DESC, {chronological} DESC, rowid DESC"
+    else:
+        order = f"{chronological} DESC, rowid DESC"
     with _db() as c:
-        rows = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?", (limit,)).fetchall()
+        rows = c.execute(f"SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY {order} LIMIT ?", (limit,)).fetchall()
         health = c.execute("SELECT source,status,checked_at,items_seen,error FROM news_source_health ORDER BY source").fetchall()
-    return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health]}
+    return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health], "sort": sort}
 
 
 @app.post("/api/trades/preview", dependencies=[Depends(_auth), Depends(_write_guard)])

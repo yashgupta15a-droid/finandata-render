@@ -876,36 +876,34 @@ def _greek_value(option_payload):
 def _nifty_contract_identity(value):
     """Canonical NIFTY option identity across Zerodha compact and Upstox spaced symbols."""
     text = str(value or "").upper().replace("_", " ").strip()
-    compact = re.match(r"^NIFTY(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", text.replace(" ", ""))
+    compact = re.match(r"^(BANKNIFTY|NIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", text.replace(" ", ""))
     if compact:
-        code = compact.group(2)
+        underlying = compact.group(1)
+        code = compact.group(3)
         month = int(code) if code.isdigit() else {"O": 10, "N": 11, "D": 12}[code]
         try:
-            expiry = date(2000 + int(compact.group(1)), month, int(compact.group(3))).isoformat()
+            expiry = date(2000 + int(compact.group(2)), month, int(compact.group(4))).isoformat()
         except ValueError:
             return None
-        return ("NIFTY", expiry, float(compact.group(4)), compact.group(5))
-    spaced = re.search(r"NIFTY\s*(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(20\d{2}|\d{2})?\s*(\d{4,6})\s*(CE|PE)$", text)
+        return (underlying, expiry, float(compact.group(5)), compact.group(6))
+    spaced = re.search(r"(BANKNIFTY|NIFTY)\s*(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(20\d{2}|\d{2})?\s*(\d{4,6})\s*(CE|PE)$", text)
     if spaced:
-        day, mon, yr, strike, side = spaced.groups()
+        underlying, day, mon, yr, strike, side = spaced.groups()
         year = (2000 + int(yr) if len(yr) == 2 else int(yr)) if yr else datetime.now(IST).year
         try:
             expiry = date(year, datetime.strptime(mon, "%b").month, int(day)).isoformat()
         except ValueError:
             return None
-        return ("NIFTY", expiry, float(strike), side)
+        return (underlying, expiry, float(strike), side)
     return None
 
 
-def _nifty_option_greek_lookup(position_rows):
-    """Use Upstox NIFTY option-chain Greeks to annotate positions across brokers.
 
-    Direct position Greeks take precedence in portfolio_analytics. The lookup
-    maps both broker instrument identifiers and trading symbols where possible.
-    """
+def _nifty_option_greek_lookup(position_rows):
+    """Fetch NIFTY and BANKNIFTY option-chain Greeks for open contracts."""
     lookup = {}
-    contract_aliases = {}
-    expiries = set()
+    expiries_by_underlying = {"NIFTY": set(), "BANKNIFTY": set()}
+    aliases_by_underlying = {"NIFTY": {}, "BANKNIFTY": {}}
     for row in position_rows:
         if not isinstance(row, dict):
             continue
@@ -916,74 +914,80 @@ def _nifty_option_greek_lookup(position_rows):
                 if direct:
                     lookup[str(value)] = direct
         expiry = row.get("expiry") or row.get("expiry_date")
-        if expiry:
-            expiries.add(str(expiry)[:10])
         for field in ("trading_symbol", "tradingsymbol", "symbol"):
             identity = _nifty_contract_identity(row.get(field))
             if identity:
-                expiries.add(identity[1])
+                underlying, expiry_from_symbol, _, _ = identity
+                expiries_by_underlying[underlying].add(str(expiry or expiry_from_symbol)[:10])
                 row["_nifty_contract_identity"] = identity
                 break
 
     if not MASTER_TOKEN:
         return lookup
-    underlying = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50")
-    contracts = []
-    for period in ("current_week", "current_month"):
-        try:
-            data = _upstox_request("GET", "/v2/option/contract", MASTER_TOKEN,
-                                   params={"instrument_key": underlying, "expiry_date": period})
-            rows = data if isinstance(data, list) else data.get("contracts", []) if isinstance(data, dict) else []
-            contracts.extend(rows)
-        except Exception as exc:
-            LOG.warning("NIFTY contract lookup for %s failed: %s", period, exc)
-    for row in contracts:
-        expiry = row.get("expiry") or row.get("expiry_date")
-        ikey = row.get("instrument_key")
-        if expiry:
-            expiries.add(str(expiry)[:10])
-        if ikey:
-            contract_aliases.setdefault(str(ikey), set()).add(str(ikey))
-            for field in ("trading_symbol", "tradingsymbol", "symbol"):
-                if row.get(field):
-                    contract_aliases[str(ikey)].add(str(row[field]))
-    for expiry in sorted(expiries):
-        try:
-            chain_data = _upstox_request("GET", "/v2/option/chain", MASTER_TOKEN,
-                                         params={"instrument_key": underlying, "expiry_date": expiry})
-            chain_rows = chain_data if isinstance(chain_data, list) else chain_data.get("option_chain", chain_data.get("data", [])) if isinstance(chain_data, dict) else []
-        except Exception as exc:
-            LOG.warning("NIFTY option-chain Greeks unavailable for expiry %s: %s", expiry, exc)
-            continue
-        for chain_row in chain_rows:
-            for side_key in ("call_options", "put_options", "CE", "PE"):
-                option = chain_row.get(side_key)
-                if not isinstance(option, dict):
-                    continue
-                greeks = _greek_value(option)
-                if not greeks:
-                    continue
-                side = "CE" if side_key in ("call_options", "CE") else "PE"
-                strike = chain_row.get("strike_price") or chain_row.get("strike")
-                chain_expiry = chain_row.get("expiry") or chain_row.get("expiry_date") or expiry
-                try:
-                    if strike is not None and chain_expiry:
-                        canonical_expiry = datetime.strptime(str(chain_expiry)[:10], "%Y-%m-%d").date().isoformat()
-                        lookup[("NIFTY", canonical_expiry, float(strike), side)] = greeks
-                except (TypeError, ValueError):
-                    pass
-                market = option.get("market_data") if isinstance(option.get("market_data"), dict) else {}
-                aliases = set()
-                for field in ("instrument_key", "trading_symbol", "tradingsymbol", "symbol"):
-                    if option.get(field): aliases.add(str(option[field]))
-                    if market.get(field): aliases.add(str(market[field]))
-                for alias in list(aliases):
-                    lookup[alias] = greeks
-                    # Contract table aliases connect the same Upstox contract to Zerodha's symbol.
-                    for contract_key, contract_names in contract_aliases.items():
-                        if alias == contract_key or alias in contract_names:
-                            for name in contract_names:
-                                lookup[name] = greeks
+
+    instrument_keys = {
+        "NIFTY": os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50"),
+        "BANKNIFTY": os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank"),
+    }
+    for underlying, instrument_key in instrument_keys.items():
+        contracts = []
+        for period in ("current_week", "current_month"):
+            try:
+                data = _upstox_request("GET", "/v2/option/contract", MASTER_TOKEN,
+                                       params={"instrument_key": instrument_key, "expiry_date": period})
+                rows = data if isinstance(data, list) else data.get("contracts", []) if isinstance(data, dict) else []
+                contracts.extend(rows)
+            except Exception as exc:
+                LOG.warning("%s contract lookup for %s failed: %s", underlying, period, exc)
+        for row in contracts:
+            ikey = row.get("instrument_key")
+            if ikey:
+                aliases_by_underlying[underlying].setdefault(str(ikey), set()).add(str(ikey))
+                for field in ("trading_symbol", "tradingsymbol", "symbol"):
+                    if row.get(field):
+                        aliases_by_underlying[underlying][str(ikey)].add(str(row[field]))
+            expiry = row.get("expiry") or row.get("expiry_date")
+            if expiry:
+                expiries_by_underlying[underlying].add(str(expiry)[:10])
+
+        for expiry in sorted(expiries_by_underlying[underlying]):
+            try:
+                chain_data = _upstox_request("GET", "/v2/option/chain", MASTER_TOKEN,
+                                             params={"instrument_key": instrument_key, "expiry_date": expiry})
+                chain_rows = chain_data if isinstance(chain_data, list) else chain_data.get("option_chain", chain_data.get("data", [])) if isinstance(chain_data, dict) else []
+            except Exception as exc:
+                LOG.warning("%s option-chain Greeks unavailable for expiry %s: %s", underlying, expiry, exc)
+                continue
+            for chain_row in chain_rows:
+                for side_key in ("call_options", "put_options", "CE", "PE"):
+                    option = chain_row.get(side_key)
+                    if not isinstance(option, dict):
+                        continue
+                    greeks = _greek_value(option)
+                    if not greeks:
+                        continue
+                    side = "CE" if side_key in ("call_options", "CE") else "PE"
+                    strike = chain_row.get("strike_price") or chain_row.get("strike")
+                    chain_expiry = chain_row.get("expiry") or chain_row.get("expiry_date") or expiry
+                    try:
+                        if strike is not None and chain_expiry:
+                            canonical_expiry = datetime.strptime(str(chain_expiry)[:10], "%Y-%m-%d").date().isoformat()
+                            lookup[(underlying, canonical_expiry, float(strike), side)] = greeks
+                    except (TypeError, ValueError):
+                        pass
+                    market = option.get("market_data") if isinstance(option.get("market_data"), dict) else {}
+                    aliases = set()
+                    for field in ("instrument_key", "trading_symbol", "tradingsymbol", "symbol"):
+                        if option.get(field):
+                            aliases.add(str(option[field]))
+                        if market.get(field):
+                            aliases.add(str(market[field]))
+                    for alias in aliases:
+                        lookup[alias] = greeks
+                        for contract_key, contract_names in aliases_by_underlying[underlying].items():
+                            if alias == contract_key or alias in contract_names:
+                                for name in contract_names:
+                                    lookup[name] = greeks
     return lookup
 
 
