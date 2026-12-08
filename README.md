@@ -677,3 +677,12 @@ The web terminal now includes:
 The second Upstox follower is now included in the daily realised P&L sync. Configure `FOLLOWER2_UPSTOX_ACCOUNT_ID` to the stable account identifier used by your deployment (default `UPSTOX2`) and `FOLLOWER2_UPSTOX_LABEL` for its display label. Zerodha's current daily capture still has incomplete charge/delivery coverage, so the dashboard deliberately labels the four-account net realised total as partial until complete broker records are available.
 
 The chart and live quote require active Upstox market-data access for the configured NIFTY/BANK NIFTY instrument keys. Market polling is read-only and does not place or modify orders.
+
+
+## Strategy Lab payoff analysis (read-only)
+
+The web Strategy Lab supports NIFTY and BANKNIFTY candidate screening with editable minimum/maximum absolute option-delta limits, lots per account, expiry and explicit target-account selection. The default structure is a defined-risk Iron Condor. The optional **Allow naked sells** switch previews a naked short strangle; its maximum theoretical loss is shown as unlimited. Naked sells can require substantial margin and expose the account to very large losses.
+
+The Strategy Lab calls `POST /api/strategy/preview`, which calculates candidate legs and an expiry payoff curve without creating a trade-preview record or calling any broker order endpoint. The strategy payoff chart scales the per-account lot size across the selected accounts and shows the combined selected-account payoff, with per-account and combined risk figures reported separately. The former `/api/delta/preview` route is retired. The Strategy Lab no longer offers protective-wing submission or short-leg continuation controls. The separate Order Desk and existing copy-trading workflow are unchanged.
+
+The Positions page includes `GET /api/positions/payoff`, which groups identifiable open NIFTY/BANKNIFTY option positions by underlying and expiry and estimates expiry P&L from net quantity and average entry price. Positions whose option symbol/expiry cannot be parsed, plus non-option instruments, are listed as unmatched or excluded. The curve is an expiry intrinsic-value estimate before charges, slippage, exercise costs and early exits; it is not a live mark-to-market forecast. Reported in-chart extrema are only extrema across the displayed price range, not guaranteed maximum profit/loss.

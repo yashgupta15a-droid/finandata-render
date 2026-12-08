@@ -136,30 +136,88 @@ def _table_exists(c, name):
 
 
 def _realised_summary(c):
-    """Return cumulative broker-captured realised P&L without disguising partial coverage."""
-    if not _table_exists(c, "daily_pnl"):
-        return {"known_net": None, "complete": False, "accounts": [], "note": "Daily realised P&L table is not available."}
-    rows = c.execute("""SELECT account_id, account_name, broker,
-        SUM(CASE WHEN net_pnl IS NOT NULL THEN net_pnl ELSE 0 END) AS known_net,
-        COUNT(*) AS records,
-        SUM(CASE WHEN net_pnl IS NULL OR UPPER(coverage_status) NOT IN ('COMPLETE','OK','SUCCESS') THEN 1 ELSE 0 END) AS incomplete
-        FROM daily_pnl GROUP BY account_id, account_name, broker ORDER BY account_name""").fetchall()
-    accounts = [dict(r) for r in rows]
-    expected_ids = {
-        "53CXHB", "743256", os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2")), "ES1839"
-    }
+    """Combine imported historical realised P&L with non-overlapping daily captures.
+
+    Daily rows that fall inside an imported report period for the same account
+    and segment are excluded to avoid counting the same realised trades twice.
+    """
+    historical_rows = []
+    daily_rows = []
+    if _table_exists(c, "pnl_reports"):
+        historical_rows = [dict(r) for r in c.execute("""SELECT account_id,account_name,broker,segment,
+            period_start,period_end,net_pnl,charges,source_file FROM pnl_reports""").fetchall()]
+    if _table_exists(c, "daily_pnl"):
+        daily_rows = [dict(r) for r in c.execute("""SELECT account_id,account_name,broker,trade_date,segment,
+            net_pnl,coverage_status FROM daily_pnl ORDER BY trade_date""").fetchall()]
+
+    if not historical_rows and not daily_rows:
+        return {"known_net": None, "historical_net": 0.0, "current_net": 0.0,
+                "combined_net": None, "complete": False, "accounts": [],
+                "note": "No historical imports or daily realised P&L captures are available."}
+
+    def account_bucket(account_id, account_name, broker):
+        key = str(account_id)
+        if key not in by_account:
+            by_account[key] = {"account_id": key, "account_name": account_name or key,
+                "broker": broker or "Unknown", "historical_net": 0.0, "current_net": 0.0,
+                "known_net": 0.0, "historical_reports": 0, "daily_records": 0,
+                "incomplete": 0}
+        return by_account[key]
+
+    by_account = {}
+    report_windows = {}
+    historical_net = 0.0
+    for row in historical_rows:
+        amount = float(row.get("net_pnl") or 0)
+        historical_net += amount
+        bucket = account_bucket(row.get("account_id"), row.get("account_name"), row.get("broker"))
+        bucket["historical_net"] += amount
+        bucket["historical_reports"] += 1
+        report_windows.setdefault((str(row.get("account_id")), str(row.get("segment")).upper()), []).append(
+            (str(row.get("period_start") or ""), str(row.get("period_end") or "")))
+
+    current_net = 0.0
+    excluded_overlap_rows = 0
+    for row in daily_rows:
+        account_id = str(row.get("account_id"))
+        segment = str(row.get("segment") or "").upper()
+        trade_date = str(row.get("trade_date") or "")
+        overlaps = any(start <= trade_date <= end for start, end in report_windows.get((account_id, segment), []))
+        if overlaps:
+            excluded_overlap_rows += 1
+            continue
+        bucket = account_bucket(account_id, row.get("account_name"), row.get("broker"))
+        bucket["daily_records"] += 1
+        if row.get("net_pnl") is None or str(row.get("coverage_status") or "").upper() not in ("COMPLETE", "OK", "SUCCESS"):
+            bucket["incomplete"] += 1
+        else:
+            amount = float(row["net_pnl"])
+            bucket["current_net"] += amount
+            current_net += amount
+
+    for bucket in by_account.values():
+        bucket["known_net"] = bucket["historical_net"] + bucket["current_net"]
+    accounts = sorted(by_account.values(), key=lambda x: x["account_name"])
+    expected_ids = {"53CXHB", "743256", os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2")), "ES1839"}
     observed_ids = {str(a["account_id"]) for a in accounts}
     missing_ids = sorted(expected_ids - observed_ids)
-    complete = (bool(accounts) and not missing_ids
-                and all(int(a["incomplete"] or 0) == 0 for a in accounts))
-    known = sum(float(a["known_net"] or 0) for a in accounts) if accounts else None
-    note = ("All four account IDs and all captured rows have complete net coverage. This total begins with the first saved daily sync; "
-            "it is not a lifetime total unless historical broker reports have also been imported."
-            if complete else
-            "Partial coverage: missing accounts " + (", ".join(missing_ids) if missing_ids else "none") +
-            "; some broker rows may lack charges or realised data. Known net values are shown separately and must not be treated as the full four-account total.")
-    return {"known_net": known, "complete": complete, "accounts": accounts,
-            "missing_account_ids": missing_ids, "note": note}
+    daily_incomplete = sum(int(a["incomplete"]) for a in accounts)
+    complete = bool(accounts) and not missing_ids and daily_incomplete == 0
+    combined_net = historical_net + current_net
+    note = "Combined realised P&L = imported historical net + daily-captured net outside imported report periods. "
+    if excluded_overlap_rows:
+        note += f"Excluded {excluded_overlap_rows} daily rows that overlap imported report periods to prevent double counting. "
+    if complete:
+        note += "All four account IDs are represented and captured daily rows have complete net coverage."
+    else:
+        note += "Coverage is partial: missing accounts " + (", ".join(missing_ids) if missing_ids else "none") + ". "
+        if daily_incomplete:
+            note += f"{daily_incomplete} daily rows have incomplete net coverage. "
+        note += "The displayed combined figure is the known total, not a fully reconciled four-account total."
+    return {"known_net": combined_net, "historical_net": historical_net, "current_net": current_net,
+            "combined_net": combined_net, "complete": complete, "accounts": accounts,
+            "missing_account_ids": missing_ids, "excluded_overlap_rows": excluded_overlap_rows,
+            "note": note}
 
 
 @app.get("/api/performance")
@@ -290,6 +348,131 @@ def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
             "as_of": datetime.now(IST).isoformat(), "rows": data}
 
 
+
+
+def _payoff_curve(legs, spot, points=61, span_pct=0.06):
+    strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
+    if not strikes or not spot or float(spot) <= 0:
+        raise ValueError("A valid spot and option strikes are required to calculate payoff.")
+    center = float(spot)
+    span = max(center * span_pct, (max(strikes) - min(strikes)) * 1.5, 100.0)
+    lo, hi = max(0.0, center - span), center + span
+    xs = [lo + (hi - lo) * i / (points - 1) for i in range(points)]
+    curve = []
+    for terminal in xs:
+        pnl = 0.0
+        for leg in legs:
+            strike = float(leg["strike"])
+            typ = str(leg.get("type") or leg.get("option_type") or "").upper()
+            action = str(leg.get("action") or "").upper()
+            price = float(leg.get("price", leg.get("average_price", 0)) or 0)
+            qty = float(leg.get("quantity") or 0)
+            intrinsic = max(terminal - strike, 0.0) if typ == "CE" else max(strike - terminal, 0.0)
+            qty = abs(qty)
+            pnl += (intrinsic - price) * qty if action == "BUY" else (price - intrinsic) * qty
+        curve.append({"underlying": round(terminal, 2), "pnl": round(pnl, 2)})
+    return curve
+
+
+def _parse_option_position(position):
+    name = str(position.get("trading_symbol") or position.get("tradingsymbol") or position.get("symbol") or "").upper().replace("_", " ")
+    name = re.sub(r"\s+", " ", name).strip()
+    underlying = "BANKNIFTY" if "BANKNIFTY" in name else ("NIFTY" if "NIFTY" in name else None)
+    side_match = re.search(r"(CE|PE)$", name)
+    strike_match = re.search(r"(\d{4,6}(?:\.\d+)?)\s*(?:CE|PE)$", name)
+    expiry_match = re.search(r"(\d{4}-\d{2}-\d{2}|\d{1,2}\s*[A-Z]{3}\s*\d{2,4}|\d{1,2}[A-Z]{3}\d{2,4})", name)
+    if not (underlying and side_match and strike_match and expiry_match):
+        return None
+    raw_expiry = re.sub(r"\s+", "", expiry_match.group(1))
+    try:
+        if "-" in raw_expiry:
+            expiry = datetime.strptime(raw_expiry, "%Y-%m-%d").date().isoformat()
+        else:
+            expiry = datetime.strptime(raw_expiry, "%d%b%y" if len(raw_expiry) <= 7 else "%d%b%Y").date().isoformat()
+    except ValueError:
+        return None
+    try:
+        qty = float(position.get("quantity", position.get("net_quantity", 0)) or 0)
+        avg_raw = position.get("average_price")
+        if avg_raw in (None, "", 0, "0"):
+            avg_raw = position.get("sell_price") if qty < 0 else position.get("buy_price")
+        avg = float(avg_raw or 0)
+    except (TypeError, ValueError):
+        return None
+    if qty == 0 or avg <= 0:
+        return None
+    return {"underlying": underlying, "expiry": expiry, "strike": float(strike_match.group(1)),
+            "type": side_match.group(1), "quantity": qty, "average_price": avg}
+
+
+@app.post("/api/strategy/preview")
+def strategy_preview(body: dict, _: str = Depends(_auth)):
+    """Read-only strategy lab calculation. Does not create an order preview or call a broker order API."""
+    symbol = str(body.get("symbol") or "NIFTY").upper()
+    expiry = str(body.get("expiry") or "")
+    targets = body.get("targets") or []
+    allowed_targets = {"MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"}
+    if not isinstance(targets, list) or not targets or any(x not in allowed_targets for x in targets) or len(set(targets)) != len(targets):
+        raise HTTPException(status_code=400, detail="Select one or more valid target accounts.")
+    try:
+        lots = int(body.get("lots") or 1)
+        candidate = option_desk._delta_candidate(
+            symbol, expiry, lots,
+            delta_min=body.get("delta_min", 0.10),
+            delta_max=body.get("delta_max", 0.25),
+            allow_naked=bool(body.get("allow_naked", False)),
+        )
+        curve = _payoff_curve(candidate["legs"], candidate["spot"])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    candidate["payoff_per_account"] = curve
+    candidate["payoff"] = [{"underlying": x["underlying"], "pnl": round(x["pnl"] * len(targets), 2)} for x in curve]
+    candidate["targets"] = targets
+    candidate["selected_account_count"] = len(targets)
+    candidate["max_profit_per_account"] = candidate["max_profit"]
+    candidate["max_profit_selected_accounts"] = round(candidate["max_profit"] * len(targets), 2)
+    candidate["max_loss_selected_accounts"] = None if candidate["max_loss"] is None else round(candidate["max_loss"] * len(targets), 2)
+    candidate["net_delta_selected_accounts"] = round(candidate["net_delta"] * len(targets), 4)
+    candidate["max_loss_label"] = "Unlimited theoretical loss" if candidate["max_loss"] is None else candidate["max_loss"]
+    candidate["preview_only"] = True
+    return candidate
+
+
+@app.get("/api/positions/payoff")
+def positions_payoff(_: str = Depends(_auth)):
+    """Expiry payoff of currently open NIFTY/BANKNIFTY option positions, grouped by expiry."""
+    snap = copy_trading.positions_snapshot("ALL")
+    grouped = {}
+    unmatched = []
+    for account in snap.get("accounts", []):
+        for position in account.get("rows", []):
+            parsed = _parse_option_position(position)
+            if not parsed:
+                symbol = position.get("trading_symbol") or position.get("tradingsymbol") or position.get("instrument_key") or "Unknown instrument"
+                if float(position.get("quantity", position.get("net_quantity", 0)) or 0) != 0:
+                    unmatched.append({"account": account.get("label") or account.get("key"), "symbol": str(symbol)})
+                continue
+            key = (parsed["underlying"], parsed["expiry"])
+            group = grouped.setdefault(key, {"underlying": parsed["underlying"], "expiry": parsed["expiry"], "legs": [], "accounts": set()})
+            group["legs"].append({**parsed, "price": parsed["average_price"], "action": "BUY" if parsed["quantity"] > 0 else "SELL"})
+            group["accounts"].add(account.get("label") or account.get("key") or "Account")
+    results = []
+    for group in grouped.values():
+        strikes = [x["strike"] for x in group["legs"]]
+        mid = (min(strikes) + max(strikes)) / 2
+        span = max((max(strikes) - min(strikes)) * 1.5, mid * 0.06, 100)
+        lo, hi = max(0, min(strikes) - span), max(strikes) + span
+        curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=61, span_pct=0.0)
+        results.append({"underlying": group["underlying"], "expiry": group["expiry"],
+                        "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
+                        "legs": group["legs"], "payoff": curve,
+                        "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
+                        "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
+                        "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded."})
+    return {"groups": results, "unmatched": unmatched, "updated_at": snap.get("updated_at"),
+            "note": "Only identifiable NIFTY/BANKNIFTY option positions are charted. In-sample extrema are not guaranteed maximum profit/loss."}
+
+
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
@@ -308,6 +491,7 @@ def positions(_: str = Depends(_auth)):
                 account_pnl += float(pnl)
             rows.append({
                 "symbol": p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token"),
+                "instrument_key": p.get("instrument_key"),
                 "quantity": p.get("quantity", p.get("net_quantity")),
                 "average_price": p.get("average_price", p.get("buy_price")),
                 "ltp": p.get("last_price", p.get("ltp")),
@@ -420,17 +604,9 @@ def trade_preview(body: dict):
     return {"preview_id": match.group(1) if match else None, "message": result}
 
 
-@app.post("/api/delta/preview", dependencies=[Depends(_auth), Depends(_write_guard)])
-def delta_preview(body: dict):
-    symbol = str(body.get("symbol") or "NIFTY").upper()
-    expiry = str(body.get("expiry") or "")
-    lots = int(body.get("lots") or 1)
-    targets = body.get("targets")
-    if not isinstance(targets, list) or not targets:
-        raise HTTPException(status_code=400, detail="Select at least one target account explicitly.")
-    result = option_desk.create_delta_preview(DB_PATH, WEB_CHAT_ID, symbol, expiry, lots, targets=targets)
-    match = re.search(r"PREVIEW\s+([A-F0-9]{8})", result)
-    return {"preview_id": match.group(1) if match else None, "message": result}
+@app.post("/api/delta/preview")
+def delta_preview_deprecated(_: dict, __: str = Depends(_auth)):
+    raise HTTPException(status_code=410, detail="The old delta order-preview route is retired. Use the read-only /api/strategy/preview endpoint; Strategy Lab cannot create or submit orders.")
 
 
 @app.post("/api/trades/confirm", dependencies=[Depends(_auth), Depends(_write_guard)])

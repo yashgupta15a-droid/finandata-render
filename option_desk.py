@@ -330,10 +330,17 @@ def _lot_and_meta(contracts, expiry, strike, opt_type):
     return int(row["lot_size"]), row
 
 
-def _delta_candidate(symbol, expiry, lots=1):
+def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, allow_naked=False):
     sym, _, contracts, rows = _chain(symbol, expiry)
     if lots < 1 or lots > MAX_LOTS:
         raise DeskError(f"Strategy size must be between 1 and configured MANUAL_TRADE_MAX_LOTS={MAX_LOTS} lots.")
+    try:
+        delta_min, delta_max = float(delta_min), float(delta_max)
+    except (TypeError, ValueError):
+        raise DeskError("Delta band must contain numeric absolute-delta limits.")
+    if not (0 < delta_min < delta_max <= 1):
+        raise DeskError("Delta band must satisfy 0 < minimum < maximum ≤ 1.")
+    target_delta = (delta_min + delta_max) / 2
     spots = [float(x.get("underlying_spot_price")) for x in rows if x.get("underlying_spot_price")]
     if not spots: raise DeskError("Spot price missing from option chain.")
     spot = spots[0]
@@ -351,15 +358,27 @@ def _delta_candidate(symbol, expiry, lots=1):
             except DeskError:
                 continue
             opt["lot_size"] = lot; opt["meta"] = meta
-            if side == "CE" and opt["strike"] > spot and 0.10 <= opt["delta"] <= 0.25:
+            if side == "CE" and opt["strike"] > spot and delta_min <= abs(opt["delta"]) <= delta_max:
                 dest.append(opt)
-            if side == "PE" and opt["strike"] < spot and 0.10 <= abs(opt["delta"]) <= 0.25:
+            if side == "PE" and opt["strike"] < spot and delta_min <= abs(opt["delta"]) <= delta_max:
                 dest.append(opt)
     if not calls or not puts:
-        raise DeskError("No sufficiently liquid OTM CE/PE pair found in 0.10–0.25 absolute delta band. No strategy suggested.")
-    ce = min(calls, key=lambda x: abs(x["delta"] - 0.16))
-    pe = min(puts, key=lambda x: abs(abs(x["delta"]) - 0.16))
+        raise DeskError(f"No sufficiently liquid OTM CE/PE pair found in {delta_min:.2f}–{delta_max:.2f} absolute delta band. No strategy suggested.")
+    ce = min(calls, key=lambda x: abs(abs(x["delta"]) - target_delta))
+    pe = min(puts, key=lambda x: abs(abs(x["delta"]) - target_delta))
     if ce["lot_size"] != pe["lot_size"]: raise DeskError("Call and put lot sizes differ; strategy preview blocked.")
+    lot=ce["lot_size"]
+    if allow_naked:
+        credit = ce["bid"] + pe["bid"]
+        if credit <= 0: raise DeskError("Estimated naked strangle credit is not positive after bid/ask.")
+        legs=[{**pe,"action":"SELL","price":round(pe["bid"],2),"role":"short put"},
+              {**ce,"action":"SELL","price":round(ce["bid"],2),"role":"short call"}]
+        for leg in legs: leg["quantity"]=lot*lots
+        net_delta=(-ce["delta"]-pe["delta"])*lot*lots
+        return {"symbol":sym,"expiry":expiry,"spot":spot,"lots":lots,"lot_size":lot,
+                "strategy":"NAKED_SHORT_STRANGLE","credit_points":credit,
+                "max_profit":credit*lot*lots,"max_loss":None,"net_delta":net_delta,
+                "delta_min":delta_min,"delta_max":delta_max,"legs":legs}
     width = float(os.getenv("DELTA_CONDOR_WING_WIDTH", "100"))
     lc_pool = [x for x in rows if float(x.get("strike_price") or 0) >= ce["strike"] + width]
     lp_pool = [x for x in rows if float(x.get("strike_price") or 0) <= pe["strike"] - width]
@@ -378,7 +397,6 @@ def _delta_candidate(symbol, expiry, lots=1):
         if not choices: raise DeskError(f"No liquid protective {side} wing with valid Greeks and quotes.")
         return min(choices,key=lambda x:x["strike"]) if side=="CE" else max(choices,key=lambda x:x["strike"])
     lc=wing(lc_pool,"CE"); lp=wing(lp_pool,"PE")
-    lot=ce["lot_size"]
     if any(x["lot_size"]!=lot for x in (pe,lc,lp)): raise DeskError("Selected legs have inconsistent lot sizes.")
     credit=ce["bid"]+pe["bid"]-lc["ask"]-lp["ask"]
     max_width=max(lc["strike"]-ce["strike"],pe["strike"]-lp["strike"])
@@ -398,8 +416,8 @@ def _delta_candidate(symbol, expiry, lots=1):
     ]
     for leg in legs: leg["quantity"]=lot*lots
     return {"symbol":sym,"expiry":expiry,"spot":spot,"lots":lots,"lot_size":lot,
-            "credit_points":credit,"max_profit":max_profit,"max_loss":max_loss,
-            "net_delta":net_delta,"legs":legs}
+            "strategy":"IRON_CONDOR","credit_points":credit,"max_profit":max_profit,"max_loss":max_loss,
+            "net_delta":net_delta,"delta_min":delta_min,"delta_max":delta_max,"legs":legs}
 
 
 def delta_neutral_text(symbol, expiry, lots=1):
