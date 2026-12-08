@@ -6,6 +6,8 @@ broker clients, SSH tunnel, risk engine and copy-trading state are reused.
 from __future__ import annotations
 
 import hmac
+import hashlib
+import secrets
 import gzip
 import time
 import urllib.request
@@ -139,9 +141,42 @@ def _db():
     return c
 
 
-def _auth(credentials: HTTPBasicCredentials | None = Depends(security)):
+def _mobile_session_table():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS mobile_sessions(
+            token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created_at TEXT NOT NULL,
+            expires_at REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, device_name TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS mobile_push_devices(
+            expo_push_token TEXT PRIMARY KEY, username TEXT NOT NULL, device_name TEXT,
+            platform TEXT, created_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS mobile_login_attempts(
+            remote_addr TEXT NOT NULL, attempted_at REAL NOT NULL, success INTEGER NOT NULL DEFAULT 0)""")
+
+
+def _mobile_username_from_token(token: str | None):
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    try:
+        _mobile_session_table()
+        with _db() as c:
+            row = c.execute("SELECT username,expires_at,revoked FROM mobile_sessions WHERE token_hash=?", (digest,)).fetchone()
+        if not row or row["revoked"] or float(row["expires_at"]) <= time.time():
+            return None
+        return row["username"]
+    except Exception:
+        return None
+
+
+def _auth(credentials: HTTPBasicCredentials | None = Depends(security),
+          authorization: str | None = Header(default=None)):
     if not WEB_USERNAME or not WEB_PASSWORD:
         raise HTTPException(status_code=503, detail="Web terminal credentials are not configured. Set FINANDATA_WEB_USERNAME and FINANDATA_WEB_PASSWORD in Render.")
+    if authorization and authorization.lower().startswith("bearer "):
+        username = _mobile_username_from_token(authorization.split(" ", 1)[1].strip())
+        if username:
+            return username
+        raise HTTPException(status_code=401, detail="Mobile session expired or revoked. Please sign in again.")
     if credentials is None:
         raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": "Basic"})
     ok_user = hmac.compare_digest(credentials.username.encode(), WEB_USERNAME.encode())
@@ -169,6 +204,73 @@ def _account_config():
         {"key": "UPSTOX2", "label": os.getenv("FOLLOWER2_UPSTOX_LABEL", "Upstox Follower 2"), "broker": "Upstox", "role": "Follower 2", "configured": bool(copy_trading.UPSTOX_FOLLOWER2_TOKEN)},
         {"key": "ZERODHA", "label": os.getenv("ZERODHA_ACCOUNT_LABEL", "Manisha — Zerodha"), "broker": "Zerodha", "role": "Follower 3", "configured": bool(copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN)},
     ]
+
+
+@app.post("/api/mobile/session")
+def mobile_session(body: dict, request: Request):
+    """Issue a revocable, expiring bearer session for the native mobile client."""
+    if not WEB_USERNAME or not WEB_PASSWORD:
+        raise HTTPException(status_code=503, detail="Set FINANDATA_WEB_USERNAME and FINANDATA_WEB_PASSWORD in Render first.")
+    username = str(body.get("username") or "")
+    password = str(body.get("password") or "")
+    remote_addr = request.client.host if request.client else "unknown"
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("DELETE FROM mobile_login_attempts WHERE attempted_at < ?", (time.time() - 86400,))
+        recent_failures = c.execute("SELECT COUNT(*) FROM mobile_login_attempts WHERE remote_addr=? AND success=0 AND attempted_at>=?",
+                                    (remote_addr, time.time() - 900)).fetchone()[0]
+    if recent_failures >= 8:
+        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait 15 minutes before trying again.")
+    if not (hmac.compare_digest(username.encode(), WEB_USERNAME.encode())
+            and hmac.compare_digest(password.encode(), WEB_PASSWORD.encode())):
+        with _db() as c:
+            c.execute("INSERT INTO mobile_login_attempts(remote_addr,attempted_at,success) VALUES(?,?,0)",
+                      (remote_addr, time.time()))
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    with _db() as c:
+        c.execute("DELETE FROM mobile_login_attempts WHERE remote_addr=?", (remote_addr,))
+    token = secrets.token_urlsafe(48)
+    expires_at = time.time() + 12 * 60 * 60
+    now_iso = datetime.now(IST).isoformat()
+    device_name = str(body.get("device_name") or "Finandata Mobile")[:100]
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("DELETE FROM mobile_sessions WHERE expires_at < ? OR revoked=1", (time.time() - 86400,))
+        c.execute("INSERT INTO mobile_sessions(token_hash,username,created_at,expires_at,device_name) VALUES(?,?,?,?,?)",
+                  (hashlib.sha256(token.encode("utf-8")).hexdigest(), username, now_iso, expires_at, device_name))
+    return {"access_token": token, "token_type": "Bearer", "expires_in": 43200,
+            "expires_at": datetime.fromtimestamp(expires_at, IST).isoformat(), "username": username}
+
+
+@app.delete("/api/mobile/session")
+def mobile_session_revoke(username: str = Depends(_auth), authorization: str | None = Header(default=None)):
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=400, detail="A mobile bearer session is required to sign out.")
+    digest = hashlib.sha256(authorization.split(" ", 1)[1].strip().encode("utf-8")).hexdigest()
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("UPDATE mobile_sessions SET revoked=1 WHERE token_hash=? AND username=?", (digest, username))
+    return {"ok": True, "message": "Mobile session revoked."}
+
+
+@app.get("/api/mobile/me")
+def mobile_me(username: str = Depends(_auth)):
+    return {"username": username, "service": "Finandata Mobile API", "timezone": "Asia/Kolkata"}
+
+
+@app.post("/api/mobile/push-token")
+def mobile_register_push(body: dict, username: str = Depends(_auth)):
+    token = str(body.get("expo_push_token") or "").strip()
+    if not token.startswith("ExponentPushToken[") and not token.startswith("ExpoPushToken["):
+        raise HTTPException(status_code=400, detail="A valid Expo push token is required.")
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("""INSERT INTO mobile_push_devices(expo_push_token,username,device_name,platform,created_at,active)
+            VALUES(?,?,?,?,?,1) ON CONFLICT(expo_push_token) DO UPDATE SET username=excluded.username,
+            device_name=excluded.device_name,platform=excluded.platform,active=1""",
+            (token, username, str(body.get("device_name") or "")[:100], str(body.get("platform") or "")[:20], datetime.now(IST).isoformat()))
+    return {"ok": True, "registered": True,
+            "note": "Device token registered. Server-side event delivery must be enabled for push alerts to be sent."}
 
 
 @app.get("/healthz")

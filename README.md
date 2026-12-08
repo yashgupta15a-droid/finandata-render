@@ -759,3 +759,57 @@ Endpoints:
 ### Interactive Strategy Lab payoff chart
 
 The Strategy Lab expiry-payoff chart supports pointer/touch inspection and an underlying-price scenario slider. The chart labels the zero-P&L line, interpolated breakeven levels, and the current underlying spot separately. The scenario marker and displayed expiry P&L update as the slider moves; this is an indicative expiry-only estimate based on the generated payoff curve and does not place orders or model early exits, fees, slippage, or changing volatility.
+
+
+# Finandata Mobile V1 (Android + iOS)
+
+The `mobile/` directory contains a React Native / Expo client for the existing Finandata Render service. It reuses the existing FastAPI routes, database, market-data integrations and copy-trading engine; it does not create a second broker execution engine.
+
+## Mobile capabilities
+
+- Secure username/password sign-in using the existing `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD` values.
+- A revocable 12-hour bearer session stored by the app in iOS Keychain / Android Keystore through Expo SecureStore.
+- Home dashboard, GIFT NIFTY and MCX crude quotes, latest news, positions and native one-lot Greeks, payoff/strategy preview, broker health, copy mapping status, manual read-only reconciliation, risk snapshot, emergency stop, orders and margins.
+- Manual order preview and confirmation use the existing guarded `/api/trades/preview` and `/api/trades/confirm` endpoints. Server-side trading gates remain authoritative.
+- Expo device push-token registration endpoint is included. Actual push delivery is not yet wired to copy-engine events; the API response explicitly says so.
+
+## Backend mobile session endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/mobile/session` | Validate existing web credentials and issue a 12-hour bearer session |
+| `GET /api/mobile/me` | Validate mobile session |
+| `DELETE /api/mobile/session` | Revoke current session |
+| `POST /api/mobile/push-token` | Register an Expo device token for future notifications |
+
+Existing authenticated API routes accept either HTTP Basic (web terminal) or a valid mobile bearer session. Existing write routes still require `X-FinData-Request: 1` and retain their server-side risk/copy gates. Mobile session tokens are random, stored only as SHA-256 hashes in SQLite, expire after 12 hours, and can be revoked.
+
+## Build the mobile app
+
+1. Install Node.js LTS and a compatible Expo development environment.
+2. Copy `mobile/.env.example` to `mobile/.env` and set `EXPO_PUBLIC_API_BASE_URL` to the public HTTPS URL of the existing Render web service. Do not use the Zerodha OAuth callback URL unless it is also the main FastAPI service.
+3. From the `mobile/` directory run:
+
+```bash
+npm install
+npx expo start
+```
+
+4. Use Expo Go for an initial development preview where supported, or create native development builds for notification testing. Push notifications require a physical device and an EAS project configured for the app.
+5. For Android release: configure the Android application ID, signing credentials and EAS build profile, then build an Android App Bundle.
+6. For iOS release: configure the Apple bundle ID, Apple Developer signing and push-notification entitlements, then build for TestFlight/App Store.
+
+## Render configuration
+
+The existing service must have `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD` set. Keep the service on HTTPS. The mobile API uses the same web credentials, but the password is exchanged for a revocable short-lived bearer token and is not retained by the app. No broker access tokens, Zerodha API secrets, SSH keys or Telegram bot tokens belong in the mobile project or app build.
+
+## Important operational boundaries
+
+- This client is designed for the existing Render web service and its current API contract. It does not authenticate directly with Upstox or Zerodha from the phone.
+- Broker OAuth/token renewal remains on the existing server-side workflow. The current API keys/tokens must remain valid on Render.
+- Broker connectivity cards reflect read-only profile and order-book checks, not proof of order-placement permission or a fill.
+- Copy-trading continues in the existing backend worker. The mobile app displays its state and can request the existing safe reconciliation action; it does not independently fan out broker orders.
+- Emergency stop turns on the existing copy kill switch and risk lock; it does not cancel existing broker orders or close positions.
+- The strategy preview is read-only. Manual order confirmation is separately guarded by the backend and is subject to existing live-trading gates. Never treat order acceptance as a fill.
+- Push-token registration is implemented, but push-event dispatch from copy trading / risk alerts is a follow-on backend integration and is not represented as operational yet.
+- Use a private repository. Never commit `.env`, passwords, access tokens, API keys, SSH keys or signing credentials.
