@@ -94,7 +94,13 @@ def overview(_: str = Depends(_auth)):
     return {
         "time": datetime.now(IST).isoformat(), "accounts": _account_config(),
         "mode": os.getenv("TRADING_MODE", "paper").upper(),
-        "manual_live_gate": os.getenv("MANUAL_TRADE_LIVE_ENABLED", "false").lower() == "true" and os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true",
+        "manual_live_gate": (
+            os.getenv("MANUAL_TRADE_LIVE_ENABLED", "false").lower() == "true"
+            and os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
+            and os.getenv("TRADING_MODE", "paper").lower() == "live"
+            and os.getenv("UPSTOX_SSH_TUNNEL_ENABLED", "false").lower() == "true"
+            and bool(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip())
+        ),
         "copy_mode": copy_trading.MODE.upper(), "copy_live_gate": copy_trading.LIVE_ENABLED,
         "kill_switch": _kill_switch_on(), "news_count": news_count,
         "news": [dict(x) for x in latest],
@@ -182,6 +188,17 @@ def orders(_: str = Depends(_auth)):
     return {"accounts": results, "updated_at": datetime.now(IST).isoformat()}
 
 
+@app.get("/api/paper/orders")
+def paper_orders(limit: int = 100, _: str = Depends(_auth)):
+    limit = max(1, min(int(limit), 500))
+    with _db() as c:
+        rows = c.execute("""SELECT paper_order_id,preview_id,account_key,broker,leg_index,
+            symbol,expiry,strike,option_type,action,quantity,limit_price,status,created_at
+            FROM manual_paper_orders ORDER BY created_at DESC, paper_order_id DESC LIMIT ?""", (limit,)).fetchall()
+    return {"orders": [dict(x) for x in rows], "updated_at": datetime.now(IST).isoformat(),
+            "note": "Paper ledger only. PAPER_ACCEPTED does not mean filled; no broker order was sent."}
+
+
 @app.get("/api/news")
 def news(limit: int = 30, _: str = Depends(_auth)):
     limit = max(1, min(int(limit), 100))
@@ -195,9 +212,12 @@ def news(limit: int = 30, _: str = Depends(_auth)):
 def trade_preview(body: dict):
     instruction = str(body.get("instruction") or "")
     expiry = str(body.get("expiry") or "")
-    targets = body.get("targets") or ["MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"]
-    if not isinstance(targets, list):
-        raise HTTPException(status_code=400, detail="Targets must be an account list.")
+    targets = body.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise HTTPException(status_code=400, detail="Select at least one target account explicitly.")
+    execution_mode = str(body.get("execution_mode") or "paper").lower()
+    if execution_mode not in ("paper", "live"):
+        raise HTTPException(status_code=400, detail="Execution mode must be paper or live.")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry):
         raise HTTPException(status_code=400, detail="Choose an expiry before creating an order preview.")
     try:
@@ -205,7 +225,10 @@ def trade_preview(body: dict):
         option_desk.set_expiry(DB_PATH, WEB_CHAT_ID, parsed["symbol"], expiry)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    result = option_desk.create_preview(DB_PATH, WEB_CHAT_ID, instruction, targets=targets)
+    try:
+        result = option_desk.create_preview(DB_PATH, WEB_CHAT_ID, instruction, targets=targets, execution_mode=execution_mode)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     match = re.search(r"PREVIEW\s+([A-F0-9]{8})", result)
     return {"preview_id": match.group(1) if match else None, "message": result}
 
@@ -215,7 +238,9 @@ def delta_preview(body: dict):
     symbol = str(body.get("symbol") or "NIFTY").upper()
     expiry = str(body.get("expiry") or "")
     lots = int(body.get("lots") or 1)
-    targets = body.get("targets") or ["MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"]
+    targets = body.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise HTTPException(status_code=400, detail="Select at least one target account explicitly.")
     result = option_desk.create_delta_preview(DB_PATH, WEB_CHAT_ID, symbol, expiry, lots, targets=targets)
     match = re.search(r"PREVIEW\s+([A-F0-9]{8})", result)
     return {"preview_id": match.group(1) if match else None, "message": result}
@@ -227,7 +252,7 @@ def trade_confirm(body: dict):
     if not re.fullmatch(r"[A-F0-9]{8}", preview_id):
         raise HTTPException(status_code=400, detail="Invalid preview ID.")
     try:
-        result = option_desk.confirm(DB_PATH, WEB_CHAT_ID, preview_id, kill_switch=_kill_switch_on())
+        result = option_desk.confirm_web(DB_PATH, WEB_CHAT_ID, preview_id, kill_switch=_kill_switch_on())
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"result": result}

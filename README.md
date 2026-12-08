@@ -1,4 +1,4 @@
-# Finandata V7 — Render cloud deployment
+# Finandata V9.8 — Render cloud deployment
 
 This package runs a Python Telegram market-monitoring worker on Render. It is designed to run independently of your laptop/Jupyter session.
 
@@ -10,7 +10,7 @@ This package runs a Python Telegram market-monitoring worker on Render. It is de
 - `.gitignore`: keeps secrets and local databases out of Git
 
 ## Important scope note
-This is a cloud-ready implementation of the V4 workflow described in the project handoff. It includes Telegram commands, hybrid news collection (NSE/RBI official RSS, GDELT global/India search, and Google News fallback), Upstox candle/option-chain calls, SQLite persistence, scheduled market monitoring, and optional OpenAI headline summaries. It is not a byte-for-byte conversion of the earlier notebook cell. Validate Upstox instrument keys and API response compatibility in paper/observation mode before relying on its outputs. It does not place orders.
+This is the Finandata cloud application with Telegram monitoring, hybrid news collection, Upstox market data, SQLite persistence, scheduled monitoring, portfolio/copy-trading modules, and an authenticated web terminal. The web Order Desk supports expiring previews and explicit confirmation. Paper confirmations are stored in a local simulation ledger and never call broker order APIs; live order submission remains fail-closed behind independent environment gates and account-specific preflight checks. Validate instrument keys and API response compatibility before relying on outputs.
 
 ## 1. Create Telegram bot
 1. In Telegram, open `@BotFather`.
@@ -631,3 +631,17 @@ Set these Render variables only after the Lightsail SSH restriction and Nginx co
 
 The reverse forward is added to the existing SSH process, preserving the local SOCKS5 broker tunnel. It does not create another bot, database, scheduler, or copy-trading process. Keep web authentication enabled with `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD`. Do not expose the dashboard over plain HTTP: first restrict Nginx to a health-only test, then configure HTTPS before allowing login or dashboard routes.
 
+
+## V9.8 web Order Desk update (December 2026)
+
+This release adds a separate paper-order confirmation path to the authenticated web Order Desk and corrects Upstox order-book reads to use the regular API hostname. It is additive to the V9.7 Lightsail reverse-gateway deployment.
+
+- Web Order Desk defaults to **Paper** mode. The user must explicitly select one or more target accounts; no account is preselected.
+- Paper confirmation writes `PAPER_ACCEPTED` records to the additive `manual_paper_orders` SQLite table. It never calls Upstox or Zerodha order-placement APIs. A paper acceptance is not a fill and is not represented as a broker order.
+- Paper previews expire, are single-use, require fresh quote validation, and are blocked by the emergency/risk lock.
+- Live mode remains disabled unless all independent live gates are enabled. Existing live order preflight and duplicate-submission protections remain in force. This release does not enable live trading.
+- Upstox `GET /v2/order/retrieve-all` reads now use `https://api.upstox.com`; order placement, modification and cancellation retain the configured HFT hostname.
+- The UI's account checkboxes start unchecked to prevent accidental submission to all accounts.
+- `/api/paper/orders` exposes the local paper ledger behind the existing web authentication.
+
+Deployment note: deploy this package to the existing Render Background Worker service, not as a second service. The SQLite change is additive (`CREATE TABLE IF NOT EXISTS`) and does not delete or rewrite existing tables. Keep all live-trading environment gates OFF while testing.

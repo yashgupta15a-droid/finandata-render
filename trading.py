@@ -51,7 +51,7 @@ def positions():
 
 def orders():
     if not ORDER_TOKEN: raise TradeError("Order access token is not configured")
-    r=upstox_transport.request("GET", ORDER_URL+"/v2/order/retrieve-all",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},timeout=20)
+    r=upstox_transport.request("GET", UP+"/v2/order/retrieve-all",headers={"Authorization":f"Bearer {ORDER_TOKEN}","Accept":"application/json"},timeout=20)
     r.raise_for_status(); j=r.json()
     if j.get("status")=="error": raise TradeError(str(j))
     data=j.get("data",j)

@@ -40,6 +40,25 @@ def init_db(path):
             preview_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, payload TEXT NOT NULL,
             status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
             result TEXT)""")
+        # Additive-only paper ledger. This does not alter or migrate existing tables.
+        c.execute("""CREATE TABLE IF NOT EXISTS manual_paper_orders(
+            paper_order_id TEXT PRIMARY KEY,
+            preview_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            account_key TEXT NOT NULL,
+            broker TEXT NOT NULL,
+            leg_index INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            expiry TEXT NOT NULL,
+            strike REAL NOT NULL,
+            option_type TEXT NOT NULL,
+            action TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            limit_price REAL NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            UNIQUE(preview_id, account_key, leg_index))""")
 
 
 def _underlying(symbol):
@@ -324,7 +343,7 @@ def parse_instruction(text, symbol_default="NIFTY"):
     return {"transaction_type": side, "symbol": sym, "strike": float(strike), "option_type": opt_type, "lots": int(lots)}
 
 
-def create_preview(path, chat_id, instruction, targets=None):
+def create_preview(path, chat_id, instruction, targets=None, execution_mode="live"):
     parsed = parse_instruction(instruction)
     sym, expiry = selected_expiry(path, chat_id)
     if not expiry or sym != parsed["symbol"]:
@@ -342,8 +361,11 @@ def create_preview(path, chat_id, instruction, targets=None):
     if spread > SPREAD_LIMIT: raise DeskError(f"Bid/ask spread {spread:.1%} exceeds MANUAL_TRADE_MAX_SPREAD_PCT={SPREAD_LIMIT:.0%}.")
     qty = lot * parsed["lots"]
     price = opt["bid"] if parsed["transaction_type"] == "SELL" else opt["ask"]
-    if parsed["transaction_type"] == "SELL" and not ALLOW_NAKED_SELLS:
-        raise DeskError("Single-leg option selling is blocked by default. Use /delta for a defined-risk iron-condor idea, or explicitly review and enable ALLOW_NAKED_OPTION_SELLS only after configuring per-account margin and risk controls.")
+    mode = str(execution_mode or "live").strip().lower()
+    if mode not in ("paper", "live"):
+        raise DeskError("Execution mode must be paper or live.")
+    if parsed["transaction_type"] == "SELL" and mode == "live" and not ALLOW_NAKED_SELLS:
+        raise DeskError("Single-leg live option selling is blocked by default. Use a defined-risk strategy or review the required risk and margin controls.")
     target_keys = targets or ["MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"]
     allowed = {"MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"}
     if not target_keys or any(x not in allowed for x in target_keys) or len(set(target_keys)) != len(target_keys):
@@ -353,6 +375,7 @@ def create_preview(path, chat_id, instruction, targets=None):
                "lot_size": lot, "quantity": qty, "limit_price": round(price,2),
                "bid": opt["bid"], "ask": opt["ask"], "ltp": opt["ltp"],
                "delta": opt["delta"], "iv": opt["iv"], "targets": target_keys,
+               "execution_mode": mode,
                "product_upstox": os.getenv("MANUAL_UPSTOX_PRODUCT", copy_trading.PRODUCT_UPSTOX_DEFAULT),
                "product_zerodha": os.getenv("MANUAL_ZERODHA_PRODUCT", copy_trading.PRODUCT_KITE_DEFAULT)}
     pid = hashlib.sha256((str(chat_id)+datetime.now(IST).isoformat()+json.dumps(payload,sort_keys=True)).encode()).hexdigest()[:8].upper()
@@ -363,10 +386,12 @@ def create_preview(path, chat_id, instruction, targets=None):
     return (f"FINANDATA ORDER PREVIEW {pid}\n{parsed['transaction_type']} {sym} {parsed['strike']:.0f} {parsed['option_type']} | Expiry {expiry}\n"
             f"Requested size: {parsed['lots']} lots × {lot} = {qty} units per account\n"
             f"Snapshot: bid ₹{opt['bid']:.2f} | ask ₹{opt['ask']:.2f} | LTP ₹{opt['ltp']:.2f} | Δ {_fmt_num(opt['delta'],3)} | IV {_fmt_num(opt['iv'],1)}\n"
-            f"Proposed LIMIT price: ₹{price:.2f}\nTargets: {', '.join(target_keys)}\n"
+            f"Proposed LIMIT price: ₹{price:.2f}\n"
+            f"Execution mode: {mode.upper()} {'(simulation only; no broker API calls)' if mode == 'paper' else '(real broker submission; all live gates apply)'}\n"
+            f"Targets: {', '.join(target_keys)}\n"
             f"Accounts configured: MASTER={'yes' if copy_trading.MASTER_TOKEN else 'no'}, UPSTOX={'yes' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'no'}, UPSTOX2={'yes' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'no'}, ZERODHA={'yes' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'no'}\n"
             f"Preview expires: {expires.strftime('%H:%M:%S')} IST\n\n"
-            f"No order has been placed. Confirm with /tradeconfirm {pid}. This command will be rejected unless all live-trading, risk, market-hours and static-IP gates are enabled.")
+            + (f"No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm with /tradeconfirm {pid}. Live-trading, risk, market-hours and static-IP gates apply."))
 
 
 def _zerodha_contract(symbol, expiry, strike, opt_type):
@@ -441,6 +466,112 @@ def _validate_fresh_quotes(payload, selected_legs=None):
         drift = abs(live_px-old_px)/max(old_px,0.01)
         if drift > max_drift:
             raise DeskError(f"{leg['strike']:.0f}{leg['type']} quote moved {drift:.1%} since preview (limit {max_drift:.1%}); request a fresh preview.")
+
+
+def confirm_paper(path, chat_id, preview_id, kill_switch=False):
+    """Accept a paper order into the local ledger; never call broker APIs."""
+    if kill_switch:
+        raise DeskError("Trading/risk kill switch is ON. No paper or live orders submitted.")
+    now = datetime.now(IST)
+    with _db(path) as c:
+        row = c.execute(
+            "SELECT * FROM option_trade_previews WHERE preview_id=? AND chat_id=?",
+            (preview_id, str(chat_id)),
+        ).fetchone()
+        if not row:
+            raise DeskError("Preview not found for this web terminal session.")
+        if row["status"] != "PREVIEW":
+            raise DeskError(f"Preview status is {row['status']}; duplicate submission blocked.")
+        if datetime.fromisoformat(row["expires_at"]) < now:
+            raise DeskError("Preview expired. Request a fresh quote and preview.")
+        payload = json.loads(row["payload"])
+        if payload.get("execution_mode") != "paper":
+            raise DeskError("This preview is not a paper order. Create a new paper preview.")
+        changed = c.execute(
+            "UPDATE option_trade_previews SET status='EXECUTING' WHERE preview_id=? AND status='PREVIEW'",
+            (preview_id,),
+        ).rowcount
+        if changed != 1:
+            raise DeskError("Preview is already being processed; duplicate submission blocked.")
+
+    try:
+        # Require a fresh quote snapshot, but do not require broker order credentials
+        # and do not submit anything to a broker.
+        _validate_fresh_quotes(payload)
+    except Exception as exc:
+        with _db(path) as c:
+            c.execute(
+                "UPDATE option_trade_previews SET status='STALE',result=? WHERE preview_id=?",
+                (json.dumps({"reason": str(exc)}), preview_id),
+            )
+        raise DeskError(f"Paper preview is stale; no paper order recorded. {exc}")
+
+    if payload.get("legs"):
+        legs = payload["legs"]
+    else:
+        legs = [{
+            "strike": payload["strike"], "type": payload["option_type"],
+            "action": payload["transaction_type"], "quantity": payload["quantity"],
+            "price": payload["limit_price"],
+        }]
+    targets = payload.get("targets") or []
+    allowed = {"MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"}
+    if not targets or any(x not in allowed for x in targets) or len(set(targets)) != len(targets):
+        with _db(path) as c:
+            c.execute("UPDATE option_trade_previews SET status='REJECTED',result=? WHERE preview_id=?",
+                      (json.dumps({"reason": "Invalid explicit account selection"}), preview_id))
+        raise DeskError("Select at least one valid account. No paper order recorded.")
+
+    broker_for = {"MASTER": "Upstox", "UPSTOX": "Upstox", "UPSTOX2": "Upstox", "ZERODHA": "Zerodha"}
+    created = datetime.now(IST).isoformat()
+    recorded = []
+    with _db(path) as c:
+        for account in targets:
+            for index, leg in enumerate(legs, start=1):
+                paper_id = f"PAPER-{preview_id}-{account}-{index}"
+                order_doc = {
+                    "paper_order_id": paper_id, "preview_id": preview_id,
+                    "account_key": account, "broker": broker_for[account],
+                    "leg_index": index, "symbol": payload["symbol"],
+                    "expiry": payload["expiry"], "strike": float(leg["strike"]),
+                    "option_type": leg["type"], "action": leg["action"],
+                    "quantity": int(leg["quantity"]), "limit_price": float(leg.get("price", payload.get("limit_price", 0))),
+                    "status": "PAPER_ACCEPTED", "created_at": created,
+                }
+                c.execute("""INSERT INTO manual_paper_orders(
+                    paper_order_id,preview_id,chat_id,account_key,broker,leg_index,
+                    symbol,expiry,strike,option_type,action,quantity,limit_price,
+                    status,created_at,payload)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (paper_id, preview_id, str(chat_id), account, broker_for[account], index,
+                     payload["symbol"], payload["expiry"], float(leg["strike"]), leg["type"],
+                     leg["action"], int(leg["quantity"]), float(leg.get("price", payload.get("limit_price", 0))),
+                     "PAPER_ACCEPTED", created, json.dumps(order_doc)))
+                recorded.append(order_doc)
+        result_doc = {"mode": "PAPER", "broker_api_called": False,
+                      "status": "PAPER_ACCEPTED", "orders": recorded}
+        c.execute("UPDATE option_trade_previews SET status='PAPER_ACCEPTED',result=? WHERE preview_id=?",
+                  (json.dumps(result_doc), preview_id))
+
+    lines = [f"FINANDATA PAPER ORDER ACCEPTED | {preview_id}",
+             "Simulation ledger only. No Upstox or Zerodha order API was called.",
+             "PAPER_ACCEPTED is not a fill and does not represent a real broker order."]
+    for item in recorded:
+        lines.append(f"{item['account_key']} | {item['action']} {item['symbol']} {item['strike']:.0f} {item['option_type']} | {item['quantity']} units @ ₹{item['limit_price']:.2f} | {item['paper_order_id']}")
+    return "\n".join(lines)
+
+
+def confirm_web(path, chat_id, preview_id, kill_switch=False):
+    """Dispatch a web preview by its persisted mode; never trust the browser mode alone."""
+    with _db(path) as c:
+        row = c.execute("SELECT payload FROM option_trade_previews WHERE preview_id=? AND chat_id=?",
+                        (preview_id, str(chat_id))).fetchone()
+    if not row:
+        raise DeskError("Preview not found for this web terminal session.")
+    payload = json.loads(row["payload"])
+    if payload.get("execution_mode") == "paper":
+        return confirm_paper(path, chat_id, preview_id, kill_switch=kill_switch)
+    return confirm(path, chat_id, preview_id, kill_switch=kill_switch)
 
 
 def confirm(path, chat_id, preview_id, kill_switch=False):
@@ -530,7 +661,7 @@ def _account_order_book(account):
         return data if isinstance(data, list) else data.get("orders", [])
     token = _account_tokens().get(account)
     if not token: raise DeskError(f"{account} Upstox token is not configured.")
-    data = copy_trading._upstox_request("GET", "/v2/order/retrieve-all", token, order=True)
+    data = copy_trading._upstox_request("GET", "/v2/order/retrieve-all", token, order=False)
     return data if isinstance(data, list) else data.get("orders", data.get("data", []))
 
 

@@ -613,7 +613,7 @@ def _follower_order_status(broker, order_id):
         return {"status":"PAPER", "filled_quantity":0, "pending_quantity":0}
     if broker in ("UPSTOX", "UPSTOX2"):
         token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
-        data = _upstox_request("GET", "/v2/order/retrieve-all", token, order=True)
+        data = _upstox_request("GET", "/v2/order/retrieve-all", token, order=False)
         rows = data if isinstance(data, list) else data.get("orders", data.get("data", []))
         for x in rows:
             if str(x.get("order_id")) == str(order_id): return x
