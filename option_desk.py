@@ -14,11 +14,13 @@ import copy_trading
 IST = ZoneInfo("Asia/Kolkata")
 NIFTY_KEY = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50")
 BANKNIFTY_KEY = os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+GOLDM_SYMBOL = "GOLDM"
 MAX_LOTS = max(1, int(os.getenv("MANUAL_TRADE_MAX_LOTS", "1")))
 PREVIEW_SECONDS = max(30, int(os.getenv("MANUAL_TRADE_PREVIEW_SECONDS", "90")))
 SPREAD_LIMIT = float(os.getenv("MANUAL_TRADE_MAX_SPREAD_PCT", "0.20"))
 LIVE_ENABLED = os.getenv("MANUAL_TRADE_LIVE_ENABLED", "false").lower() == "true"
 ALLOW_NAKED_SELLS = os.getenv("ALLOW_NAKED_OPTION_SELLS", "false").lower() == "true"
+_GOLDM_CONTRACT_CACHE = {"day": None, "futures": None, "contracts": None}
 
 class DeskError(RuntimeError):
     pass
@@ -67,7 +69,9 @@ def _underlying(symbol):
         return "NIFTY", NIFTY_KEY
     if s in ("BANKNIFTY", "BANKNIFTY50", "BANKNIFTYINDEX"):
         return "BANKNIFTY", BANKNIFTY_KEY
-    raise DeskError("Supported underlyings are NIFTY and BANKNIFTY.")
+    if s in ("GOLDM", "GOLDMINI", "GOLDMINI FUT"):
+        return GOLDM_SYMBOL, "MCX_FO|GOLDM"
+    raise DeskError("Supported underlyings are NIFTY, BANKNIFTY and GOLDM (MCX Gold Mini).")
 
 
 def _up_get(path, params=None):
@@ -87,8 +91,114 @@ def _rows(data, keys):
     return []
 
 
+def _goldm_option_contracts():
+    """Resolve live GOLDM futures and their option contracts from Upstox metadata.
+
+    MCX is not supported by Upstox's v2 put/call option-chain endpoint, so the
+    chain is assembled from option-contract metadata plus full market quotes.
+    No instrument keys or lot sizes are hard-coded.
+    """
+    today=datetime.now(IST).date()
+    if _GOLDM_CONTRACT_CACHE["day"] == today and _GOLDM_CONTRACT_CACHE["contracts"] is not None:
+        return _GOLDM_CONTRACT_CACHE["futures"], _GOLDM_CONTRACT_CACHE["contracts"]
+    search = _up_get("/v2/instruments/search", {
+        "query": "GOLDM", "exchanges": "MCX", "segments": "FO",
+        "instrument_types": "FUT", "records": 30, "page_number": 1,
+    })
+    futures = _rows(search, ("data", "instruments", "results"))
+    futures = [x for x in futures if str(x.get("exchange") or "").upper() == "MCX"
+               and str(x.get("instrument_type") or "").upper() == "FUT"
+               and "GOLDM" in (str(x.get("underlying_symbol") or "") + " " +
+                                str(x.get("trading_symbol") or "") + " " +
+                                str(x.get("name") or "")).upper()]
+    if not futures:
+        raise DeskError("Upstox instrument search did not return a GOLDM MCX futures contract. Confirm MCX segment access and API permissions.")
+    contracts=[]
+    for future in futures:
+        future_key = future.get("instrument_key")
+        if not future_key:
+            continue
+        try:
+            data = _up_get("/v2/option/contract", {"instrument_key": future_key})
+            contracts.extend(_rows(data, ("contracts", "data", "option_contracts")))
+        except Exception:
+            continue
+    by_key={str(x.get("instrument_key")):x for x in contracts if x.get("instrument_key")}
+    contracts=list(by_key.values())
+    contracts=[x for x in contracts if "GOLDM" in str(x.get("underlying_symbol") or x.get("name") or "GOLDM").upper()]
+    if not contracts:
+        raise DeskError("Upstox returned no GOLDM option contracts for the available MCX futures. Check MCX options activation and instrument permissions.")
+    _GOLDM_CONTRACT_CACHE.update(day=today, futures=futures, contracts=contracts)
+    return futures, contracts
+
+
+def _quote_rows(instrument_keys):
+    keys=list(dict.fromkeys(str(x) for x in instrument_keys if x))
+    out={}
+    for start in range(0, len(keys), 500):
+        batch=keys[start:start+500]
+        data=_up_get("/v2/market-quote/quotes", {"instrument_key": ",".join(batch)})
+        root=data.get("data", data) if isinstance(data, dict) else {}
+        if isinstance(root, dict):
+            for key, value in root.items():
+                if isinstance(value, dict):
+                    key_text=str(key)
+                    actual=str(value.get("instrument_key") or (key_text if "|" in key_text else value.get("instrument_token") or key))
+                    out[actual]=value
+    return out
+
+
+def _goldm_chain(expiry, contracts):
+    selected=[x for x in contracts if str(x.get("expiry") or x.get("expiry_date") or "")[:10] == expiry]
+    if not selected:
+        raise DeskError(f"No GOLDM option contracts found for expiry {expiry}.")
+    future_keys=[x.get("underlying_key") for x in selected if x.get("underlying_key")]
+    quote_map=_quote_rows([x.get("instrument_key") for x in selected] + future_keys)
+    grouped={}
+    for meta in selected:
+        strike=float(meta.get("strike_price") or 0)
+        side=str(meta.get("instrument_type") or "").upper()
+        if strike <= 0 or side not in ("CE", "PE"):
+            continue
+        ik=str(meta.get("instrument_key") or "")
+        q=quote_map.get(ik, {})
+        depth=q.get("depth") or {}
+        buys=depth.get("buy") or []
+        sells=depth.get("sell") or []
+        bid=float(q.get("bid_price") or (buys[0].get("price") if buys else 0) or 0)
+        ask=float(q.get("ask_price") or (sells[0].get("price") if sells else 0) or 0)
+        md={"ltp":float(q.get("last_price") or q.get("ltp") or 0),
+            "bid_price":bid,"ask_price":ask,
+            "bid_qty":float(q.get("bid_qty") or (buys[0].get("quantity") if buys else 0) or 0),
+            "ask_qty":float(q.get("ask_qty") or (sells[0].get("quantity") if sells else 0) or 0),
+            "volume":float(q.get("volume") or q.get("volume_traded") or 0),"oi":float(q.get("oi") or q.get("open_interest") or 0)}
+        grouped.setdefault(strike,{"strike_price":strike})["call_options" if side=="CE" else "put_options"]={
+            "instrument_key":ik,"market_data":md,"option_greeks":{},
+        }
+    rows=[]
+    for strike,row in sorted(grouped.items()):
+        row.setdefault("call_options",{"instrument_key":None,"market_data":{},"option_greeks":{}})
+        row.setdefault("put_options",{"instrument_key":None,"market_data":{},"option_greeks":{}})
+        underlying_key=next((x.get("underlying_key") for x in selected if abs(float(x.get("strike_price") or 0)-strike)<0.001 and x.get("underlying_key")), None)
+        uq=quote_map.get(str(underlying_key),{}) if underlying_key else {}
+        row["underlying_spot_price"]=float(uq.get("last_price") or uq.get("ltp") or 0) or None
+        rows.append(row)
+    if not rows:
+        raise DeskError("No usable GOLDM option strikes were returned by Upstox.")
+    return rows
+
+
 def expiries(symbol="NIFTY"):
     sym, key = _underlying(symbol)
+    if sym == GOLDM_SYMBOL:
+        _futures, contracts = _goldm_option_contracts()
+        dates=sorted({str(x.get("expiry") or x.get("expiry_date") or "")[:10]
+                      for x in contracts if x.get("expiry") or x.get("expiry_date")})
+        today=datetime.now(IST).date().isoformat()
+        dates=[x for x in dates if x >= today]
+        if not dates:
+            raise DeskError("No future GOLDM MCX option expiries returned by Upstox.")
+        return sym, key, dates, contracts
     contracts = []
     try:
         data = _up_get("/v2/option/contract", {"instrument_key": key})
@@ -140,6 +250,8 @@ def _chain(symbol, expiry):
     sym, key, dates, contracts = expiries(symbol)
     if expiry not in dates:
         raise DeskError(f"Expiry {expiry} is not in the current Upstox expiry list. Use /expiries {sym}.")
+    if sym == GOLDM_SYMBOL:
+        return sym, key, contracts, _goldm_chain(expiry, contracts)
     data = _up_get("/v2/option/chain", {"instrument_key": key, "expiry_date": expiry})
     rows = _rows(data, ("option_chain", "data", "chain"))
     if not rows:
@@ -334,7 +446,7 @@ def create_delta_preview(path, chat_id, symbol, expiry, lots=1, targets=None):
 def parse_instruction(text, symbol_default="NIFTY"):
     s = str(text or "").strip().upper()
     # Examples: SELL NIFTY 25400 PE 2 LOTS; SELL 25400 PE 2 LOTS
-    m = re.fullmatch(r"\s*(BUY|SELL)\s+(?:(NIFTY|BANK\s*NIFTY)\s+)?(\d{4,6})\s+(CE|PE)\s+(\d+)\s+LOTS?\s*", s)
+    m = re.fullmatch(r"\s*(BUY|SELL)\s+(?:(NIFTY|BANK\s*NIFTY|GOLDM|GOLD\s*MINI)\s+)?(\d{4,6})\s+(CE|PE)\s+(\d+)\s+LOTS?\s*", s)
     if not m:
         raise DeskError("Trade format: SELL NIFTY 25400 PE 1 LOT (or BUY ...). Select expiry first with /chain.")
     side, sym, strike, opt_type, lots = m.groups()
@@ -370,6 +482,9 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
         if not 0 < manual_price < 1_000_000:
             raise DeskError("Limit price must be greater than zero.")
         price = round(manual_price, 2)
+    tick=float(meta.get("tick_size") or 0.05)
+    if tick > 0 and abs(price / tick - round(price / tick)) > 1e-6:
+        raise DeskError(f"Limit price must follow the contract tick size of ₹{tick:g}.")
     mode = str(execution_mode or "live").strip().lower()
     if mode not in ("paper", "live"):
         raise DeskError("Execution mode must be paper or live.")
@@ -381,13 +496,17 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
         raise DeskError("Invalid account targets.")
     payload = {**parsed, "expiry": expiry, "instrument_key": opt["instrument_key"],
                "tradingsymbol": meta.get("trading_symbol") or meta.get("tradingsymbol"),
-               "lot_size": lot, "quantity": qty, "limit_price": round(price,2),
+               "exchange": "MCX" if sym == GOLDM_SYMBOL else "NSE",
+               "segment": "MCX_FO" if sym == GOLDM_SYMBOL else "NSE_FO",
+               "lot_size": lot, "quantity": qty, "upstox_quantity": parsed["lots"] if sym == GOLDM_SYMBOL else qty,
+               "tick_size": float(meta.get("tick_size") or 0.05),
+               "limit_price": round(price,2),
                "quote_reference_price": round(quote_reference_price,2),
                "bid": opt["bid"], "ask": opt["ask"], "ltp": opt["ltp"],
                "delta": opt["delta"], "iv": opt["iv"], "targets": target_keys,
                "execution_mode": mode,
-               "product_upstox": os.getenv("MANUAL_UPSTOX_PRODUCT", copy_trading.PRODUCT_UPSTOX_DEFAULT),
-               "product_zerodha": os.getenv("MANUAL_ZERODHA_PRODUCT", copy_trading.PRODUCT_KITE_DEFAULT)}
+               "product_upstox": os.getenv("MANUAL_UPSTOX_MCX_PRODUCT", "I") if sym == GOLDM_SYMBOL else os.getenv("MANUAL_UPSTOX_PRODUCT", copy_trading.PRODUCT_UPSTOX_DEFAULT),
+               "product_zerodha": os.getenv("MANUAL_ZERODHA_MCX_PRODUCT", "NRML") if sym == GOLDM_SYMBOL else os.getenv("MANUAL_ZERODHA_PRODUCT", copy_trading.PRODUCT_KITE_DEFAULT)}
     pid = hashlib.sha256((str(chat_id)+datetime.now(IST).isoformat()+json.dumps(payload,sort_keys=True)).encode()).hexdigest()[:8].upper()
     created = datetime.now(IST); expires = created + timedelta(seconds=PREVIEW_SECONDS)
     with _db(path) as c:
@@ -404,11 +523,35 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
             + (f"No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm in the web terminal or with /tradeconfirm {pid}. Live-trading, risk and broker routing checks apply."))
 
 
+_ZERODHA_MCX_CACHE = {"day": None, "rows": None}
+def _zerodha_mcx_instruments():
+    today=datetime.now(IST).date()
+    if _ZERODHA_MCX_CACHE["day"] == today and _ZERODHA_MCX_CACHE["rows"] is not None:
+        return _ZERODHA_MCX_CACHE["rows"]
+    if not copy_trading.KITE_API_KEY or not copy_trading.KITE_ACCESS_TOKEN:
+        raise DeskError("Zerodha API credentials are missing; cannot resolve the MCX contract.")
+    r=copy_trading.upstox_transport.request(
+        "GET", copy_trading.KITE_API + "/instruments/MCX",
+        headers={"X-Kite-Version":"3", "Authorization":f"token {copy_trading.KITE_API_KEY}:{copy_trading.KITE_ACCESS_TOKEN}"},
+        timeout=30)
+    r.raise_for_status()
+    rows=list(copy_trading.csv.DictReader(copy_trading.io.StringIO(r.text)))
+    _ZERODHA_MCX_CACHE.update(day=today, rows=rows)
+    return rows
+
+
 def _zerodha_contract(symbol, expiry, strike, opt_type):
     matches = []
-    for row in copy_trading._zerodha_nfo_instruments():
+    instrument_rows = _zerodha_mcx_instruments() if symbol == GOLDM_SYMBOL else copy_trading._zerodha_nfo_instruments()
+    for row in instrument_rows:
         try:
-            if row.get("name","").upper() != symbol.upper(): continue
+            row_name=re.sub(r"[^A-Z0-9]", "", str(row.get("name") or "").upper())
+            row_symbol=re.sub(r"[^A-Z0-9]", "", str(row.get("tradingsymbol") or "").upper())
+            if symbol == GOLDM_SYMBOL:
+                if row_name not in ("GOLDM", "GOLDMINI") and not row_symbol.startswith("GOLDM"):
+                    continue
+            elif row_name != symbol.upper():
+                continue
             if row.get("instrument_type","").upper() != opt_type: continue
             if abs(float(row.get("strike") or 0)-strike) > 0.001: continue
             if row.get("expiry") != expiry: continue
@@ -429,7 +572,7 @@ def _account_tokens():
 def _place_upstox(account, payload, leg, tag):
     token = _account_tokens().get(account)
     if not token: raise DeskError(f"{account} Upstox token is not configured.")
-    order = {"quantity": int(leg["quantity"]), "product": payload["product_upstox"],
+    order = {"quantity": int(payload.get("upstox_quantity", leg["quantity"])) if payload.get("exchange")=="MCX" else int(leg["quantity"]), "product": payload["product_upstox"],
              "validity":"DAY", "price":float(leg["price"]), "tag":tag,
              "instrument_token":leg["instrument_key"], "order_type":"LIMIT",
              "transaction_type":leg["action"], "disclosed_quantity":0,
@@ -452,8 +595,10 @@ def _place_zerodha(payload, leg, tag):
         raise DeskError("Zerodha lot-size metadata is missing or differs from Upstox; refusing to submit.")
     product = payload["product_zerodha"]
     if product not in ("MIS", "NRML"):
-        raise DeskError("MANUAL_ZERODHA_PRODUCT must be MIS or NRML.")
-    data = {"exchange":"NFO", "tradingsymbol":contract["tradingsymbol"],
+        raise DeskError("Zerodha product must be MIS or NRML.")
+    if payload.get("exchange") == "MCX" and product != "NRML":
+        raise DeskError("Zerodha blocks MIS for GOLDM commodity options. Use NRML; the broker may apply contract-specific restrictions near expiry.")
+    data = {"exchange":"MCX" if payload.get("exchange")=="MCX" else "NFO", "tradingsymbol":contract["tradingsymbol"],
             "transaction_type":leg["action"], "quantity":qty,
             "product":product, "order_type":"LIMIT", "validity":"DAY",
             "price":float(leg["price"]), "tag":tag[:20]}
@@ -476,6 +621,20 @@ def _validate_fresh_quotes(payload, selected_legs=None):
         drift = abs(live_px-old_px)/max(old_px,0.01)
         if drift > max_drift:
             raise DeskError(f"{leg['strike']:.0f}{leg['type']} quote moved {drift:.1%} since preview (limit {max_drift:.1%}); request a fresh preview.")
+
+
+def _market_session_guard(payload):
+    # Preserve the existing user-requested NSE app behaviour. Only add the MCX
+    # session boundary needed for GOLDM; broker/exchange checks remain final.
+    if payload.get("exchange") != "MCX":
+        return
+    now=datetime.now(IST)
+    if now.weekday() >= 5:
+        raise DeskError("MCX is closed on Saturday and Sunday. No GOLDM order submitted.")
+    start=now.replace(hour=9,minute=0,second=0,microsecond=0)
+    end=now.replace(hour=23,minute=30,second=0,microsecond=0)
+    if not start <= now <= end:
+        raise DeskError("GOLDM MCX orders are allowed by Finandata only Monday-Friday, 09:00-23:30 IST. Exchange holidays and broker restrictions still apply.")
 
 
 def confirm_paper(path, chat_id, preview_id, kill_switch=False):
@@ -598,10 +757,11 @@ def confirm(path, chat_id, preview_id, kill_switch=False, web_authorized=False):
         if not row: raise DeskError("Preview not found for this Telegram chat.")
         if row["status"] != "PREVIEW": raise DeskError(f"Preview status is {row['status']}; duplicate submission blocked.")
         if datetime.fromisoformat(row["expires_at"]) < n: raise DeskError("Preview expired. Request a fresh quote and preview.")
+        payload = json.loads(row["payload"])
+        _market_session_guard(payload)
         # Atomic claim: prevent duplicate Telegram updates from submitting twice.
         changed = c.execute("UPDATE option_trade_previews SET status='EXECUTING' WHERE preview_id=? AND status='PREVIEW'", (preview_id,)).rowcount
         if changed != 1: raise DeskError("Preview is already being processed; duplicate submission blocked.")
-        payload = json.loads(row["payload"])
     try:
         _validate_fresh_quotes(payload)
     except Exception as exc:
@@ -674,6 +834,7 @@ def continue_delta_trade(path, chat_id, preview_id, kill_switch=False, web_autho
         if not row: raise DeskError("Preview not found for this Telegram chat.")
         if row["status"] != "WINGS_SUBMITTED": raise DeskError(f"Preview status is {row['status']}; /tradecontinue is only valid after successful wing submission.")
         payload=json.loads(row["payload"]); result_doc=json.loads(row["result"] or "{}")
+    _market_session_guard(payload)
     wing_time=datetime.fromisoformat(result_doc.get("wings_submitted_at") or row["created_at"])
     if datetime.now(IST)-wing_time > timedelta(minutes=10):
         raise DeskError("Protective-wing submission is older than 10 minutes. Reconcile/cancel manually; no short legs sent.")

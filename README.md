@@ -652,3 +652,14 @@ This release adds a separate paper-order confirmation path to the authenticated 
 - `/api/paper/orders` exposes the local paper ledger behind the existing web authentication.
 
 Deployment note: deploy this package to the existing Render Background Worker service, not as a second service. The SQLite change is additive (`CREATE TABLE IF NOT EXISTS`) and does not delete or rewrite existing tables. Keep all live-trading environment gates OFF while testing.
+
+
+### GOLDM (MCX Gold Mini) manual web terminal
+
+The manual web terminal includes GOLDM in the underlying selector. Its MCX chain is assembled from Upstox MCX option-contract metadata and full market quotes because Upstox documents that its put/call option-chain endpoint is not available for MCX. MCX Greeks are shown as unavailable where the quote API does not provide them.
+
+- `MANUAL_UPSTOX_MCX_PRODUCT=I` (default; use `D` only if that is the product configured and permitted for your account)
+- `MANUAL_ZERODHA_MCX_PRODUCT=NRML` (default and required for GOLDM; Zerodha blocks MIS for non-energy commodity options)
+- GOLDM live orders are restricted by the application to weekdays 09:00–23:30 IST. MCX holidays, seasonal exchange timings, broker permissions, available margin and broker-side validations still apply.
+- Upstox commodity order quantity is sent as number of lots; Zerodha quantity is sent in contract units after validating the broker's own MCX lot size.
+- Contract instrument keys, expiry, tick size and lot size are resolved dynamically; none are hard-coded.
