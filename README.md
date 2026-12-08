@@ -1,4 +1,4 @@
-# Finandata V9.8 — Render cloud deployment
+# Finandata V9.9 — Render cloud deployment
 
 This package runs a Python Telegram market-monitoring worker on Render. It is designed to run independently of your laptop/Jupyter session.
 
@@ -631,6 +631,13 @@ Set these Render variables only after the Lightsail SSH restriction and Nginx co
 
 The reverse forward is added to the existing SSH process, preserving the local SOCKS5 broker tunnel. It does not create another bot, database, scheduler, or copy-trading process. Keep web authentication enabled with `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSWORD`. Do not expose the dashboard over plain HTTP: first restrict Nginx to a health-only test, then configure HTTPS before allowing login or dashboard routes.
 
+
+## V9.9 broker diagnostics update (December 2026)
+
+- Upstox and Zerodha HTTP errors now retain the HTTP status, endpoint, broker/account label, broker request ID (when supplied), and a bounded sanitized response body.
+- Response-body logging redacts common credential fields and bearer strings; request headers and submitted order payloads are never logged.
+- HTTP failures remain failures. The application does not automatically retry an order after a broker rejection or uncertain response.
+- This update does not change live-trading gates, broker endpoints, or execution permissions.
 
 ## V9.8 web Order Desk update (December 2026)
 

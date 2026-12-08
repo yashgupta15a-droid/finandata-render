@@ -97,27 +97,74 @@ def _kite_headers():
             "Content-Type": "application/x-www-form-urlencoded"}
 
 
+_SENSITIVE_RESPONSE_KEYS = {"access_token", "refresh_token", "api_key", "apikey", "authorization",
+                            "auth", "token", "password", "secret", "client_secret", "consumer_key", "session_id", "jwt"}
+
+
+def _safe_response_body(response, limit=1800):
+    """Return a bounded broker response with credential-like fields redacted."""
+    try:
+        payload = response.json()
+    except Exception:
+        payload = getattr(response, "text", "") or ""
+    def scrub(value, key=""):
+        if str(key).lower() in _SENSITIVE_RESPONSE_KEYS:
+            return "[REDACTED]"
+        if isinstance(value, dict):
+            return {str(k): scrub(v, str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [scrub(v) for v in value[:30]]
+        if isinstance(value, str):
+            value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", value)
+            value = re.sub(r"(?i)(token|api[_-]?key|secret|password)(\s*[:=]\s*)[^\s,;]+",
+                           r"\1\2[REDACTED]", value)
+        return value
+    try:
+        rendered = json.dumps(scrub(payload), ensure_ascii=False, default=str)
+    except Exception:
+        rendered = "[unavailable]"
+    return rendered[:limit] + ("…[truncated]" if len(rendered) > limit else "")
+
+
+def _raise_broker_http_error(response, broker, method, url):
+    status = getattr(response, "status_code", "unknown")
+    headers = getattr(response, "headers", {}) or {}
+    request_id = next((headers.get(k) for k in (
+        "X-Request-Id", "X-Request-ID", "X-Kite-Request-Id", "request-id", "x-trace-id"
+    ) if headers.get(k)), None)
+    body = _safe_response_body(response)
+    detail = f"{broker} HTTP {status} {method} {url}; request_id={request_id or 'not-provided'}; response={body}"
+    LOG.error("Broker API rejection: %s", detail)
+    if int(status) >= 400:
+        raise CopyError(detail)
+
+
 def _kite_request(method, path, data=None):
     # Route Kite API traffic through the same verified Lightsail SOCKS tunnel
-    # when enabled. The Lightsail PermitOpen allow-list must include api.kite.trade:443.
-    r = upstox_transport.request(method, KITE_API + path, headers=_kite_headers(), data=data, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
+    # when enabled. Never log request headers or submitted order payloads.
+    url = KITE_API + path
+    r = upstox_transport.request(method, url, headers=_kite_headers(), data=data, timeout=REQUEST_TIMEOUT)
+    if getattr(r, "status_code", 200) >= 400:
+        _raise_broker_http_error(r, "ZERODHA", method, url)
     j = r.json()
     if j.get("status") == "error":
         raise CopyError(f"Zerodha API error: {j.get('message') or j}")
     return j.get("data", j)
 
 
-def _upstox_request(method, path, token, data=None, params=None, order=False):
+def _upstox_request(method, path, token, data=None, params=None, order=False, broker_label="UPSTOX"):
     if not token:
         raise CopyError("Upstox follower token is not configured in Render.")
     base = UPSTOX_ORDER_API if order else UPSTOX_API
-    r = upstox_transport.request(method, base + path, headers=_headers_up(token), json=data,
+    url = base + path
+    r = upstox_transport.request(method, url, headers=_headers_up(token), json=data,
                                  params=params, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
+    if getattr(r, "status_code", 200) >= 400:
+        _raise_broker_http_error(r, broker_label, method, url)
     j = r.json()
     if j.get("status") == "error" or j.get("errors"):
-        raise CopyError(f"Upstox API error: {j}")
+        safe = _safe_response_body(r)
+        raise CopyError(f"{broker_label} API error: {safe}")
     return j.get("data", j)
 
 
@@ -288,7 +335,7 @@ def _new_tag(master_id, broker):
     return "FND" + digest
 
 
-def _place_upstox(master, qty, tag, token):
+def _place_upstox(master, qty, tag, token, broker_label="UPSTOX"):
     if master["variety"] not in ("SIMPLE", "REGULAR", ""):
         raise CopyError("Only regular/simple master orders can be copied.")
     payload = {"quantity": int(qty), "product": master["product"] or PRODUCT_UPSTOX_DEFAULT,
@@ -297,7 +344,7 @@ def _place_upstox(master, qty, tag, token):
                "instrument_token": master["instrument_key"], "order_type": master["order_type"],
                "transaction_type": master["transaction_type"], "disclosed_quantity": 0,
                "is_amo": False, "slice": False}
-    result = _upstox_request("POST", "/v3/order/place", token, payload, order=True)
+    result = _upstox_request("POST", "/v3/order/place", token, payload, order=True, broker_label=broker_label)
     return str(result.get("order_id") or result.get("order_ids", [""])[0] or ""), result
 
 
@@ -366,7 +413,7 @@ def _copy_one(db_path, master, broker, qty):
             token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
             if not token:
                 raise CopyError(f"{broker} access token is not configured in Render.")
-            oid, result = _place_upstox(master, qty, tag, token)
+            oid, result = _place_upstox(master, qty, tag, token, broker_label=broker)
         elif broker == "ZERODHA":
             contract = _resolve_zerodha_contract(master["raw"])
             lot_size = int(contract.get("lot_size") or 0)

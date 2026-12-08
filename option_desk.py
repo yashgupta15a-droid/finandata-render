@@ -424,7 +424,7 @@ def _place_upstox(account, payload, leg, tag):
              "instrument_token":leg["instrument_key"], "order_type":"LIMIT",
              "transaction_type":leg["action"], "disclosed_quantity":0,
              "trigger_price":0, "is_amo":False, "slice":True}
-    result = copy_trading._upstox_request("POST", "/v3/order/place", token, data=order, order=True)
+    result = copy_trading._upstox_request("POST", "/v3/order/place", token, data=order, order=True, broker_label=account)
     return str(result.get("order_id") or (result.get("order_ids") or [""])[0]), result
 
 
