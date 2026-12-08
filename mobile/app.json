@@ -1,1 +1,14 @@
-
+{
+  "expo": {
+    "name": "Finandata",
+    "slug": "finandata-mobile",
+    "scheme": "finandata",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": { "supportsTablet": true, "bundleIdentifier": "com.finandata.mobile" },
+    "android": { "package": "com.finandata.mobile", "adaptiveIcon": { "backgroundColor": "#07111F" } },
+    "plugins": ["expo-secure-store", "expo-notifications"]
+  }
+}
