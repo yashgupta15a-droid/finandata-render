@@ -711,3 +711,7 @@ The Positions & P&L page includes a read-only **Funds, margin & cash by account*
 - Values are broker-reported snapshots and may change during the session. Upstox documents the funds service maintenance window as 00:00–05:30 IST.
 
 The endpoint is `GET /api/margins`. It is read-only and does not submit, modify or cancel orders.
+
+### Candlestick chart
+
+The Overview market chart supports NIFTY 50 and BANK NIFTY, 1/5/15-minute intervals, OHLC candlesticks with volume bars, and an optional close-price line view. Candles are read-only market data from the configured Upstox market-data connection; no orders are sent.
