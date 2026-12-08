@@ -343,7 +343,7 @@ def parse_instruction(text, symbol_default="NIFTY"):
     return {"transaction_type": side, "symbol": sym, "strike": float(strike), "option_type": opt_type, "lots": int(lots)}
 
 
-def create_preview(path, chat_id, instruction, targets=None, execution_mode="live"):
+def create_preview(path, chat_id, instruction, targets=None, execution_mode="live", limit_price=None):
     parsed = parse_instruction(instruction)
     sym, expiry = selected_expiry(path, chat_id)
     if not expiry or sym != parsed["symbol"]:
@@ -360,7 +360,16 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
     spread = (opt["ask"]-opt["bid"])/max(opt["ask"],0.01)
     if spread > SPREAD_LIMIT: raise DeskError(f"Bid/ask spread {spread:.1%} exceeds MANUAL_TRADE_MAX_SPREAD_PCT={SPREAD_LIMIT:.0%}.")
     qty = lot * parsed["lots"]
-    price = opt["bid"] if parsed["transaction_type"] == "SELL" else opt["ask"]
+    quote_reference_price = float(opt["bid"] if parsed["transaction_type"] == "SELL" else opt["ask"])
+    price = quote_reference_price
+    if limit_price is not None:
+        try:
+            manual_price = float(limit_price)
+        except (TypeError, ValueError):
+            raise DeskError("Enter a valid positive limit price.")
+        if not 0 < manual_price < 1_000_000:
+            raise DeskError("Limit price must be greater than zero.")
+        price = round(manual_price, 2)
     mode = str(execution_mode or "live").strip().lower()
     if mode not in ("paper", "live"):
         raise DeskError("Execution mode must be paper or live.")
@@ -373,6 +382,7 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
     payload = {**parsed, "expiry": expiry, "instrument_key": opt["instrument_key"],
                "tradingsymbol": meta.get("trading_symbol") or meta.get("tradingsymbol"),
                "lot_size": lot, "quantity": qty, "limit_price": round(price,2),
+               "quote_reference_price": round(quote_reference_price,2),
                "bid": opt["bid"], "ask": opt["ask"], "ltp": opt["ltp"],
                "delta": opt["delta"], "iv": opt["iv"], "targets": target_keys,
                "execution_mode": mode,
@@ -391,7 +401,7 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
             f"Targets: {', '.join(target_keys)}\n"
             f"Accounts configured: MASTER={'yes' if copy_trading.MASTER_TOKEN else 'no'}, UPSTOX={'yes' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'no'}, UPSTOX2={'yes' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'no'}, ZERODHA={'yes' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'no'}\n"
             f"Preview expires: {expires.strftime('%H:%M:%S')} IST\n\n"
-            + (f"No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm with /tradeconfirm {pid}. Live-trading, risk, market-hours and static-IP gates apply."))
+            + (f"No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm in the web terminal or with /tradeconfirm {pid}. Live-trading, risk and broker routing checks apply."))
 
 
 def _zerodha_contract(symbol, expiry, strike, opt_type):
@@ -462,7 +472,7 @@ def _validate_fresh_quotes(payload, selected_legs=None):
         quote = _opt(match[0], leg["type"])
         live_px = quote["bid"] if leg["action"] == "SELL" else quote["ask"]
         if live_px <= 0: raise DeskError("Fresh executable bid/ask is unavailable; request a new preview.")
-        old_px = float(leg["price"])
+        old_px = float(leg.get("quote_reference_price", payload.get("quote_reference_price", leg["price"])))
         drift = abs(live_px-old_px)/max(old_px,0.01)
         if drift > max_drift:
             raise DeskError(f"{leg['strike']:.0f}{leg['type']} quote moved {drift:.1%} since preview (limit {max_drift:.1%}); request a fresh preview.")
@@ -571,20 +581,18 @@ def confirm_web(path, chat_id, preview_id, kill_switch=False):
     payload = json.loads(row["payload"])
     if payload.get("execution_mode") == "paper":
         return confirm_paper(path, chat_id, preview_id, kill_switch=kill_switch)
-    return confirm(path, chat_id, preview_id, kill_switch=kill_switch)
+    return confirm(path, chat_id, preview_id, kill_switch=kill_switch, web_authorized=True)
 
 
-def confirm(path, chat_id, preview_id, kill_switch=False):
+def confirm(path, chat_id, preview_id, kill_switch=False, web_authorized=False):
     if kill_switch: raise DeskError("Trading kill switch is ON. No orders submitted.")
     if not LIVE_ENABLED or os.getenv("TRADING_MODE", "paper").lower() != "live" or os.getenv("LIVE_TRADING_ENABLED", "false").lower() != "true":
         raise DeskError("Live order gates are OFF. Require MANUAL_TRADE_LIVE_ENABLED=true, TRADING_MODE=live and LIVE_TRADING_ENABLED=true.")
     if os.getenv("UPSTOX_SSH_TUNNEL_ENABLED", "false").lower() != "true":
         raise DeskError("Lightsail SSH tunnel is not enabled. Live multi-account execution is blocked to prevent an unverified outbound IP.")
-    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
+    if not web_authorized and not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip():
         raise DeskError("Explicit TELEGRAM_ALLOWED_CHAT_IDS allow-list is required for live order execution.")
     n = datetime.now(IST)
-    if n.weekday() >= 5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0) <= n <= n.replace(hour=15,minute=30,second=0,microsecond=0)):
-        raise DeskError("Live manual orders are restricted to regular NSE market hours, weekdays 09:15–15:30 IST.")
     with _db(path) as c:
         row = c.execute("SELECT * FROM option_trade_previews WHERE preview_id=? AND chat_id=?", (preview_id,str(chat_id))).fetchone()
         if not row: raise DeskError("Preview not found for this Telegram chat.")
@@ -594,16 +602,6 @@ def confirm(path, chat_id, preview_id, kill_switch=False):
         changed = c.execute("UPDATE option_trade_previews SET status='EXECUTING' WHERE preview_id=? AND status='PREVIEW'", (preview_id,)).rowcount
         if changed != 1: raise DeskError("Preview is already being processed; duplicate submission blocked.")
         payload = json.loads(row["payload"])
-    token_map=_account_tokens()
-    missing=[a for a in payload["targets"] if a in token_map and not token_map[a]]
-    if "ZERODHA" in payload["targets"]:
-        if not (copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN): missing.append("ZERODHA_API_CREDENTIALS")
-        if os.getenv("ZERODHA_STATIC_IP_CONFIRMED","false").lower() != "true": missing.append("ZERODHA_STATIC_IP_CONFIRMED")
-    if missing:
-        with _db(path) as c:
-            c.execute("UPDATE option_trade_previews SET status='PREFLIGHT_FAILED',result=? WHERE preview_id=?",
-                      (json.dumps({"missing":missing}),preview_id))
-        raise DeskError("Preflight failed before any order was sent: " + ", ".join(missing))
     try:
         _validate_fresh_quotes(payload)
     except Exception as exc:
@@ -665,7 +663,7 @@ def _account_order_book(account):
     return data if isinstance(data, list) else data.get("orders", data.get("data", []))
 
 
-def continue_delta_trade(path, chat_id, preview_id, kill_switch=False):
+def continue_delta_trade(path, chat_id, preview_id, kill_switch=False, web_authorized=False):
     if kill_switch: raise DeskError("Trading/risk kill switch is ON. No short legs submitted.")
     if not LIVE_ENABLED or os.getenv("TRADING_MODE", "paper").lower() != "live" or os.getenv("LIVE_TRADING_ENABLED", "false").lower() != "true":
         raise DeskError("Live order gates are OFF. No short legs submitted.")
@@ -679,17 +677,8 @@ def continue_delta_trade(path, chat_id, preview_id, kill_switch=False):
     wing_time=datetime.fromisoformat(result_doc.get("wings_submitted_at") or row["created_at"])
     if datetime.now(IST)-wing_time > timedelta(minutes=10):
         raise DeskError("Protective-wing submission is older than 10 minutes. Reconcile/cancel manually; no short legs sent.")
-    if not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS","").strip():
+    if not web_authorized and not os.getenv("TELEGRAM_ALLOWED_CHAT_IDS","").strip():
         raise DeskError("Explicit TELEGRAM_ALLOWED_CHAT_IDS allow-list is required.")
-    n=datetime.now(IST)
-    if n.weekday()>=5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0)<=n<=n.replace(hour=15,minute=30,second=0,microsecond=0)):
-        raise DeskError("NSE market is closed; no short legs submitted.")
-    missing=[a for a,t in _account_tokens().items() if a in payload["targets"] and not t]
-    if "ZERODHA" in payload["targets"] and not (copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN):
-        missing.append("ZERODHA_API_CREDENTIALS")
-    if missing: raise DeskError("Missing account credentials; no short legs submitted: "+", ".join(missing))
-    if "ZERODHA" in payload["targets"] and os.getenv("ZERODHA_STATIC_IP_CONFIRMED","false").lower() != "true":
-        raise DeskError("Zerodha static IP confirmation is missing; no short legs submitted.")
     # Verify every protective wing has fully filled before any short option is sent.
     not_filled=[]
     account_results={x["account"]:x for x in result_doc.get("accounts",[])}

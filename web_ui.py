@@ -226,7 +226,13 @@ def trade_preview(body: dict):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
-        result = option_desk.create_preview(DB_PATH, WEB_CHAT_ID, instruction, targets=targets, execution_mode=execution_mode)
+        raw_limit_price = body.get("limit_price")
+        limit_price = None if raw_limit_price in (None, "") else float(raw_limit_price)
+        result = option_desk.create_preview(
+            DB_PATH, WEB_CHAT_ID, instruction,
+            targets=targets, execution_mode=execution_mode,
+            limit_price=limit_price
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     match = re.search(r"PREVIEW\s+([A-F0-9]{8})", result)
@@ -264,7 +270,7 @@ def trade_continue(body: dict):
     if not re.fullmatch(r"[A-F0-9]{8}", preview_id):
         raise HTTPException(status_code=400, detail="Invalid preview ID.")
     try:
-        result = option_desk.continue_delta_trade(DB_PATH, WEB_CHAT_ID, preview_id, kill_switch=_kill_switch_on())
+        result = option_desk.continue_delta_trade(DB_PATH, WEB_CHAT_ID, preview_id, kill_switch=_kill_switch_on(), web_authorized=True)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"result": result}

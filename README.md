@@ -158,7 +158,7 @@ V5 preserves the V4 market/news worker and adds live position/order views plus a
 |---|---|
 | `/positions` | Reads Upstox short-term positions, quantities, average price, LTP and reported P&L |
 | `/orders` | Shows recent Upstox order statuses |
-| `/suggest` | During market hours, builds a current option-chain Iron Condor preview |
+| `/suggest` | Builds a current option-chain Iron Condor preview; broker acceptance remains subject to broker/exchange session rules |
 | `/confirm PREVIEW_ID` | Submits only the exact preview, while it is still valid |
 | `/cancel ORDER_ID` | Sends a cancel request for a pending Upstox order |
 | `/kill` | Blocks new order submissions immediately |
@@ -332,12 +332,12 @@ The Zerodha Personal API plan is sufficient for REST order placement and portfol
 ## Safety and known limitations
 
 - Copy engine starts in PAPER mode and live execution is disabled by default.
-- Live copy execution additionally requires `COPY_MODE=live`, `COPY_LIVE_ENABLED=true`, all required follower credentials, and `ZERODHA_STATIC_IP_CONFIRMED=true` when Zerodha quantity is nonzero.
+- Live copy execution additionally requires `COPY_MODE=live` and `COPY_LIVE_ENABLED=true`. Each selected follower is attempted independently; missing credentials, contract metadata or Zerodha static-IP confirmation are recorded as that follower's failure without suppressing attempts for other followers.
 - Access tokens are broker-issued, expire, and must be refreshed according to each broker's session rules. This package does not automate broker login or token renewal.
 - Upstox master event symbol must be parseable as a NIFTY option. Zerodha contract mapping uses the daily NFO instruments dump and fails closed if expiry/strike/type do not resolve to exactly one contract.
 - The master order's price/type/validity changes are sent to pending follower orders. Master quantity changes require manual follower quantities via `/copyresize`.
 - Master cancellation/rejection requests cancellation only for pending follower orders. Filled follower quantities remain positions; the engine does not automatically reverse or close them.
-- Live copying is restricted to regular NSE market hours; AMO master orders are rejected in this release.
+- Application-level NSE weekday/session-hour checks have been removed from manual orders, Iron Condor confirmation and live copy execution. Broker/exchange session rules still apply; regular LIMIT orders with AMO disabled may be rejected outside the regular session. AMO master orders remain unsupported in this release.
 - A broker timeout after order submission is marked uncertain and is not retried automatically, to avoid duplicate orders. Verify both broker order books manually.
 - Copy orders are independent broker orders. Fill prices, partial fills, rejects, RMS/margin checks, and exchange outcomes can differ across accounts.
 - The current engine does not implement automatic exits, stop-loss creation, position netting, expiry handling, or guaranteed recovery from a prolonged network outage. Reconcile all three broker accounts manually before live use.
@@ -347,7 +347,7 @@ The Zerodha Personal API plan is sufficient for REST order placement and portfol
 
 1. Deploy V6 with `COPY_MODE=paper` and `COPY_LIVE_ENABLED=false`.
 2. Confirm `/copystatus` reports live gate OFF. Run `/copytest` to check read-only API access; it does not place, modify or cancel orders.
-3. Start `/copyon` during market hours and place a small NIFTY option order in the master account only when ready to test monitoring.
+3. Start `/copyon` and place a small NIFTY option order in the master account only when ready to test monitoring; broker/exchange session rules still determine whether the order is accepted.
 4. Enter paper quantities with `/copyqty`; verify the mappings and event history.
 5. Test master price changes, quantity changes (`/copyresize`), cancellations, rejected orders, duplicate stream events, and reconnects in paper mode.
 6. Do not turn on live routing until broker access, static IP, product mapping, lot-size mapping, risk limits, and regulatory/broker permissions have been independently verified.

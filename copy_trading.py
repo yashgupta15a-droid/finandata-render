@@ -413,12 +413,23 @@ def _copy_one(db_path, master, broker, qty):
             token = UPSTOX_FOLLOWER_TOKEN if broker == "UPSTOX" else UPSTOX_FOLLOWER2_TOKEN
             if not token:
                 raise CopyError(f"{broker} access token is not configured in Render.")
+            lot_size = _resolve_upstox_lot_size(master)
+            if qty % lot_size:
+                raise CopyError(f"{broker} quantity {qty} is not a multiple of current contract lot size {lot_size}.")
+            if MAX_COPY_LOTS > 0 and qty > lot_size * MAX_COPY_LOTS:
+                raise CopyError(f"{broker} quantity exceeds COPY_MAX_LOTS={MAX_COPY_LOTS}.")
             oid, result = _place_upstox(master, qty, tag, token, broker_label=broker)
         elif broker == "ZERODHA":
+            if not KITE_API_KEY or not KITE_ACCESS_TOKEN:
+                raise CopyError("Zerodha API key/access token is not configured.")
+            if os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() != "true":
+                raise CopyError("Zerodha static outbound IP confirmation is missing.")
             contract = _resolve_zerodha_contract(master["raw"])
             lot_size = int(contract.get("lot_size") or 0)
             if lot_size <= 0 or qty % lot_size:
                 raise CopyError(f"Zerodha quantity {qty} is not a multiple of contract lot size {lot_size}.")
+            if MAX_COPY_LOTS > 0 and qty > lot_size * MAX_COPY_LOTS:
+                raise CopyError(f"Zerodha quantity exceeds COPY_MAX_LOTS={MAX_COPY_LOTS}.")
             oid, result = _place_zerodha(master, qty, tag, contract)
         else:
             raise CopyError("Unknown follower broker.")
@@ -464,26 +475,11 @@ def copy_quantities(db_path, master_order_id, upstox_qty, zerodha_qty, upstox2_q
     if master["quantity"] <= 0:
         raise CopyError("Master order quantity is invalid.")
     if MODE == "live" and LIVE_ENABLED:
-        missing = []
-        if qtys["UPSTOX"] and not UPSTOX_FOLLOWER_TOKEN: missing.append("FOLLOWER_UPSTOX_ACCESS_TOKEN")
-        if qtys["UPSTOX2"] and not UPSTOX_FOLLOWER2_TOKEN: missing.append("FOLLOWER2_UPSTOX_ACCESS_TOKEN")
-        if qtys["ZERODHA"] and (not KITE_API_KEY or not KITE_ACCESS_TOKEN): missing.append("Zerodha API key/access token")
-        if qtys["ZERODHA"] and os.getenv("ZERODHA_STATIC_IP_CONFIRMED", "false").lower() != "true": missing.append("confirmed Zerodha-whitelisted static outbound IP")
-        if missing: raise CopyError("Live copy preflight blocked. Configure: " + ", ".join(missing) + ".")
+        # Each follower is preflighted inside _copy_one. A missing token,
+        # static-IP setting or contract mapping for one broker must not stop
+        # independent attempts for the other selected followers.
         if master.get("is_amo"):
             raise CopyError("AMO master orders are not supported in this release; no follower order submitted.")
-        n = datetime.now(IST)
-        if n.weekday() >= 5 or not (n.replace(hour=9,minute=15,second=0,microsecond=0) <= n <= n.replace(hour=15,minute=30,second=0,microsecond=0)):
-            raise CopyError("Live copy execution is restricted to regular NSE market hours (weekdays 09:15–15:30 IST).")
-        lot_sizes = []
-        if any(qtys[k] for k in ("UPSTOX", "UPSTOX2")): lot_sizes.append(_resolve_upstox_lot_size(master))
-        if qtys["ZERODHA"]: lot_sizes.append(int(_resolve_zerodha_contract(master["raw"]).get("lot_size") or 0))
-        if not lot_sizes or any(x <= 0 for x in lot_sizes) or len(set(lot_sizes)) != 1:
-            raise CopyError("Follower broker contract lot-size metadata is missing or inconsistent; no order submitted.")
-        lot_size = lot_sizes[0]
-        if any(q and q % lot_size for q in qtys.values()): raise CopyError(f"Follower quantities must be multiples of the current NIFTY lot size ({lot_size}).")
-        if MAX_COPY_LOTS > 0 and max(qtys.values()) > lot_size * MAX_COPY_LOTS:
-            raise CopyError(f"Follower quantity exceeds COPY_MAX_LOTS={MAX_COPY_LOTS} (current lot size {lot_size}). Increase the cap only after testing.")
     results=[]; errors=[]
     for broker in ("UPSTOX", "UPSTOX2", "ZERODHA"):
         qty = qtys[broker]

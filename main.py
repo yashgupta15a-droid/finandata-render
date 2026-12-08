@@ -904,7 +904,6 @@ def orders_report():
 def create_iron_preview(chat):
     risk_engine.assert_trade_allowed(DB_PATH)
     if trading_killed(): raise RuntimeError("Trading kill switch is ON. Use /unkill after reviewing risk controls.")
-    if not market_open_now(): raise RuntimeError("New trade previews are available only during NIFTY market hours (weekdays 09:15–15:30 IST).")
     if not trading.LIVE_ENABLED or trading.MODE != "live":
         raise RuntimeError("Live trading is not enabled in Render. Configure the trading environment variables only after reviewing the deployment guide.")
     if not AUTHORIZED_CHAT_IDS:
@@ -931,7 +930,6 @@ def create_iron_preview(chat):
 def confirm_iron_preview(chat, preview_id):
     risk_engine.assert_trade_allowed(DB_PATH)
     if trading_killed(): raise RuntimeError("Trading kill switch is ON. No orders submitted.")
-    if not market_open_now(): raise RuntimeError("Live order confirmation is allowed only during NIFTY market hours (weekdays 09:15–15:30 IST). No orders submitted.")
     if not preview_id: raise RuntimeError("Usage: /confirm PREVIEW_ID")
     with db() as c:
         row=c.execute("SELECT * FROM pending_trades WHERE preview_id=?",(preview_id.upper(),)).fetchone()
