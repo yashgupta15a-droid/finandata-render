@@ -732,3 +732,7 @@ Market Intelligence now sorts by published timestamp (falling back to collection
 
 
 The `Greeks / 1 Lot` columns display the raw option-analysis/Upstox Greek values in their native units. They are not multiplied by the exchange lot size and are not divided by the position's lot count. The separate `Position Greeks` columns remain signed, quantity-adjusted exposures.
+
+### Open-position expiry payoff selector and chart
+
+The Positions & P&L page loads `/api/positions/payoff` into a grouped selector for the all-account portfolio, each account/expiry combination, and each individual open option position. The selector renderer is defined once (avoid duplicate same-name browser functions, which silently override one another). The payoff chart uses the underlying price as its x-coordinate, interpolates breakeven crossings, marks each breakeven with a vertical guide and label, and distinguishes positive/negative P&L zones around the zero-P&L line. Estimates remain expiry-only and exclude charges, slippage and exercise costs.
