@@ -624,12 +624,15 @@ def strategy_preview(body: dict, _: str = Depends(_auth)):
         raise HTTPException(status_code=400, detail="Select one or more valid target accounts.")
     try:
         lots = int(body.get("lots") or 1)
-        candidate = option_desk._delta_candidate(
-            symbol, expiry, lots,
-            delta_min=body.get("delta_min", 0.10),
-            delta_max=body.get("delta_max", 0.25),
-            allow_naked=bool(body.get("allow_naked", False)),
-        )
+        structure = str(body.get("structure") or "").upper()
+        candidate_args = {
+            "delta_min": body.get("delta_min", 0.10),
+            "delta_max": body.get("delta_max", 0.25),
+            "allow_naked": bool(body.get("allow_naked", False)),
+        }
+        if structure == "SINGLE_LEG":
+            candidate_args["leg_side"] = str(body.get("leg_side") or "").upper()
+        candidate = option_desk._delta_candidate(symbol, expiry, lots, **candidate_args)
         curve = _payoff_curve(candidate["legs"], candidate["spot"])
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

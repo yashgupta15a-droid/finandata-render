@@ -330,7 +330,7 @@ def _lot_and_meta(contracts, expiry, strike, opt_type):
     return int(row["lot_size"]), row
 
 
-def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, allow_naked=False):
+def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, allow_naked=False, leg_side=None):
     sym, _, contracts, rows = _chain(symbol, expiry)
     if lots < 1 or lots > MAX_LOTS:
         raise DeskError(f"Strategy size must be between 1 and configured MANUAL_TRADE_MAX_LOTS={MAX_LOTS} lots.")
@@ -364,6 +364,26 @@ def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, all
                 dest.append(opt)
     if not calls or not puts:
         raise DeskError(f"No sufficiently liquid OTM CE/PE pair found in {delta_min:.2f}–{delta_max:.2f} absolute delta band. No strategy suggested.")
+    if leg_side:
+        leg_side = str(leg_side).upper()
+        if leg_side not in ("CE", "PE"):
+            raise DeskError("Single-leg side must be CE or PE.")
+        pool = calls if leg_side == "CE" else puts
+        if not pool:
+            raise DeskError(f"No sufficiently liquid OTM {leg_side} found in {delta_min:.2f}–{delta_max:.2f} absolute delta band. No strategy suggested.")
+        selected = min(pool, key=lambda x: abs(abs(x["delta"]) - target_delta))
+        lot = selected["lot_size"]
+        credit = selected["bid"]
+        if credit <= 0:
+            raise DeskError("Estimated single-leg credit is not positive after bid/ask.")
+        leg = {**selected, "action": "SELL", "price": round(selected["bid"], 2),
+               "role": f"short {'call' if leg_side == 'CE' else 'put'}"}
+        leg["quantity"] = lot * lots
+        return {"symbol": sym, "expiry": expiry, "spot": spot, "lots": lots, "lot_size": lot,
+                "strategy": f"SINGLE_LEG_SHORT_{leg_side}", "credit_points": credit,
+                "max_profit": credit * lot * lots, "max_loss": None,
+                "net_delta": -selected["delta"] * lot * lots,
+                "delta_min": delta_min, "delta_max": delta_max, "legs": [leg]}
     ce = min(calls, key=lambda x: abs(abs(x["delta"]) - target_delta))
     pe = min(puts, key=lambda x: abs(abs(x["delta"]) - target_delta))
     if ce["lot_size"] != pe["lot_size"]: raise DeskError("Call and put lot sizes differ; strategy preview blocked.")

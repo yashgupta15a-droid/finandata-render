@@ -681,7 +681,7 @@ The chart and live quote require active Upstox market-data access for the config
 
 ## Strategy Lab payoff analysis (read-only)
 
-The web Strategy Lab supports NIFTY and BANKNIFTY candidate screening with editable minimum/maximum absolute option-delta limits, lots per account, expiry and explicit target-account selection. The default structure is a defined-risk Iron Condor. The optional **Allow naked sells** switch previews a naked short strangle; its maximum theoretical loss is shown as unlimited. Naked sells can require substantial margin and expose the account to very large losses.
+The web Strategy Lab supports NIFTY and BANKNIFTY candidate screening with editable minimum/maximum absolute option-delta limits, lots per account, expiry and explicit target-account selection. It supports a defined-risk Iron Condor, a naked short strangle, or a **single short leg** where the user selects PE (short put) or CE (short call). Single-leg and naked short-option previews show unlimited theoretical loss and can require substantial margin.
 
 The Strategy Lab calls `POST /api/strategy/preview`, which calculates candidate legs and an expiry payoff curve without creating a trade-preview record or calling any broker order endpoint. The strategy payoff chart scales the per-account lot size across the selected accounts and shows the combined selected-account payoff, with per-account and combined risk figures reported separately. The former `/api/delta/preview` route is retired. The Strategy Lab no longer offers protective-wing submission or short-leg continuation controls. The separate Order Desk and existing copy-trading workflow are unchanged.
 
