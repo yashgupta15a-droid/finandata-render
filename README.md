@@ -755,3 +755,7 @@ Endpoints:
 - Configure an actual starting-capital baseline in the Risk Manager page for the combined portfolio or an individual account. Finandata does not infer capital. Baseline drawdown uses recorded P&L since the selected baseline date; it is not peak-to-trough maximum drawdown, which requires a complete historical equity curve.
 - Zerodha's Kite day-position realised field may omit delivery-equity back-office P&L and charges. The dashboard therefore discloses this as partial and does not count it as complete net realised P&L. Upload/reconcile the daily Zerodha Console report through the existing daily P&L workflow to complete that coverage.
 - Capital baselines are saved through the authenticated, request-guarded `POST /api/risk/capital` endpoint. This is a configuration action only; it does not submit broker orders or alter copy-trading settings.
+
+### Interactive Strategy Lab payoff chart
+
+The Strategy Lab expiry-payoff chart supports pointer/touch inspection and an underlying-price scenario slider. The chart labels the zero-P&L line, interpolated breakeven levels, and the current underlying spot separately. The scenario marker and displayed expiry P&L update as the slider moves; this is an indicative expiry-only estimate based on the generated payoff curve and does not place orders or model early exits, fees, slippage, or changing volatility.
