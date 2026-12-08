@@ -92,42 +92,112 @@ def _rows(data, keys):
 
 
 def _goldm_option_contracts():
-    """Resolve live GOLDM futures and their option contracts from Upstox metadata.
+    """Resolve live GOLDM futures and option contracts from Upstox metadata.
 
-    MCX is not supported by Upstox's v2 put/call option-chain endpoint, so the
-    chain is assembled from option-contract metadata plus full market quotes.
-    No instrument keys or lot sizes are hard-coded.
+    Search is deliberately tolerant of differences in the instrument-search
+    response across MCX contracts. It still validates the exchange/segment,
+    GOLDM identity, and futures instrument type before using any key.
     """
-    today=datetime.now(IST).date()
-    if _GOLDM_CONTRACT_CACHE["day"] == today and _GOLDM_CONTRACT_CACHE["contracts"] is not None:
+    today = datetime.now(IST).date()
+    if (_GOLDM_CONTRACT_CACHE["day"] == today
+            and _GOLDM_CONTRACT_CACHE["contracts"] is not None):
         return _GOLDM_CONTRACT_CACHE["futures"], _GOLDM_CONTRACT_CACHE["contracts"]
-    search = _up_get("/v2/instruments/search", {
-        "query": "GOLDM", "exchanges": "MCX", "segments": "FO",
-        "instrument_types": "FUT", "records": 30, "page_number": 1,
-    })
-    futures = _rows(search, ("data", "instruments", "results"))
-    futures = [x for x in futures if str(x.get("exchange") or "").upper() == "MCX"
-               and str(x.get("instrument_type") or "").upper() == "FUT"
-               and "GOLDM" in (str(x.get("underlying_symbol") or "") + " " +
-                                str(x.get("trading_symbol") or "") + " " +
-                                str(x.get("name") or "")).upper()]
+
+    searches = (
+        {"query": "GOLDM", "exchanges": "MCX", "segments": "FO",
+         "instrument_types": "FUT", "records": 30, "page_number": 1},
+        # Fallback: let the API return all GOLDM rows and classify them locally.
+        {"query": "GOLDM", "exchanges": "MCX",
+         "records": 30, "page_number": 1},
+        # Some instrument masters index the commodity by its display name.
+        {"query": "GOLD MINI", "exchanges": "MCX",
+         "records": 30, "page_number": 1},
+    )
+
+    found = {}
+    search_errors = []
+    for params in searches:
+        try:
+            response = _up_get("/v2/instruments/search", params)
+            rows = _rows(response, ("data", "instruments", "results"))
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = row.get("instrument_key")
+                if key:
+                    found[str(key)] = row
+        except Exception as exc:
+            search_errors.append(f"{params.get('query')}: {exc}")
+
+    def is_goldm_future(row):
+        exchange = str(row.get("exchange") or "").upper()
+        segment = str(row.get("segment") or "").upper()
+        instrument_type = str(row.get("instrument_type") or "").upper()
+        identity = " ".join(str(row.get(k) or "") for k in (
+            "underlying_symbol", "trading_symbol", "name", "short_name"
+        )).upper()
+        # Upstox's MCX instruments use MCX_FO and FUT. Keep FUTCOM as a
+        # compatibility value for commodity-master variants.
+        is_mcx = exchange == "MCX" or segment == "MCX_FO"
+        is_future = instrument_type in ("FUT", "FUTCOM")
+        is_goldm = ("GOLDM" in identity or "GOLD MINI" in identity)
+        return is_mcx and is_future and is_goldm and bool(row.get("instrument_key"))
+
+    futures = [row for row in found.values() if is_goldm_future(row)]
     if not futures:
-        raise DeskError("Upstox instrument search did not return a GOLDM MCX futures contract. Confirm MCX segment access and API permissions.")
-    contracts=[]
+        samples = [
+            {
+                "exchange": row.get("exchange"),
+                "segment": row.get("segment"),
+                "instrument_type": row.get("instrument_type"),
+                "trading_symbol": row.get("trading_symbol"),
+                "underlying_symbol": row.get("underlying_symbol"),
+                "instrument_key": row.get("instrument_key"),
+            }
+            for row in list(found.values())[:5]
+        ]
+        detail = f" Search errors: {'; '.join(search_errors)}." if search_errors else ""
+        detail += f" Returned instrument samples: {json.dumps(samples, default=str)}"
+        raise DeskError(
+            "Upstox instrument search returned no matching GOLDM MCX futures "
+            "contract after both filtered and unfiltered searches." + detail
+        )
+
+    contracts = []
+    contract_errors = []
     for future in futures:
         future_key = future.get("instrument_key")
-        if not future_key:
-            continue
         try:
             data = _up_get("/v2/option/contract", {"instrument_key": future_key})
-            contracts.extend(_rows(data, ("contracts", "data", "option_contracts")))
-        except Exception:
-            continue
-    by_key={str(x.get("instrument_key")):x for x in contracts if x.get("instrument_key")}
-    contracts=list(by_key.values())
-    contracts=[x for x in contracts if "GOLDM" in str(x.get("underlying_symbol") or x.get("name") or "GOLDM").upper()]
+            contracts.extend(_rows(data, ("data", "contracts", "option_contracts")))
+        except Exception as exc:
+            contract_errors.append(f"{future_key}: {exc}")
+
+    by_key = {
+        str(row.get("instrument_key")): row
+        for row in contracts
+        if isinstance(row, dict) and row.get("instrument_key")
+    }
+    contracts = list(by_key.values())
+    contracts = [
+        row for row in contracts
+        if "GOLDM" in str(
+            row.get("underlying_symbol") or row.get("name")
+            or row.get("trading_symbol") or ""
+        ).upper()
+        or "GOLD MINI" in str(
+            row.get("underlying_symbol") or row.get("name")
+            or row.get("trading_symbol") or ""
+        ).upper()
+    ]
     if not contracts:
-        raise DeskError("Upstox returned no GOLDM option contracts for the available MCX futures. Check MCX options activation and instrument permissions.")
+        detail = f" Contract API errors: {'; '.join(contract_errors)}." if contract_errors else ""
+        raise DeskError(
+            "Upstox found GOLDM futures, but returned no GOLDM option contracts. "
+            "Check MCX options availability for these futures and the account's API access."
+            + detail
+        )
+
     _GOLDM_CONTRACT_CACHE.update(day=today, futures=futures, contracts=contracts)
     return futures, contracts
 
