@@ -51,12 +51,28 @@ def _lookup_greeks(row, lookup):
     if direct and all(direct.get(g) is not None for g in GREEK_KEYS):
         return direct
     keys = [row.get("instrument_key"), row.get("instrument_token"),
-            row.get("tradingsymbol"), row.get("trading_symbol"), row.get("symbol")]
+            row.get("tradingsymbol"), row.get("trading_symbol"), row.get("symbol"),
+            row.get("_nifty_contract_identity")]
+    if not row.get("_nifty_contract_identity"):
+        try:
+            identity = None
+            import copy_trading
+            for field in ("trading_symbol", "tradingsymbol", "symbol"):
+                identity = copy_trading._nifty_contract_identity(row.get(field))
+                if identity:
+                    break
+            if identity:
+                keys.append(identity)
+        except Exception:
+            pass
     for key in keys:
-        if key is not None and str(key) in lookup:
-            found = lookup[str(key)]
-            if isinstance(found, dict):
-                return {g: _number(found.get(g)) for g in GREEK_KEYS}
+        if key is None:
+            continue
+        found = lookup.get(key)
+        if found is None:
+            found = lookup.get(str(key))
+        if isinstance(found, dict):
+            return {g: _number(found.get(g)) for g in GREEK_KEYS}
     return direct
 
 

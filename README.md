@@ -686,3 +686,28 @@ The web Strategy Lab supports NIFTY and BANKNIFTY candidate screening with edita
 The Strategy Lab calls `POST /api/strategy/preview`, which calculates candidate legs and an expiry payoff curve without creating a trade-preview record or calling any broker order endpoint. The strategy payoff chart scales the per-account lot size across the selected accounts and shows the combined selected-account payoff, with per-account and combined risk figures reported separately. The former `/api/delta/preview` route is retired. The Strategy Lab no longer offers protective-wing submission or short-leg continuation controls. The separate Order Desk and existing copy-trading workflow are unchanged.
 
 The Positions page includes `GET /api/positions/payoff`, which groups identifiable open NIFTY/BANKNIFTY option positions by underlying and expiry and estimates expiry P&L from net quantity and average entry price. Positions whose option symbol/expiry cannot be parsed, plus non-option instruments, are listed as unmatched or excluded. The curve is an expiry intrinsic-value estimate before charges, slippage, exercise costs and early exits; it is not a live mark-to-market forecast. Reported in-chart extrema are only extrema across the displayed price range, not guaranteed maximum profit/loss.
+
+### Open option payoff and portfolio Greeks symbol compatibility
+
+The Positions expiry-payoff parser now recognizes compact NSE option symbols such as
+`NIFTY26D1524500PE` (15-Dec-2026, 24500 PE), in addition to spaced and ISO-date
+formats. This allows current Zerodha-style compact symbols to be grouped into the
+correct NIFTY expiry payoff chart. The NIFTY Greeks lookup also derives the exact
+expiry/strike/side identity from compact symbols and requests that expiry's Upstox
+option chain, allowing cross-broker symbol formats to match on contract identity.
+When an account is unavailable, known Greek subtotals remain visible but are marked
+partial; unavailable accounts and symbols missing Greek data are identified. Such
+partial subtotals must not be interpreted as complete portfolio Greeks.
+
+
+## Per-account funds, cash and margin dashboard
+
+The Positions & P&L page includes a read-only **Funds, margin & cash by account** panel for MASTER, UPSTOX, UPSTOX2 and ZERODHA. It shows broker-reported margin available, margin used and cash available separately, with pledged collateral where the broker exposes it.
+
+- Upstox accounts use `GET /v3/user/get-funds-and-margin` (unified cash and pledged-margin availability).
+- Zerodha uses Kite Connect `GET /user/margins`, aggregating enabled equity and commodity segments and retaining the segment-level figures in the API response.
+- Existing account tokens are reused: `MASTER_UPSTOX_ACCESS_TOKEN` (or `UPSTOX_ACCESS_TOKEN` fallback), `FOLLOWER_UPSTOX_ACCESS_TOKEN`, `FOLLOWER2_UPSTOX_ACCESS_TOKEN`, and `ZERODHA_API_KEY` + `ZERODHA_ACCESS_TOKEN`. No new credentials are required if these are already configured.
+- Each account reports independently. An unavailable token or broker API error is shown on that account only; missing values are never substituted with zero.
+- Values are broker-reported snapshots and may change during the session. Upstox documents the funds service maintenance window as 00:00–05:30 IST.
+
+The endpoint is `GET /api/margins`. It is read-only and does not submit, modify or cancel orders.

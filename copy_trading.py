@@ -873,6 +873,30 @@ def _greek_value(option_payload):
     return out if any(v is not None for v in out.values()) else None
 
 
+def _nifty_contract_identity(value):
+    """Canonical NIFTY option identity across Zerodha compact and Upstox spaced symbols."""
+    text = str(value or "").upper().replace("_", " ").strip()
+    compact = re.match(r"^NIFTY(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", text.replace(" ", ""))
+    if compact:
+        code = compact.group(2)
+        month = int(code) if code.isdigit() else {"O": 10, "N": 11, "D": 12}[code]
+        try:
+            expiry = date(2000 + int(compact.group(1)), month, int(compact.group(3))).isoformat()
+        except ValueError:
+            return None
+        return ("NIFTY", expiry, float(compact.group(4)), compact.group(5))
+    spaced = re.search(r"NIFTY\s*(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(20\d{2}|\d{2})?\s*(\d{4,6})\s*(CE|PE)$", text)
+    if spaced:
+        day, mon, yr, strike, side = spaced.groups()
+        year = (2000 + int(yr) if len(yr) == 2 else int(yr)) if yr else datetime.now(IST).year
+        try:
+            expiry = date(year, datetime.strptime(mon, "%b").month, int(day)).isoformat()
+        except ValueError:
+            return None
+        return ("NIFTY", expiry, float(strike), side)
+    return None
+
+
 def _nifty_option_greek_lookup(position_rows):
     """Use Upstox NIFTY option-chain Greeks to annotate positions across brokers.
 
@@ -894,6 +918,12 @@ def _nifty_option_greek_lookup(position_rows):
         expiry = row.get("expiry") or row.get("expiry_date")
         if expiry:
             expiries.add(str(expiry)[:10])
+        for field in ("trading_symbol", "tradingsymbol", "symbol"):
+            identity = _nifty_contract_identity(row.get(field))
+            if identity:
+                expiries.add(identity[1])
+                row["_nifty_contract_identity"] = identity
+                break
 
     if not MASTER_TOKEN:
         return lookup
@@ -933,6 +963,15 @@ def _nifty_option_greek_lookup(position_rows):
                 greeks = _greek_value(option)
                 if not greeks:
                     continue
+                side = "CE" if side_key in ("call_options", "CE") else "PE"
+                strike = chain_row.get("strike_price") or chain_row.get("strike")
+                chain_expiry = chain_row.get("expiry") or chain_row.get("expiry_date") or expiry
+                try:
+                    if strike is not None and chain_expiry:
+                        canonical_expiry = datetime.strptime(str(chain_expiry)[:10], "%Y-%m-%d").date().isoformat()
+                        lookup[("NIFTY", canonical_expiry, float(strike), side)] = greeks
+                except (TypeError, ValueError):
+                    pass
                 market = option.get("market_data") if isinstance(option.get("market_data"), dict) else {}
                 aliases = set()
                 for field in ("instrument_key", "trading_symbol", "tradingsymbol", "symbol"):
@@ -1013,11 +1052,13 @@ def positions_snapshot(account="ALL"):
         analyses[acc["key"]] = portfolio_analytics.analyse_positions(acc["rows"], lookup)
     combined_rows = all_rows
     combined = portfolio_analytics.analyse_positions(combined_rows, lookup)
-    # A failed/unconfigured requested account makes the combined total incomplete.
-    if not all(a["status"] == "OK" for a in accounts):
+    # Preserve known Greek subtotals when an account is unavailable, but never
+    # label the portfolio total complete. This is a partial estimate, not a
+    # four-account consolidated figure.
+    unavailable = [a.get("key") for a in accounts if a.get("status") != "OK"]
+    if unavailable:
         combined["greeks_complete"] = False
-        combined["greeks"] = {g: None for g in ("delta", "gamma", "vega", "theta")}
-        combined["greek_complete_by_key"] = {g: False for g in ("delta", "gamma", "vega", "theta")}
+        combined["unavailable_accounts"] = unavailable
     return {"selector": selector, "accounts": accounts, "analyses": analyses,
             "combined": combined, "updated_at": datetime.now(IST).isoformat()}
 

@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -381,16 +381,30 @@ def _parse_option_position(position):
     side_match = re.search(r"(CE|PE)$", name)
     strike_match = re.search(r"(\d{4,6}(?:\.\d+)?)\s*(?:CE|PE)$", name)
     expiry_match = re.search(r"(\d{4}-\d{2}-\d{2}|\d{1,2}\s*[A-Z]{3}\s*\d{2,4}|\d{1,2}[A-Z]{3}\d{2,4})", name)
-    if not (underlying and side_match and strike_match and expiry_match):
-        return None
-    raw_expiry = re.sub(r"\s+", "", expiry_match.group(1))
-    try:
-        if "-" in raw_expiry:
-            expiry = datetime.strptime(raw_expiry, "%Y-%m-%d").date().isoformat()
-        else:
-            expiry = datetime.strptime(raw_expiry, "%d%b%y" if len(raw_expiry) <= 7 else "%d%b%Y").date().isoformat()
-    except ValueError:
-        return None
+    expiry = None
+    # NSE compact monthly symbol, e.g. NIFTY26D1524500PE:
+    # YY + month code (1-9, O=Oct, N=Nov, D=Dec) + DD + strike + CE/PE.
+    compact = re.match(r"^(NIFTY|BANKNIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", name.replace(" ", ""))
+    if compact:
+        month_code = compact.group(3)
+        month = int(month_code) if month_code.isdigit() else {"O": 10, "N": 11, "D": 12}[month_code]
+        try:
+            expiry = date(2000 + int(compact.group(2)), month, int(compact.group(4))).isoformat()
+        except ValueError:
+            return None
+        strike_value = float(compact.group(5))
+    else:
+        if not (underlying and side_match and strike_match and expiry_match):
+            return None
+        raw_expiry = re.sub(r"\s+", "", expiry_match.group(1))
+        try:
+            if "-" in raw_expiry:
+                expiry = datetime.strptime(raw_expiry, "%Y-%m-%d").date().isoformat()
+            else:
+                expiry = datetime.strptime(raw_expiry, "%d%b%y" if len(raw_expiry) <= 7 else "%d%b%Y").date().isoformat()
+        except ValueError:
+            return None
+        strike_value = float(strike_match.group(1))
     try:
         qty = float(position.get("quantity", position.get("net_quantity", 0)) or 0)
         avg_raw = position.get("average_price")
@@ -401,8 +415,8 @@ def _parse_option_position(position):
         return None
     if qty == 0 or avg <= 0:
         return None
-    return {"underlying": underlying, "expiry": expiry, "strike": float(strike_match.group(1)),
-            "type": side_match.group(1), "quantity": qty, "average_price": avg}
+    return {"underlying": underlying, "expiry": expiry, "strike": strike_value,
+            "type": compact.group(6) if compact else side_match.group(1), "quantity": qty, "average_price": avg}
 
 
 @app.post("/api/strategy/preview")
@@ -514,7 +528,103 @@ def positions(_: str = Depends(_auth)):
             "combined_open_pnl": combined_open if all_accounts_ok and len(accounts) == 4 else None,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
             "realised": realised,
-            "combined_greeks": combined.get("greeks"), "greeks_complete": combined.get("greeks_complete", False)}
+            "combined_greeks": combined.get("greeks"), "greeks_complete": combined.get("greeks_complete", False),
+            "combined_greeks_missing": combined.get("missing_greeks", []),
+            "greeks_unavailable_accounts": combined.get("unavailable_accounts", [])}
+
+
+def _as_float(value):
+    try:
+        return float(value) if value is not None and value != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _upstox_margin_account(token, key):
+    # V3 returns unified cash + pledged-collateral availability for all segments.
+    data = copy_trading._upstox_request(
+        "GET", "/v3/user/get-funds-and-margin", token,
+        broker_label=f"UPSTOX_{key}")
+    data = data if isinstance(data, dict) else {}
+    available = data.get("available_to_trade") or {}
+    cash = available.get("cash_available_to_trade") or {}
+    pledge = available.get("pledge_available_to_trade") or {}
+    cash_used = cash.get("margin_used") or {}
+    pledge_used = pledge.get("margin_used") or {}
+    used_parts = [_as_float(cash_used.get("total")), _as_float(pledge_used.get("total"))]
+    used = sum(x for x in used_parts if x is not None) if any(x is not None for x in used_parts) else None
+    return {
+        "margin_available": _as_float(available.get("total")),
+        "cash_available": _as_float(cash.get("total")),
+        "margin_used": used,
+        "pledge_available": _as_float(pledge.get("total")),
+        "cash_margin_used": _as_float(cash_used.get("total")),
+        "pledge_margin_used": _as_float(pledge_used.get("total")),
+        "unsettled_profit_today": _as_float(((data.get("unavailable_to_trade") or {}).get("cash_unavailable_to_trade") or {}).get("unsettled_profit", {}).get("todays_profit")),
+        "source": "Upstox Funds & Margin V3",
+    }
+
+
+def _zerodha_margin_account():
+    data = copy_trading._kite_request("GET", "/user/margins")
+    data = data if isinstance(data, dict) else {}
+    segments = [v for v in (data.get("equity"), data.get("commodity")) if isinstance(v, dict) and v.get("enabled", True)]
+    if not segments:
+        raise RuntimeError("Zerodha returned no enabled margin segments.")
+    def sum_segment(path):
+        values = []
+        for segment in segments:
+            value = segment
+            for part in path.split("."):
+                value = value.get(part) if isinstance(value, dict) else None
+            number = _as_float(value)
+            if number is not None:
+                values.append(number)
+        return sum(values) if values else None
+    return {
+        "margin_available": sum_segment("net"),
+        "cash_available": sum_segment("available.cash"),
+        "margin_used": sum_segment("utilised.debits"),
+        "pledge_available": sum_segment("available.collateral"),
+        "cash_margin_used": None,
+        "pledge_margin_used": None,
+        "source": "Kite Connect User Margins",
+        "segments": {name: {"margin_available": _as_float(row.get("net")),
+                            "cash_available": _as_float((row.get("available") or {}).get("cash")),
+                            "margin_used": _as_float((row.get("utilised") or {}).get("debits"))}
+                     for name, row in ((k, data.get(k)) for k in ("equity", "commodity")) if isinstance(row, dict)},
+    }
+
+
+@app.get("/api/margins")
+def account_margins(_: str = Depends(_auth)):
+    specs = [
+        ("MASTER", os.getenv("MASTER_UPSTOX_LABEL", "Rakesh — Upstox Master"), copy_trading.MASTER_TOKEN, "UPSTOX"),
+        ("UPSTOX", os.getenv("FOLLOWER_UPSTOX_LABEL", "Yash — Upstox Follower 1"), copy_trading.UPSTOX_FOLLOWER_TOKEN, "UPSTOX"),
+        ("UPSTOX2", os.getenv("FOLLOWER2_UPSTOX_LABEL", "Upstox Follower 2"), copy_trading.UPSTOX_FOLLOWER2_TOKEN, "UPSTOX"),
+        ("ZERODHA", os.getenv("ZERODHA_ACCOUNT_LABEL", "Manisha — Zerodha"), None, "ZERODHA"),
+    ]
+    accounts = []
+    for key, label, token, broker in specs:
+        row = {"key": key, "label": label, "broker": broker, "status": "ERROR",
+               "margin_available": None, "cash_available": None, "margin_used": None}
+        try:
+            if broker == "UPSTOX":
+                if not token:
+                    raise RuntimeError("Account access token is not configured.")
+                row.update(_upstox_margin_account(token, key))
+            else:
+                if not (copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN):
+                    raise RuntimeError("Zerodha API key/access token is not configured.")
+                row.update(_zerodha_margin_account())
+            row["status"] = "OK" if all(row.get(k) is not None for k in ("margin_available", "cash_available", "margin_used")) else "PARTIAL"
+            if row["status"] != "OK":
+                row["error"] = "Broker returned incomplete funds or margin fields; unavailable values are not estimated."
+        except Exception as exc:
+            row["error"] = str(exc)[:500]
+        accounts.append(row)
+    return {"accounts": accounts, "updated_at": datetime.now(IST).isoformat(),
+            "note": "Live broker-reported balances. Cash available and total margin available are distinct; pledged collateral may contribute to total margin. Values are read-only and can change during market hours."}
 
 
 @app.get("/api/orders")
