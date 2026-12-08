@@ -29,6 +29,7 @@ KITE_API = "https://api.kite.trade"
 ACCOUNT_LABELS = {
     "53CXHB": os.getenv("PERF_UPSTOX_MASTER_LABEL", "Rakesh Gupta"),
     "743256": os.getenv("PERF_UPSTOX_FOLLOWER_LABEL", "Yash Gupta"),
+    os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2")): os.getenv("FOLLOWER2_UPSTOX_LABEL", os.getenv("PERF_UPSTOX2_LABEL", "Upstox Follower 2")),
     "ES1839": os.getenv("PERF_ZERODHA_LABEL", "Manisha Gupta"),
 }
 
@@ -359,10 +360,11 @@ def sync_daily_realised_pnl(db_path: str, trade_day: str | None = None):
     """
     trade_day = trade_day or datetime.now(IST).date().isoformat()
     datetime.strptime(trade_day, "%Y-%m-%d")
-    from copy_trading import MASTER_TOKEN, UPSTOX_FOLLOWER_TOKEN, KITE_API_KEY, KITE_ACCESS_TOKEN
+    from copy_trading import MASTER_TOKEN, UPSTOX_FOLLOWER_TOKEN, UPSTOX_FOLLOWER2_TOKEN, KITE_API_KEY, KITE_ACCESS_TOKEN
     accounts = [
         ("53CXHB", ACCOUNT_LABELS["53CXHB"], "UPSTOX", MASTER_TOKEN),
         ("743256", ACCOUNT_LABELS["743256"], "UPSTOX", UPSTOX_FOLLOWER_TOKEN),
+        (os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2")), ACCOUNT_LABELS[os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2"))], "UPSTOX", UPSTOX_FOLLOWER2_TOKEN),
     ]
     outcomes = []
     for account_id, label, broker, token in accounts:

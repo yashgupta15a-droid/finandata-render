@@ -663,3 +663,17 @@ The manual web terminal includes GOLDM in the underlying selector. Its MCX chain
 - GOLDM live orders are restricted by the application to weekdays 09:00–23:30 IST. MCX holidays, seasonal exchange timings, broker permissions, available margin and broker-side validations still apply.
 - Upstox commodity order quantity is sent as number of lots; Zerodha quantity is sent in contract units after validating the broker's own MCX lot size.
 - Contract instrument keys, expiry, tick size and lot size are resolved dynamically; none are hard-coded.
+
+
+## Dashboard intelligence and consolidated P&L upgrade
+
+The web terminal now includes:
+- `/api/market`: authenticated NIFTY/BANK NIFTY 1/5/15-minute candles, Upstox LTP quote, EMA 20/50, RSI 14, session VWAP and previous-session pivot levels. If the live LTP endpoint is unavailable, the response labels the last candle close as the fallback rather than claiming it is a live quote.
+- `/api/performance`: captured daily realised net P&L by account and imported historical broker reports. The daily-capture total is not a lifetime figure unless the historical period has also been imported and reconciled.
+- `/api/risk`: fresh read-only risk snapshot and existing risk-limit evaluation. Displayed drawdown is relative to the configured capital baseline; peak-to-trough maximum drawdown requires a complete historical equity curve.
+- `/api/positions`: individual account open P&L, combined open P&L only when all four accounts return usable data, and realised P&L coverage notes.
+- `/api/news`: cached article-grounded summaries, sentiment, importance, market impact and publisher links. The latest headlines are still displayed if article extraction or summarisation is unavailable.
+
+The second Upstox follower is now included in the daily realised P&L sync. Configure `FOLLOWER2_UPSTOX_ACCOUNT_ID` to the stable account identifier used by your deployment (default `UPSTOX2`) and `FOLLOWER2_UPSTOX_LABEL` for its display label. Zerodha's current daily capture still has incomplete charge/delivery coverage, so the dashboard deliberately labels the four-account net realised total as partial until complete broker records are available.
+
+The chart and live quote require active Upstox market-data access for the configured NIFTY/BANK NIFTY instrument keys. Market polling is read-only and does not place or modify orders.

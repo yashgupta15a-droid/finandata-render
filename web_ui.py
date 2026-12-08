@@ -22,6 +22,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 import copy_trading
 import option_desk
 import risk_engine
+import performance
 
 IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = Path(__file__).resolve().parent
@@ -83,11 +84,30 @@ def index(_: str = Depends(_auth)):
     return FileResponse(STATIC_DIR / "index.html")
 
 
+def _ensure_news_summaries(limit=8):
+    """Populate cached article-grounded summaries for the newest headlines before rendering."""
+    try:
+        import main as news_service
+        with _db() as c:
+            rows = c.execute("SELECT * FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?",
+                             (max(1, min(int(limit), 20)),)).fetchall()
+        for row in rows:
+            if not row["summary"] or not row["sentiment_label"] or not row["market_impact"]:
+                try:
+                    news_service.summarise_news_row(row)
+                except Exception:
+                    # Keep the headline visible even when the publisher or AI summariser is unavailable.
+                    pass
+    except Exception:
+        pass
+
+
 @app.get("/api/overview")
 def overview(_: str = Depends(_auth)):
+    _ensure_news_summaries(5)
     with _db() as c:
         news_count = c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        latest = c.execute("SELECT published,title,source,sentiment_label,market_impact,link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT 5").fetchall()
+        latest = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT 5").fetchall()
         copy_orders = c.execute("SELECT copy_state,COUNT(*) n FROM copy_master_orders GROUP BY copy_state").fetchall()
         copy_maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
         risk = c.execute("SELECT ts,account_key,daily_realised,unrealised,total_daily,coverage FROM risk_snapshots ORDER BY id DESC LIMIT 4").fetchall()
@@ -107,6 +127,146 @@ def overview(_: str = Depends(_auth)):
         "copy_orders": [dict(x) for x in copy_orders], "copy_mappings": [dict(x) for x in copy_maps],
         "risk": [dict(x) for x in risk],
     }
+
+
+
+
+def _table_exists(c, name):
+    return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _realised_summary(c):
+    """Return cumulative broker-captured realised P&L without disguising partial coverage."""
+    if not _table_exists(c, "daily_pnl"):
+        return {"known_net": None, "complete": False, "accounts": [], "note": "Daily realised P&L table is not available."}
+    rows = c.execute("""SELECT account_id, account_name, broker,
+        SUM(CASE WHEN net_pnl IS NOT NULL THEN net_pnl ELSE 0 END) AS known_net,
+        COUNT(*) AS records,
+        SUM(CASE WHEN net_pnl IS NULL OR UPPER(coverage_status) NOT IN ('COMPLETE','OK','SUCCESS') THEN 1 ELSE 0 END) AS incomplete
+        FROM daily_pnl GROUP BY account_id, account_name, broker ORDER BY account_name""").fetchall()
+    accounts = [dict(r) for r in rows]
+    expected_ids = {
+        "53CXHB", "743256", os.getenv("FOLLOWER2_UPSTOX_ACCOUNT_ID", os.getenv("PERF_UPSTOX2_ACCOUNT_ID", "UPSTOX2")), "ES1839"
+    }
+    observed_ids = {str(a["account_id"]) for a in accounts}
+    missing_ids = sorted(expected_ids - observed_ids)
+    complete = (bool(accounts) and not missing_ids
+                and all(int(a["incomplete"] or 0) == 0 for a in accounts))
+    known = sum(float(a["known_net"] or 0) for a in accounts) if accounts else None
+    note = ("All four account IDs and all captured rows have complete net coverage. This total begins with the first saved daily sync; "
+            "it is not a lifetime total unless historical broker reports have also been imported."
+            if complete else
+            "Partial coverage: missing accounts " + (", ".join(missing_ids) if missing_ids else "none") +
+            "; some broker rows may lack charges or realised data. Known net values are shown separately and must not be treated as the full four-account total.")
+    return {"known_net": known, "complete": complete, "accounts": accounts,
+            "missing_account_ids": missing_ids, "note": note}
+
+
+@app.get("/api/performance")
+def performance_summary(_: str = Depends(_auth)):
+    with _db() as c:
+        realised = _realised_summary(c)
+        reports = []
+        if _table_exists(c, "pnl_reports"):
+            rows = c.execute("""SELECT account_id,account_name,broker,segment,period_start,period_end,
+                net_pnl,charges,source_file,imported_at FROM pnl_reports
+                ORDER BY period_end DESC, account_name LIMIT 30""").fetchall()
+            reports = [dict(r) for r in rows]
+    return {"realised": realised, "historical_reports": reports,
+            "updated_at": datetime.now(IST).isoformat()}
+
+
+@app.get("/api/market")
+def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
+    """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
+    symbol = symbol.upper().replace(" ", "")
+    if symbol not in ("NIFTY", "BANKNIFTY"):
+        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
+    if interval not in (1, 5, 15):
+        raise HTTPException(status_code=400, detail="Chart interval must be 1, 5 or 15 minutes.")
+    try:
+        import main as market_service
+        key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+        candles_raw = market_service.fetch_candles(key, interval)
+        candles_raw = list(reversed(candles_raw or []))
+        candles = []
+        for row in candles_raw[-180:]:
+            try:
+                candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+            except (IndexError, TypeError, ValueError):
+                continue
+        if not candles:
+            return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
+                    "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
+        closes = [x["close"] for x in candles]
+        highs = [x["high"] for x in candles]
+        lows = [x["low"] for x in candles]
+        volumes = [x["volume"] for x in candles]
+        def _ema(values, period):
+            if len(values) < period: return None
+            alpha = 2.0 / (period + 1)
+            value = sum(values[:period]) / period
+            for v in values[period:]: value = alpha * v + (1-alpha) * value
+            return value
+        def _rsi(values, period=14):
+            if len(values) <= period: return None
+            changes = [values[i]-values[i-1] for i in range(1,len(values))]
+            gains = [max(v,0) for v in changes[-period:]]
+            losses = [max(-v,0) for v in changes[-period:]]
+            avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
+            if avg_loss == 0: return 100.0 if avg_gain else 50.0
+            return 100 - 100/(1+avg_gain/avg_loss)
+        latest_session = str(candles[-1]["time"])[:10]
+        session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
+        vwap_den = sum(x["volume"] for x in session_candles)
+        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
+        ltp, quote_source, quote_error = None, "last candle close", None
+        try:
+            q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
+            qdata = q.get("data", q) if isinstance(q, dict) else {}
+            item = qdata.get(key) if isinstance(qdata, dict) else None
+            if item is None and isinstance(qdata, dict) and qdata:
+                item = next(iter(qdata.values()))
+            if isinstance(item, dict) and item.get("last_price") is not None:
+                ltp = float(item["last_price"]); quote_source = "Upstox LTP quote"
+        except Exception as exc:
+            quote_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        if ltp is None: ltp = closes[-1]
+        daily_levels = None
+        try:
+            daily = market_service.fetch_daily_candles(key, 10)
+            if len(daily) >= 2:
+                prev = daily[-2]
+                lv = market_service.pivot_levels(float(prev[2]), float(prev[3]), float(prev[4]))
+                daily_levels = {k: round(float(v),2) for k,v in lv.items()}
+        except Exception:
+            daily_levels = None
+        return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
+                "quote_error": quote_error, "interval": interval, "candles": candles,
+                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
+                               "rsi14": _rsi(closes), "vwap": vwap,
+                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
+                "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
+                "candle_time": candles[-1]["time"]}
+    except Exception as exc:
+        return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
+
+
+@app.get("/api/risk")
+def risk_summary(_: str = Depends(_auth)):
+    """Fresh read-only portfolio risk snapshot. Unknown broker coverage stays unknown."""
+    try:
+        import main as market_service
+        snap = market_service.risk_collect_snapshot()
+        evaluation = risk_engine.evaluate(DB_PATH, snap)
+        return {"snapshot": snap, "evaluation": evaluation,
+                "updated_at": datetime.now(IST).isoformat(),
+                "drawdown_note": "Drawdown is measured against the configured capital baseline. Peak-to-trough maximum drawdown requires a complete historical equity curve."}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Risk snapshot unavailable: {type(exc).__name__}: {str(exc)[:220]}")
+
 
 
 @app.get("/api/expiries")
@@ -134,22 +294,42 @@ def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
     accounts = []
+    all_accounts_ok = True
+    combined_open = 0.0
     for acc in snap.get("accounts", []):
         rows = []
+        account_pnl = 0.0
+        pnl_complete = acc.get("status") == "OK"
         for p in acc.get("rows", []):
+            pnl = copy_trading._position_pnl(p)
+            if pnl is None:
+                pnl_complete = False
+            else:
+                account_pnl += float(pnl)
             rows.append({
                 "symbol": p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token"),
                 "quantity": p.get("quantity", p.get("net_quantity")),
                 "average_price": p.get("average_price", p.get("buy_price")),
                 "ltp": p.get("last_price", p.get("ltp")),
-                "pnl": copy_trading._position_pnl(p),
+                "pnl": pnl,
                 "product": p.get("product"),
             })
+        if not pnl_complete:
+            all_accounts_ok = False
+        else:
+            combined_open += account_pnl
         accounts.append({"key": acc.get("key"), "label": acc.get("label"), "role": acc.get("role"),
                          "status": acc.get("status"), "error": acc.get("error"), "positions": rows,
+                         "open_pnl": account_pnl if pnl_complete else None,
+                         "pnl_complete": pnl_complete,
                          "greeks": snap.get("analyses", {}).get(acc.get("key"), {}).get("greeks")})
     combined = snap.get("combined", {})
+    with _db() as c:
+        realised = _realised_summary(c)
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
+            "combined_open_pnl": combined_open if all_accounts_ok and len(accounts) == 4 else None,
+            "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
+            "realised": realised,
             "combined_greeks": combined.get("greeks"), "greeks_complete": combined.get("greeks_complete", False)}
 
 
@@ -202,8 +382,9 @@ def paper_orders(limit: int = 100, _: str = Depends(_auth)):
 @app.get("/api/news")
 def news(limit: int = 30, _: str = Depends(_auth)):
     limit = max(1, min(int(limit), 100))
+    _ensure_news_summaries(min(limit, 12))
     with _db() as c:
-        rows = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?", (limit,)).fetchall()
+        rows = c.execute("SELECT published,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(published,collected_at) DESC LIMIT ?", (limit,)).fetchall()
         health = c.execute("SELECT source,status,checked_at,items_seen,error FROM news_source_health ORDER BY source").fetchall()
     return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health]}
 
