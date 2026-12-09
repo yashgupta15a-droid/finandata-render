@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 import threading
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1013,6 +1013,99 @@ def positions_payoff(_: str = Depends(_auth)):
     }
 
 
+@app.post("/api/positions/trade-preview", dependencies=[Depends(_auth), Depends(_write_guard)])
+def position_trade_preview(body: dict):
+    """Create a single-account, reduce-only preview for an existing option position."""
+    account = str(body.get("account") or "").upper().strip()
+    allowed_accounts = {"MASTER", "UPSTOX", "UPSTOX2", "ZERODHA"}
+    if account not in allowed_accounts:
+        raise HTTPException(status_code=400, detail="Choose a valid broker account.")
+    symbol = str(body.get("symbol") or "").strip()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="Position symbol is required.")
+    try:
+        lots = int(body.get("lots"))
+        if lots <= 0 or lots > option_desk.MAX_LOTS:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"Lots must be a whole number between 1 and {option_desk.MAX_LOTS}.")
+    order_type = str(body.get("order_type") or "LIMIT").upper().strip()
+    if order_type not in ("LIMIT", "MARKET"):
+        raise HTTPException(status_code=400, detail="Order type must be LIMIT or MARKET.")
+    limit_price = None
+    if order_type == "LIMIT":
+        try:
+            limit_price = float(body.get("limit_price"))
+            if not 0 < limit_price < 1_000_000:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Enter a valid positive limit price.")
+
+    # Re-read the broker position immediately before preview; never trust browser quantity.
+    snap = copy_trading.positions_snapshot("ALL")
+    account_snapshot = next((a for a in snap.get("accounts", []) if a.get("key") == account), None)
+    if not account_snapshot or account_snapshot.get("status") != "OK":
+        raise HTTPException(status_code=409, detail="Selected account positions are unavailable; no preview created.")
+    raw_position = next((p for p in account_snapshot.get("rows", [])
+                         if str(p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token") or "") == symbol), None)
+    if not raw_position:
+        raise HTTPException(status_code=409, detail="This position is no longer open in the selected account. Refresh positions.")
+    try:
+        net_qty = int(float(raw_position.get("quantity", raw_position.get("net_quantity", 0)) or 0))
+    except (TypeError, ValueError):
+        net_qty = 0
+    if net_qty == 0:
+        raise HTTPException(status_code=409, detail="Position quantity is zero. Refresh positions.")
+    parsed = _parse_option_position(raw_position)
+    if not parsed:
+        raise HTTPException(status_code=400, detail="Direct position trading currently supports identifiable NIFTY/BANKNIFTY option positions only.")
+    try:
+        sym, _, contracts, chain_rows = option_desk._chain(parsed["underlying"], parsed["expiry"])
+        lot_size, meta = option_desk._lot_and_meta(contracts, parsed["expiry"], parsed["strike"], parsed["type"])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not resolve the live contract: {exc}")
+    max_lots = abs(net_qty) // lot_size
+    if max_lots < 1 or lots > max_lots or abs(net_qty) % lot_size:
+        raise HTTPException(status_code=400, detail=f"Requested lots exceed the open position. Available whole lots: {max_lots}.")
+    matches = [r for r in chain_rows if abs(float(r.get("strike_price") or 0) - parsed["strike"]) < 0.001]
+    if len(matches) != 1:
+        raise HTTPException(status_code=409, detail="Contract is not uniquely available in the live option chain.")
+    quote = option_desk._opt(matches[0], parsed["type"])
+    if not quote.get("instrument_key"):
+        raise HTTPException(status_code=409, detail="Live contract instrument key is missing.")
+    action = "SELL" if net_qty > 0 else "BUY"  # reduce-only: close/reduce the existing net position
+    qty = lots * lot_size
+    quote_reference = float(quote["bid"] if action == "SELL" else quote["ask"])
+    if quote_reference <= 0:
+        raise HTTPException(status_code=409, detail="Executable bid/ask is unavailable; no preview created.")
+    price = float(limit_price) if order_type == "LIMIT" else 0.0
+    broker = "ZERODHA" if account == "ZERODHA" else "UPSTOX"
+    product = str(raw_position.get("product") or ("NRML" if broker == "ZERODHA" else copy_trading.PRODUCT_UPSTOX_DEFAULT))
+    payload = {
+        "symbol": sym, "expiry": parsed["expiry"], "strike": parsed["strike"], "option_type": parsed["type"],
+        "transaction_type": action, "quantity": qty, "upstox_quantity": qty,
+        "instrument_key": quote["instrument_key"], "tradingsymbol": meta.get("trading_symbol") or meta.get("tradingsymbol") or symbol,
+        "exchange": "NSE", "segment": "NSE_FO", "lot_size": lot_size,
+        "tick_size": float(meta.get("tick_size") or 0.05), "limit_price": price, "order_type": order_type,
+        "quote_reference_price": quote_reference, "bid": quote["bid"], "ask": quote["ask"], "ltp": quote["ltp"],
+        "targets": [account], "execution_mode": "live", "close_position": True,
+        "source_position_symbol": symbol, "source_position_quantity": net_qty,
+        "product_upstox": product if broker == "UPSTOX" else os.getenv("MANUAL_UPSTOX_PRODUCT", copy_trading.PRODUCT_UPSTOX_DEFAULT),
+        "product_zerodha": product if broker == "ZERODHA" else os.getenv("MANUAL_ZERODHA_PRODUCT", copy_trading.PRODUCT_KITE_DEFAULT),
+    }
+    pid = hashlib.sha256((WEB_CHAT_ID + datetime.now(IST).isoformat() + json.dumps(payload, sort_keys=True)).encode()).hexdigest()[:8].upper()
+    created = datetime.now(IST); expires = created + timedelta(seconds=option_desk.PREVIEW_SECONDS)
+    with _db() as conn:
+        conn.execute("INSERT INTO option_trade_previews(preview_id,chat_id,payload,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                     (pid, WEB_CHAT_ID, json.dumps(payload), "PREVIEW", created.isoformat(), expires.isoformat()))
+    price_text = f"LIMIT ₹{price:.2f}" if order_type == "LIMIT" else "MARKET (broker executes at available price)"
+    return {"preview_id": pid, "message": (f"REDUCE-ONLY POSITION ORDER PREVIEW {pid}\n{account} · {action} {symbol}\n"
+            f"Size: {lots} lot(s) × {lot_size} = {qty} units\nOrder: {order_type} · {price_text}\n"
+            f"Quote: bid ₹{quote['bid']:.2f} · ask ₹{quote['ask']:.2f} · LTP ₹{quote['ltp']:.2f}\n"
+            f"Open net quantity: {net_qty} · This order can only reduce the selected position.\n"
+            f"Preview expires: {expires.strftime('%H:%M:%S')} IST\nNo order has been placed. Explicit confirmation and all live broker/risk gates still apply.")}
+
+
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
@@ -1351,6 +1444,23 @@ def trade_confirm(body: dict):
     if not re.fullmatch(r"[A-F0-9]{8}", preview_id):
         raise HTTPException(status_code=400, detail="Invalid preview ID.")
     try:
+        # Position-tab orders are reduce-only. Reconcile the live position again at confirmation
+        # so a stale preview cannot accidentally reverse a position that has since changed.
+        with _db() as conn:
+            preview_row = conn.execute("SELECT payload FROM option_trade_previews WHERE preview_id=? AND chat_id=?", (preview_id, WEB_CHAT_ID)).fetchone()
+        if preview_row:
+            preview_payload = json.loads(preview_row["payload"])
+            if preview_payload.get("close_position"):
+                account = (preview_payload.get("targets") or [None])[0]
+                snap = copy_trading.positions_snapshot("ALL")
+                acc = next((a for a in snap.get("accounts", []) if a.get("key") == account), None)
+                current = next((p for p in (acc or {}).get("rows", [])
+                                if str(p.get("trading_symbol") or p.get("tradingsymbol") or p.get("instrument_key") or p.get("instrument_token") or "") == preview_payload.get("source_position_symbol")), None)
+                current_qty = float((current or {}).get("quantity", (current or {}).get("net_quantity", 0)) or 0)
+                original_qty = float(preview_payload.get("source_position_quantity") or 0)
+                order_qty = float(preview_payload.get("quantity") or 0)
+                if not current or current_qty == 0 or current_qty * original_qty <= 0 or abs(current_qty) < order_qty:
+                    raise RuntimeError("The open position changed after preview. Refresh Positions and create a new order preview; no order was submitted.")
         result = option_desk.confirm_web(DB_PATH, WEB_CHAT_ID, preview_id, kill_switch=_kill_switch_on())
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc))
