@@ -11,6 +11,7 @@ import secrets
 import gzip
 import time
 import urllib.request
+import urllib.parse
 import json
 import math
 import os
@@ -441,6 +442,92 @@ def performance_summary(_: str = Depends(_auth)):
     return {"realised": realised, "historical_reports": reports,
             "updated_at": datetime.now(IST).isoformat()}
 
+
+
+_GLOBAL_MACRO_CACHE = {"loaded_at": 0.0, "payload": None}
+_GLOBAL_MACRO_LOCK = threading.Lock()
+
+
+def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
+    """Fetch a read-only Yahoo Finance chart snapshot; values may be delayed."""
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol, safe="") + "?range=1d&interval=1m"
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Finandata/9.9", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    chart = payload.get("chart", {})
+    if chart.get("error"):
+        raise RuntimeError(str(chart["error"])[:160])
+    result = (chart.get("result") or [None])[0]
+    if not result:
+        raise RuntimeError("No market quote returned")
+    meta = result.get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    previous = meta.get("chartPreviousClose") or meta.get("previousClose")
+    if price is None:
+        quotes = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+        closes = [x for x in (quotes.get("close") or []) if isinstance(x, (int, float))]
+        price = closes[-1] if closes else None
+    if price is None:
+        raise RuntimeError("Latest price unavailable")
+    price = float(price) * scale
+    previous = float(previous) * scale if previous not in (None, 0) else None
+    change = price - previous if previous is not None else None
+    change_pct = (change / previous * 100.0) if previous else None
+    stamp = meta.get("regularMarketTime")
+    as_of = datetime.fromtimestamp(stamp, IST).isoformat() if stamp else datetime.now(IST).isoformat()
+    return {"last_price": price, "previous_close": previous, "change": change,
+            "change_pct": change_pct, "as_of": as_of, "source": "Yahoo Finance market quote",
+            "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
+
+
+def _fred_dgs10_latest():
+    """Fallback to the official daily FRED DGS10 series; never label it intraday."""
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
+    request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 macro-dashboard"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        rows = response.read().decode("utf-8-sig").strip().splitlines()
+    observations = []
+    for row in rows[1:]:
+        parts = row.split(",", 1)
+        if len(parts) == 2:
+            try:
+                observations.append((parts[0], float(parts[1])))
+            except ValueError:
+                continue
+    if not observations:
+        raise RuntimeError("No published DGS10 observation available")
+    day, value = observations[-1]
+    prior = observations[-2][1] if len(observations) > 1 else None
+    return {"last_price": value, "previous_close": prior,
+            "change": value-prior if prior is not None else None,
+            "change_pct": ((value-prior)/prior*100.0) if prior else None,
+            "as_of": day, "source": "FRED · Federal Reserve H.15 (DGS10)",
+            "frequency": "Official daily observation; not an intraday live quote", "symbol": "US 10-Year Treasury"}
+
+
+@app.get("/api/global-macro-quotes")
+def global_macro_quotes(_: str = Depends(_auth)):
+    """USD/INR and US 10Y market snapshots, with explicit source/frequency labels."""
+    now = time.time()
+    with _GLOBAL_MACRO_LOCK:
+        cached = _GLOBAL_MACRO_CACHE.get("payload")
+        if cached and now - _GLOBAL_MACRO_CACHE.get("loaded_at", 0) < 60:
+            return cached
+        result = {"updated_at": datetime.now(IST).isoformat(), "usd_inr": None, "us10y": None}
+        try:
+            result["usd_inr"] = _yahoo_chart_snapshot("USDINR=X", "USD/INR")
+        except Exception as exc:
+            result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}", "source": "Yahoo Finance", "frequency": "Unavailable"}
+        try:
+            result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury")
+        except Exception as exc:
+            try:
+                result["us10y"] = _fred_dgs10_latest()
+            except Exception as fallback_exc:
+                result["us10y"] = {"error": f"Market quote: {type(exc).__name__}; FRED fallback: {type(fallback_exc).__name__}",
+                                    "source": "Yahoo Finance / FRED", "frequency": "Unavailable"}
+        _GLOBAL_MACRO_CACHE.update({"loaded_at": now, "payload": result})
+        return result
 
 
 @app.get("/api/macro-quotes")
