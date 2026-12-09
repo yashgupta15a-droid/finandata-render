@@ -371,17 +371,35 @@ def sync_daily_realised_pnl(db_path: str, trade_day: str | None = None):
         if not token:
             outcomes.append(f"{label}: token missing")
             continue
-        for segment, api_segment in (("EQUITY", "EQ"), ("OPTIONS", "FO")):
-            try:
-                gross, charges, count = _upstox_daily_segment(token, trade_day, api_segment)
-                net = gross - charges
+        try:
+            # Upstox positions expose `realised` as the day's P&L from closed
+            # positions. The trade-wise P&L report can lag/omit intraday exits,
+            # so use this endpoint for the live daily card. Keep it explicitly
+            # gross/broker-reported because this endpoint does not provide a
+            # reconciled per-day charge total.
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            payload = _api_json("GET", UPSTOX_API + "/v2/portfolio/short-term-positions", headers)
+            position_rows = payload if isinstance(payload, list) else (payload.get("data", []) if isinstance(payload, dict) else [])
+            totals = {"OPTIONS": 0.0, "EQUITY": 0.0}
+            counts = {"OPTIONS": 0, "EQUITY": 0}
+            for row in position_rows:
+                if not isinstance(row, dict):
+                    continue
+                exchange = str(row.get("exchange") or "").upper()
+                symbol = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
+                segment = "OPTIONS" if exchange in ("NFO", "BFO", "CDS", "BCD") or symbol.endswith(("CE", "PE")) else "EQUITY"
+                if row.get("realised") is not None:
+                    totals[segment] += _num(row.get("realised"))
+                    counts[segment] += 1
+            for segment in ("OPTIONS", "EQUITY"):
+                note = (f"{counts[segment]} Upstox position rows; broker-reported realised P&L from closed positions. "
+                        "Charges are not reconciled in this endpoint; value is shown before charges.")
                 _save_daily_row(db_path, account_id, label, broker, trade_day, segment,
-                    gross, charges, net, "COMPLETE", f"{count} realised trade rows; charges from Upstox API.",
-                    "Upstox trade P&L + charges API")
-                outcomes.append(f"{label} {segment}: net {_fmt(net)}")
-            except Exception as exc:
-                LOG.exception("Daily Upstox P&L sync failed: %s %s", label, segment)
-                outcomes.append(f"{label} {segment}: ERROR {type(exc).__name__}: {exc}")
+                    totals[segment], None, None, "PARTIAL", note, "Upstox short-term positions realised")
+                outcomes.append(f"{label} {segment}: broker realised {_fmt(totals[segment])} before charges")
+        except Exception as exc:
+            LOG.exception("Daily Upstox realised positions sync failed: %s", label)
+            outcomes.append(f"{label}: ERROR {type(exc).__name__}: {exc}")
 
     # Kite's positions endpoint provides broker-computed realised/unrealised fields
     # for the current day. We only persist the realised field; unrealised is excluded.
