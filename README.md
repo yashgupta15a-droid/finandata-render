@@ -818,3 +818,7 @@ The existing service must have `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSW
 ## Manual order types
 
 The manual order desk supports LIMIT and MARKET orders. LIMIT prices are passed through as entered (for example ₹102); the broker/exchange remains authoritative and may reject a price that is invalid for the contract. MARKET orders use broker order type `MARKET` and price `0`; execution price is not guaranteed and slippage is possible. Existing live-trading and risk gates remain in force.
+
+
+### Global index ticker
+The web header displays NIFTY 50, BANK NIFTY and India VIX on every page. It requests a combined Upstox quote snapshot every 5 seconds while the browser tab is visible. Configure `NIFTY_INSTRUMENT_KEY`, `BANKNIFTY_INSTRUMENT_KEY`, and optionally `INDIA_VIX_INSTRUMENT_KEY` (default `NSE_INDEX|India VIX`). The displayed percentage is calculated against the quote's previous close. This is a broker snapshot polling display, not an exchange tick-by-tick feed; actual update frequency depends on broker data and market hours.

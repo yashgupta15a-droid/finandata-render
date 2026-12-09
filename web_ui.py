@@ -469,6 +469,34 @@ def macro_quotes(_: str = Depends(_auth)):
             "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
     return result
 
+@app.get("/api/index-ticker")
+def index_ticker(_: str = Depends(_auth)):
+    """Broker-sourced NIFTY, BANK NIFTY and India VIX snapshots for the global page header."""
+    keys = {
+        "nifty": os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50").strip(),
+        "banknifty": os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank").strip(),
+        "india_vix": os.getenv("INDIA_VIX_INSTRUMENT_KEY", "NSE_INDEX|India VIX").strip(),
+    }
+    result = {"updated_at": datetime.now(IST).isoformat(), "source": "Upstox market-quote snapshot", "quotes": {}}
+    try:
+        import main as market_service
+        response = market_service.up_get(
+            "/v2/market-quote/quotes", params={"instrument_key": ",".join(keys.values())}
+        )
+        data = response.get("data", response) if isinstance(response, dict) else {}
+        for name, key in keys.items():
+            item = _extract_market_quote(data, key)
+            if item and item.get("last_price") is not None:
+                result["quotes"][name] = {**_normalise_market_quote(item), "instrument_key": key}
+            else:
+                result["quotes"][name] = {"error": "No quote returned for this index.", "instrument_key": key}
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {str(exc)[:180]}"
+        for name, key in keys.items():
+            result["quotes"][name] = {"error": message, "instrument_key": key}
+    return result
+
+
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
     """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
