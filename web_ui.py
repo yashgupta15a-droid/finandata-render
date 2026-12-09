@@ -848,6 +848,30 @@ def strategy_preview(body: dict, _: str = Depends(_auth)):
 
 
 
+def _payoff_value_at(curve, underlying):
+    """Linearly interpolate expiry P&L at a requested underlying level."""
+    if underlying is None or not curve:
+        return None
+    pts = sorted((float(x["underlying"]), float(x["pnl"])) for x in curve)
+    x = float(underlying)
+    if x < pts[0][0] or x > pts[-1][0]:
+        return None
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        if x1 <= x <= x2:
+            return round(y1 if x2 == x1 else y1 + (y2-y1) * (x-x1) / (x2-x1), 2)
+    return round(pts[-1][1], 2) if x == pts[-1][0] else None
+
+
+def _positions_payoff_spot(underlying, expiry):
+    """Read current underlying spot from the matching option chain."""
+    try:
+        _symbol, _key, _contracts, rows = option_desk._chain(underlying, expiry)
+        values = [float(row.get("underlying_spot_price")) for row in rows
+                  if row.get("underlying_spot_price") not in (None, "", 0, "0")]
+        return values[0] if values else None
+    except Exception:
+        return None
+
 @app.get("/api/positions/payoff")
 def positions_payoff(_: str = Depends(_auth)):
     """Expiry payoff selector: portfolio, account/expiry, and individual option legs."""
@@ -857,6 +881,13 @@ def positions_payoff(_: str = Depends(_auth)):
     series = []
     unmatched = []
     individual_index = 0
+    spot_cache = {}
+
+    def current_spot(underlying, expiry):
+        key = (underlying, expiry)
+        if key not in spot_cache:
+            spot_cache[key] = _positions_payoff_spot(underlying, expiry)
+        return spot_cache[key]
 
     for account in snap.get("accounts", []):
         account_key = account.get("key") or "UNKNOWN"
@@ -909,6 +940,7 @@ def positions_payoff(_: str = Depends(_auth)):
             individual_index += 1
             individual_curve = _payoff_curve([leg], parsed["strike"], points=81, span_pct=0.06)
             individual_breakevens = _payoff_breakevens(individual_curve)
+            position_spot = current_spot(parsed["underlying"], parsed["expiry"])
             series.append({
                 "id": f"POSITION-{individual_index}",
                 "kind": "position",
@@ -917,6 +949,8 @@ def positions_payoff(_: str = Depends(_auth)):
                 "account": account_label, "account_key": account_key,
                 "legs_count": 1, "legs": [leg], "payoff": individual_curve,
                 "breakevens": individual_breakevens,
+                "spot": position_spot,
+                "pnl_at_spot": _payoff_value_at(individual_curve, position_spot),
                 "max_profit_in_sample": round(max(x["pnl"] for x in individual_curve), 2),
                 "max_loss_in_sample": round(min(x["pnl"] for x in individual_curve), 2),
                 "greeks": pos_greeks,
@@ -931,8 +965,10 @@ def positions_payoff(_: str = Depends(_auth)):
         lo, hi = max(0, min(strikes) - span), max(strikes) + span
         curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=121, span_pct=0.0)
         breakevens = _payoff_breakevens(curve)
+        group_spot = current_spot(group["underlying"], group["expiry"])
         result = {
             "underlying": group["underlying"], "expiry": group["expiry"],
+            "spot": group_spot, "pnl_at_spot": _payoff_value_at(curve, group_spot),
             "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
             "legs": group["legs"], "payoff": curve, "breakevens": breakevens,
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
@@ -954,6 +990,7 @@ def positions_payoff(_: str = Depends(_auth)):
         span = max((max(strikes) - min(strikes)) * 1.5, mid * 0.06, 100)
         curve = _payoff_curve(group["legs"], (max(0, min(strikes)-span) + max(strikes)+span) / 2,
                               points=121, span_pct=0.0)
+        account_spot = current_spot(underlying, expiry)
         series.append({
             "id": f"ACCOUNT-{account_key}-{underlying}-{expiry}",
             "kind": "account",
@@ -962,6 +999,7 @@ def positions_payoff(_: str = Depends(_auth)):
             "account": group["account"], "account_key": account_key,
             "legs_count": len(group["legs"]), "legs": group["legs"],
             "payoff": curve, "breakevens": _payoff_breakevens(curve),
+            "spot": account_spot, "pnl_at_spot": _payoff_value_at(curve, account_spot),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
             "greeks": None,
