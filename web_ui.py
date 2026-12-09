@@ -1186,9 +1186,30 @@ def positions(_: str = Depends(_auth)):
     combined = snap.get("combined", {})
     with _db() as c:
         realised = _realised_summary(c)
+        trade_day = datetime.now(IST).date().isoformat()
+        day_rows = [dict(r) for r in c.execute(
+            "SELECT account_id,account_name,broker,segment,gross_pnl,charges,net_pnl,coverage_status,coverage_note,updated_at "
+            "FROM daily_pnl WHERE trade_date=? ORDER BY account_name,segment", (trade_day,)).fetchall()] if _table_exists(c, "daily_pnl") else []
+    day_known = 0.0
+    day_net_count = 0
+    day_incomplete = not bool(day_rows)
+    for row in day_rows:
+        value = row.get("net_pnl")
+        if value is not None:
+            day_known += float(value)
+            day_net_count += 1
+        if row.get("net_pnl") is None or str(row.get("coverage_status") or "").upper() not in ("COMPLETE", "OK", "SUCCESS"):
+            day_incomplete = True
+    open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
+    total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
-            "combined_open_pnl": combined_open if all_accounts_ok and len(accounts) == 4 else None,
+            "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
+            "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_net_count else None,
+                               "complete": bool(day_rows) and not day_incomplete, "rows": day_rows,
+                               "note": "Today's broker-reported realised P&L capture. This may be unavailable or partial until the broker daily-P&L sync completes; gross values are not treated as net."},
+            "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
+                          "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,
             "combined_greeks": combined.get("greeks"), "greeks_complete": combined.get("greeks_complete", False),
             "combined_greeks_missing": combined.get("missing_greeks", []),
