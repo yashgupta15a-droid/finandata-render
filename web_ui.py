@@ -280,7 +280,16 @@ def healthz():
 
 @app.get("/")
 def index(_: str = Depends(_auth)):
-    return FileResponse(STATIC_DIR / "index.html")
+    # The terminal is served as one inline HTML/JS file. Prevent browsers and
+    # intermediary proxies from retaining an older order-ticket implementation.
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 def _ensure_news_summaries(limit=8):
@@ -1275,12 +1284,17 @@ def trade_preview(body: dict):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
-        raw_limit_price = body.get("limit_price")
+        order_type = str(body.get("order_type") or "LIMIT").strip().upper()
+        if order_type not in ("LIMIT", "MARKET"):
+            raise ValueError("Order type must be LIMIT or MARKET.")
+        # A MARKET order has no limit price. Ignore any stale/hidden value a
+        # browser may submit and never route it through LIMIT-price validation.
+        raw_limit_price = body.get("limit_price") if order_type == "LIMIT" else None
         limit_price = None if raw_limit_price in (None, "") else float(raw_limit_price)
         result = option_desk.create_preview(
             DB_PATH, WEB_CHAT_ID, instruction,
             targets=targets, execution_mode=execution_mode,
-            limit_price=limit_price
+            limit_price=limit_price, order_type=order_type
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

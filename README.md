@@ -813,3 +813,8 @@ The existing service must have `FINANDATA_WEB_USERNAME` and `FINANDATA_WEB_PASSW
 - The strategy preview is read-only. Manual order confirmation is separately guarded by the backend and is subject to existing live-trading gates. Never treat order acceptance as a fill.
 - Push-token registration is implemented, but push-event dispatch from copy trading / risk alerts is a follow-on backend integration and is not represented as operational yet.
 - Use a private repository. Never commit `.env`, passwords, access tokens, API keys, SSH keys or signing credentials.
+
+
+## Manual order types
+
+The manual order desk supports LIMIT and MARKET orders. LIMIT prices are passed through as entered (for example ₹102); the broker/exchange remains authoritative and may reject a price that is invalid for the contract. MARKET orders use broker order type `MARKET` and price `0`; execution price is not guaranteed and slippage is possible. Existing live-trading and risk gates remain in force.
