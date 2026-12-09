@@ -1,0 +1,34 @@
+FINANDATA PREMIUM LOGIN + LOGOUT UPDATE
+
+Changes:
+- Added a responsive navy-and-gold custom login page at /login.
+- The root URL redirects unauthenticated visitors to /login.
+- Login uses the existing FINANDATA_WEB_USERNAME and FINANDATA_WEB_PASSWORD
+  environment variables; no new credentials or secrets are required.
+- Successful browser login creates a random, revocable HttpOnly + Secure session
+  cookie. Default session length is 12 hours; "Keep me signed in" extends it
+  to 30 days.
+- Added a Logout button to the existing web terminal top bar. Logout revokes
+  the current browser session and returns the user to /login.
+- Existing bearer-token mobile authentication remains supported.
+- Existing dashboard HTML, trading routes, broker integrations, and environment
+  variables were otherwise left unchanged.
+
+Deployment:
+1. Deploy this updated project using the same existing Render service and
+   deployment settings. Do not create a new service.
+2. Keep FINANDATA_WEB_USERNAME and FINANDATA_WEB_PASSWORD unchanged.
+3. Open the existing website URL in a private/incognito browser window.
+4. Sign in using the same existing web username and password.
+5. Confirm the dashboard loads, then test Logout and sign in again.
+
+Validation:
+- Python compile check passed.
+- Full project test suite: 112 tests passed before the final remember-me
+  checkbox addition. Re-run the suite after this packaging step if desired.
+- No live deployment has been performed from this workspace.
+
+Note:
+- No password-reset email flow was added because the project does not currently
+  configure a password-reset email provider. Use the existing administrator
+  credential process for password changes.

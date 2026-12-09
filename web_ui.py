@@ -23,7 +23,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 import copy_trading
@@ -169,21 +169,25 @@ def _mobile_username_from_token(token: str | None):
         return None
 
 
-def _auth(credentials: HTTPBasicCredentials | None = Depends(security),
+def _auth(request: Request,
+          credentials: HTTPBasicCredentials | None = Depends(security),
           authorization: str | None = Header(default=None)):
     if not WEB_USERNAME or not WEB_PASSWORD:
         raise HTTPException(status_code=503, detail="Web terminal credentials are not configured. Set FINANDATA_WEB_USERNAME and FINANDATA_WEB_PASSWORD in Render.")
-    if authorization and authorization.lower().startswith("bearer "):
-        username = _mobile_username_from_token(authorization.split(" ", 1)[1].strip())
+    bearer = authorization.split(" ", 1)[1].strip() if authorization and authorization.lower().startswith("bearer ") else None
+    cookie_token = request.cookies.get("finandata_session") if request is not None else None
+    token = bearer or cookie_token
+    if token:
+        username = _mobile_username_from_token(token)
         if username:
             return username
-        raise HTTPException(status_code=401, detail="Mobile session expired or revoked. Please sign in again.")
+        raise HTTPException(status_code=401, detail="Session expired or revoked. Please sign in again.")
     if credentials is None:
-        raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": "Basic"})
+        raise HTTPException(status_code=401, detail="Authentication required")
     ok_user = hmac.compare_digest(credentials.username.encode(), WEB_USERNAME.encode())
     ok_pass = hmac.compare_digest(credentials.password.encode(), WEB_PASSWORD.encode())
     if not (ok_user and ok_pass):
-        raise HTTPException(status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Basic"})
+        raise HTTPException(status_code=401, detail="Invalid credentials")
     return credentials.username
 
 
@@ -279,17 +283,77 @@ def healthz():
     return {"ok": True, "service": "finandata-web-terminal", "time": datetime.now(IST).isoformat()}
 
 
+@app.get("/login")
+def web_login_page():
+    return FileResponse(STATIC_DIR / "login.html", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/web/session")
+def web_session_create(body: dict, request: Request):
+    """Authenticate the browser and issue an HttpOnly, revocable session cookie."""
+    if not WEB_USERNAME or not WEB_PASSWORD:
+        raise HTTPException(status_code=503, detail="Web terminal credentials are not configured.")
+    username = str(body.get("username") or "")
+    password = str(body.get("password") or "")
+    remote_addr = request.client.host if request.client else "unknown"
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("DELETE FROM mobile_login_attempts WHERE attempted_at < ?", (time.time() - 86400,))
+        failures = c.execute(
+            "SELECT COUNT(*) FROM mobile_login_attempts WHERE remote_addr=? AND success=0 AND attempted_at>=?",
+            (remote_addr, time.time() - 900),
+        ).fetchone()[0]
+    if failures >= 8:
+        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait 15 minutes before trying again.")
+    if not (hmac.compare_digest(username.encode(), WEB_USERNAME.encode())
+            and hmac.compare_digest(password.encode(), WEB_PASSWORD.encode())):
+        with _db() as c:
+            c.execute("INSERT INTO mobile_login_attempts(remote_addr,attempted_at,success) VALUES(?,?,0)",
+                      (remote_addr, time.time()))
+        raise HTTPException(status_code=401, detail="Incorrect username or password.")
+    with _db() as c:
+        c.execute("DELETE FROM mobile_login_attempts WHERE remote_addr=?", (remote_addr,))
+    token = secrets.token_urlsafe(48)
+    remember = bool(body.get("remember_me"))
+    session_seconds = 30 * 24 * 60 * 60 if remember else 12 * 60 * 60
+    expires_at = time.time() + session_seconds
+    _mobile_session_table()
+    with _db() as c:
+        c.execute("DELETE FROM mobile_sessions WHERE expires_at < ? OR revoked=1", (time.time() - 86400,))
+        c.execute("INSERT INTO mobile_sessions(token_hash,username,created_at,expires_at,device_name) VALUES(?,?,?,?,?)",
+                  (hashlib.sha256(token.encode()).hexdigest(), username, datetime.now(IST).isoformat(),
+                   expires_at, "Finandata Web"))
+    response = JSONResponse({"ok": True, "username": username, "expires_in": session_seconds})
+    response.set_cookie("finandata_session", token, max_age=session_seconds, httponly=True,
+                        secure=True, samesite="lax", path="/")
+    return response
+
+
+@app.post("/api/web/logout")
+def web_session_logout(request: Request, username: str = Depends(_auth)):
+    token = request.cookies.get("finandata_session")
+    if token:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        _mobile_session_table()
+        with _db() as c:
+            c.execute("UPDATE mobile_sessions SET revoked=1 WHERE token_hash=? AND username=?", (digest, username))
+    response = JSONResponse({"ok": True, "message": "Signed out successfully."})
+    response.delete_cookie("finandata_session", path="/", secure=True, httponly=True, samesite="lax")
+    return response
+
+
 @app.get("/")
-def index(_: str = Depends(_auth)):
-    # The terminal is served as one inline HTML/JS file. Prevent browsers and
-    # intermediary proxies from retaining an older order-ticket implementation.
+def index(request: Request):
+    if not WEB_USERNAME or not WEB_PASSWORD:
+        raise HTTPException(status_code=503, detail="Web terminal credentials are not configured.")
+    token = request.cookies.get("finandata_session")
+    if not _mobile_username_from_token(token):
+        return RedirectResponse("/login", status_code=303)
+    # Keep the terminal response private and prevent stale UI versions being cached.
     return FileResponse(
         STATIC_DIR / "index.html",
-        headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache",
-            "Expires": "0",
-        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                 "Pragma": "no-cache", "Expires": "0"},
     )
 
 
