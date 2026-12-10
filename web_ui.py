@@ -910,7 +910,7 @@ def index_ticker(_: str = Depends(_auth)):
 
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
-    """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
+    """Read-only index candles, trend/momentum/volatility indicators and key price zones."""
     symbol = symbol.upper().replace(" ", "")
     if symbol not in ("NIFTY", "BANKNIFTY"):
         raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
@@ -919,10 +919,9 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     try:
         import main as market_service
         key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
-        candles_raw = market_service.fetch_candles(key, interval)
-        candles_raw = list(reversed(candles_raw or []))
+        raw = list(reversed(market_service.fetch_candles(key, interval) or []))
         candles = []
-        for row in candles_raw[-180:]:
+        for row in raw[-240:]:
             try:
                 candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
                                 "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
@@ -931,59 +930,165 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
         if not candles:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
+
         closes = [x["close"] for x in candles]
         highs = [x["high"] for x in candles]
         lows = [x["low"] for x in candles]
         volumes = [x["volume"] for x in candles]
-        def _ema(values, period):
+
+        def ema(values, period):
             if len(values) < period: return None
             alpha = 2.0 / (period + 1)
             value = sum(values[:period]) / period
             for v in values[period:]: value = alpha * v + (1-alpha) * value
             return value
-        def _rsi(values, period=14):
+
+        def rsi(values, period=14):
             if len(values) <= period: return None
-            changes = [values[i]-values[i-1] for i in range(1,len(values))]
-            gains = [max(v,0) for v in changes[-period:]]
-            losses = [max(-v,0) for v in changes[-period:]]
-            avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
-            if avg_loss == 0: return 100.0 if avg_gain else 50.0
-            return 100 - 100/(1+avg_gain/avg_loss)
-        latest_session = str(candles[-1]["time"])[:10]
-        session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
-        vwap_den = sum(x["volume"] for x in session_candles)
-        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
+            changes = [values[i]-values[i-1] for i in range(1, len(values))]
+            gains = [max(v, 0) for v in changes]
+            losses = [max(-v, 0) for v in changes]
+            ag, al = sum(gains[:period])/period, sum(losses[:period])/period
+            for i in range(period, len(gains)):
+                ag = (ag*(period-1)+gains[i])/period
+                al = (al*(period-1)+losses[i])/period
+            if al == 0: return 100.0 if ag else 50.0
+            return 100 - 100/(1+ag/al)
+
+        def atr(rows, period=14):
+            if len(rows) <= period: return None
+            trs=[]
+            for i, row in enumerate(rows):
+                tr=max(row["high"]-row["low"], abs(row["high"]-rows[i-1]["close"]), abs(row["low"]-rows[i-1]["close"])) if i else row["high"]-row["low"]
+                trs.append(tr)
+            value=sum(trs[1:period+1])/period
+            for tr in trs[period+1:]: value=(value*(period-1)+tr)/period
+            return value
+
+        def macd(values):
+            if len(values) < 35: return {"line":None,"signal":None,"histogram":None}
+            fast=[]; slow=[]
+            for i in range(len(values)):
+                fast.append(ema(values[:i+1],12))
+                slow.append(ema(values[:i+1],26))
+            line=[a-b for a,b in zip(fast,slow) if a is not None and b is not None]
+            signal=ema(line,9) if len(line)>=9 else None
+            ml=line[-1] if line else None
+            return {"line":ml,"signal":signal,"histogram":(ml-signal) if ml is not None and signal is not None else None}
+
+        def adx(rows, period=14):
+            if len(rows) < period*2+1: return None
+            tr=[]; plus=[]; minus=[]
+            for i in range(1,len(rows)):
+                cur, prev=rows[i],rows[i-1]
+                up=cur["high"]-prev["high"]; down=prev["low"]-cur["low"]
+                plus.append(up if up>down and up>0 else 0.0)
+                minus.append(down if down>up and down>0 else 0.0)
+                tr.append(max(cur["high"]-cur["low"],abs(cur["high"]-prev["close"]),abs(cur["low"]-prev["close"])))
+            sm_tr=sum(tr[:period]); sp=sum(plus[:period]); sm=sum(minus[:period]); dxs=[]
+            for i in range(period,len(tr)):
+                if i>period:
+                    sm_tr=sm_tr-sm_tr/period+tr[i]; sp=sp-sp/period+plus[i]; sm=sm-sm/period+minus[i]
+                pdi=100*sp/sm_tr if sm_tr else 0; mdi=100*sm/sm_tr if sm_tr else 0
+                dxs.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0)
+            if len(dxs)<period: return None
+            val=sum(dxs[:period])/period
+            for d in dxs[period:]: val=(val*(period-1)+d)/period
+            return val
+
+        def round_or_none(v): return round(float(v),2) if v is not None else None
+
+        latest_session=str(candles[-1]["time"])[:10]
+        session=[x for x in candles if str(x["time"])[:10]==latest_session]
+        vol_sum=sum(x["volume"] for x in session)
+        vwap=sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session)/vol_sum if vol_sum else None
+        current_atr=atr(candles)
+        bb_mid=sum(closes[-20:])/20 if len(closes)>=20 else None
+        bb_std=(sum((v-bb_mid)**2 for v in closes[-20:])/20)**0.5 if bb_mid is not None else None
+        m=macd(closes)
+        e20,e50,e200=ema(closes,20),ema(closes,50),ema(closes,200)
+        r=rsi(closes); a=adx(candles)
+        avg_vol=sum(volumes[-20:])/20 if len(volumes)>=20 else None
+        relative_vol=volumes[-1]/avg_vol if avg_vol else None
+
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
-            q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
-            qdata = q.get("data", q) if isinstance(q, dict) else {}
-            item = qdata.get(key) if isinstance(qdata, dict) else None
-            if item is None and isinstance(qdata, dict) and qdata:
-                item = next(iter(qdata.values()))
-            if isinstance(item, dict) and item.get("last_price") is not None:
-                ltp = float(item["last_price"]); quote_source = "Upstox LTP quote"
-        except Exception as exc:
-            quote_error = f"{type(exc).__name__}: {str(exc)[:180]}"
-        if ltp is None: ltp = closes[-1]
-        daily_levels = None
+            q=market_service.up_get("/v2/market-quote/ltp",params={"instrument_key":key})
+            qdata=q.get("data",q) if isinstance(q,dict) else {}; item=qdata.get(key) if isinstance(qdata,dict) else None
+            if item is None and isinstance(qdata,dict) and qdata: item=next(iter(qdata.values()))
+            if isinstance(item,dict) and item.get("last_price") is not None:
+                ltp=float(item["last_price"]); quote_source="Upstox LTP quote"
+        except Exception as exc: quote_error=f"{type(exc).__name__}: {str(exc)[:180]}"
+        if ltp is None: ltp=closes[-1]
+
+        daily_rows=[]
         try:
-            daily = market_service.fetch_daily_candles(key, 10)
-            if len(daily) >= 2:
-                prev = daily[-2]
-                lv = market_service.pivot_levels(float(prev[2]), float(prev[3]), float(prev[4]))
-                daily_levels = {k: round(float(v),2) for k,v in lv.items()}
-        except Exception:
-            daily_levels = None
-        return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
-                "quote_error": quote_error, "interval": interval, "candles": candles,
-                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
-                               "rsi14": _rsi(closes), "vwap": vwap,
-                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
-                "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
-                "candle_time": candles[-1]["time"]}
+            daily_raw=market_service.fetch_daily_candles(key, 90) or []
+            for row in daily_raw:
+                try: daily_rows.append({"time":str(row[0]),"open":float(row[1]),"high":float(row[2]),"low":float(row[3]),"close":float(row[4]),"volume":float(row[5] or 0)})
+                except (IndexError,TypeError,ValueError): continue
+        except Exception: daily_rows=[]
+        daily_rows=sorted(daily_rows,key=lambda x:x["time"])
+        daily_levels=None; support=[]; resistance=[]; previous={}
+        if len(daily_rows)>=2:
+            prev=daily_rows[-2]
+            try:
+                piv=market_service.pivot_levels(prev["high"],prev["low"],prev["close"])
+                daily_levels={k:round(float(v),2) for k,v in piv.items()}
+                pp=(prev["high"]+prev["low"]+prev["close"])/3
+                bc=(prev["high"]+prev["low"])/2
+                tc=2*pp-bc
+                daily_levels.update({"cpr_pivot":round(pp,2),"cpr_bc":round(min(bc,tc),2),"cpr_tc":round(max(bc,tc),2),"cpr_width":round(abs(tc-bc),2)})
+            except Exception: daily_levels=None
+            previous={"pdh":round(prev["high"],2),"pdl":round(prev["low"],2),"pdc":round(prev["close"],2)}
+            if len(daily_rows)>=6:
+                previous_week=daily_rows[-6:-1]
+                previous["pwh"]=round(max(x["high"] for x in previous_week),2)
+                previous["pwl"]=round(min(x["low"] for x in previous_week),2)
+            # Confirmed 2-left / 2-right daily swing points; only completed bars are used.
+            swings=[]
+            for i in range(2,len(daily_rows)-2):
+                w=daily_rows[i-2:i+3]; bar=daily_rows[i]
+                if bar["high"]==max(x["high"] for x in w): swings.append(("R",bar["high"]))
+                if bar["low"]==min(x["low"] for x in w): swings.append(("S",bar["low"]))
+            px=float(ltp)
+            below=sorted([v for t,v in swings if t=="S" and v<px],reverse=True)
+            above=sorted([v for t,v in swings if t=="R" and v>px])
+            # Include pivot levels as confluence candidates, then retain nearest zones.
+            if daily_levels:
+                below += [daily_levels[k] for k in ("s1","s2") if k in daily_levels and daily_levels[k]<px]
+                above += [daily_levels[k] for k in ("r1","r2") if k in daily_levels and daily_levels[k]>px]
+            def zones(vals):
+                out=[]
+                for v in sorted(set(round(x,2) for x in vals)):
+                    if out and abs(v-out[-1]["mid"])/max(v,1)*100 <= 0.22:
+                        out[-1]["low"]=round(min(out[-1]["low"],v),2); out[-1]["high"]=round(max(out[-1]["high"],v),2); out[-1]["mid"]=round((out[-1]["low"]+out[-1]["high"])/2,2); out[-1]["signals"]+=1
+                    else: out.append({"low":v,"high":v,"mid":v,"signals":1})
+                return sorted(out,key=lambda z:abs(z["mid"]-px))[:3]
+            support=zones(below); resistance=zones(above)
+
+        # First 15-minute opening range from the selected intraday candle interval.
+        today=[x for x in candles if str(x["time"])[:10]==latest_session]
+        opening=today[:max(1,15//interval)]
+        opening_range={"high":round(max(x["high"] for x in opening),2),"low":round(min(x["low"] for x in opening),2)} if len(opening)>=max(1,15//interval) else None
+        trend="Bullish" if e20 is not None and e50 is not None and e20>e50 else ("Bearish" if e20 is not None and e50 is not None else "Unavailable")
+        bias="Sideways"
+        if trend=="Bullish" and (r is None or r>=50) and (m["histogram"] is None or m["histogram"]>=0): bias="Bullish"
+        elif trend=="Bearish" and (r is None or r<=50) and (m["histogram"] is None or m["histogram"]<=0): bias="Bearish"
+        return {"symbol":symbol,"instrument_key":key,"ltp":ltp,"quote_source":quote_source,"quote_error":quote_error,
+                "interval":interval,"candles":candles,
+                "technicals":{"ema20":round_or_none(e20),"ema50":round_or_none(e50),"ema200":round_or_none(e200),
+                    "rsi14":round_or_none(r),"vwap":round_or_none(vwap),"macd":{k:round_or_none(v) for k,v in m.items()},
+                    "adx14":round_or_none(a),"atr14":round_or_none(current_atr),
+                    "bollinger":{"middle":round_or_none(bb_mid),"upper":round_or_none(bb_mid+2*bb_std if bb_mid is not None else None),"lower":round_or_none(bb_mid-2*bb_std if bb_mid is not None else None)},
+                    "relative_volume":round_or_none(relative_vol),"trend":trend,"market_bias":bias,
+                    "vwap_position":"Above VWAP" if vwap is not None and closes[-1]>vwap else ("Below VWAP" if vwap is not None else "Unavailable")},
+                "levels":daily_levels,"major_levels":{"support":support,"resistance":resistance},
+                "previous_session":previous,"opening_range_15m":opening_range,
+                "as_of":datetime.now(IST).isoformat(),"candle_time":candles[-1]["time"],
+                "notes":{"indicator_timeframe":f"{interval}-minute candles","major_levels_source":"Confirmed daily swing highs/lows with daily pivot confluence","major_levels_note":"Zones are calculated from available daily history; levels may be unavailable if historical candles are insufficient."}}
     except Exception as exc:
-        return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
-                "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
+        return {"symbol":symbol,"error":f"{type(exc).__name__}: {str(exc)[:240]}","candles":[],"ltp":None,"as_of":datetime.now(IST).isoformat()}
 
 
 @app.get("/api/risk")
