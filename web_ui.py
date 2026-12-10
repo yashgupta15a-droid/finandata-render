@@ -583,7 +583,7 @@ def global_macro_quotes(_: str = Depends(_auth)):
         except Exception as exc:
             result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}", "source": "Yahoo Finance", "frequency": "Unavailable"}
         try:
-            result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury")
+            result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury", scale=0.1)
         except Exception as exc:
             try:
                 result["us10y"] = _fred_dgs10_latest()
@@ -591,6 +591,126 @@ def global_macro_quotes(_: str = Depends(_auth)):
                 result["us10y"] = {"error": f"Market quote: {type(exc).__name__}; FRED fallback: {type(fallback_exc).__name__}",
                                     "source": "Yahoo Finance / FRED", "frequency": "Unavailable"}
         _GLOBAL_MACRO_CACHE.update({"loaded_at": now, "payload": result})
+        return result
+
+
+_GLOBAL_INSTRUMENTS_CACHE = {"loaded_at": 0.0, "items": []}
+_GLOBAL_INSTRUMENTS_LOCK = threading.Lock()
+_GLOBAL_INDICES_QUOTES_CACHE = {"loaded_at": 0.0, "payload": None}
+_GLOBAL_INDICES_QUOTES_LOCK = threading.Lock()
+
+
+def _load_global_instruments(force=False):
+    """Load Upstox's daily Global Instruments master (indices + indicators)."""
+    now = time.time()
+    with _GLOBAL_INSTRUMENTS_LOCK:
+        if (not force and _GLOBAL_INSTRUMENTS_CACHE["items"]
+                and now - _GLOBAL_INSTRUMENTS_CACHE["loaded_at"] < 6 * 60 * 60):
+            return list(_GLOBAL_INSTRUMENTS_CACHE["items"])
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/global.json.gz"
+        request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 global-indices"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw = response.read()
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass  # Some CDN responses may already be uncompressed.
+        payload = json.loads(raw.decode("utf-8-sig"))
+        rows = payload if isinstance(payload, list) else payload.get("data", payload.get("instruments", []))
+        items = [x for x in rows if isinstance(x, dict) and x.get("instrument_key")
+                 and x.get("segment") in ("GLOBAL_INDEX", "GLOBAL_INDICATOR")] if isinstance(rows, list) else []
+        if not items:
+            raise RuntimeError("Upstox Global Instruments file returned no supported instruments.")
+        _GLOBAL_INSTRUMENTS_CACHE.update({"loaded_at": now, "items": items})
+        return list(items)
+
+
+def _global_quote_for(data, instrument):
+    """Match V3 quote payloads by response key or instrument_token."""
+    key = str(instrument.get("instrument_key") or "")
+    if not isinstance(data, dict):
+        return None
+    candidates = (key, key.replace("|", ":"))
+    for candidate in candidates:
+        item = data.get(candidate)
+        if isinstance(item, dict):
+            return item
+    for item in data.values():
+        if isinstance(item, dict) and (item.get("instrument_token") == key
+                or item.get("instrument_key") == key):
+            return item
+    return None
+
+
+@app.get("/api/global-indices")
+def global_indices(_: str = Depends(_auth)):
+    """Read-only Upstox global indices, Brent and WTI quotes with per-instrument latency labels."""
+    now = time.time()
+    with _GLOBAL_INDICES_QUOTES_LOCK:
+        cached = _GLOBAL_INDICES_QUOTES_CACHE.get("payload")
+        if cached and now - _GLOBAL_INDICES_QUOTES_CACHE.get("loaded_at", 0) < 15:
+            return cached
+        try:
+            import main as market_service
+            instruments = _load_global_instruments()
+            # Keep the full provider catalogue; the client groups it by country.
+            keys = [str(x["instrument_key"]) for x in instruments]
+            data = {}
+            # Upstox V3 accepts at most 500 instrument keys per request.
+            for offset in range(0, len(keys), 500):
+                response = market_service.up_get(
+                    "/v3/market-quote/quotes", params={"instrument_key": ",".join(keys[offset:offset + 500])}
+                )
+                batch = response.get("data", response) if isinstance(response, dict) else {}
+                if isinstance(batch, dict):
+                    data.update(batch)
+            indices, indicators = [], {}
+            for instrument in instruments:
+                item = _global_quote_for(data, instrument)
+                row = {
+                    "name": instrument.get("name") or instrument.get("trading_symbol") or instrument["instrument_key"],
+                    "country": instrument.get("country") or "Other",
+                    "segment": instrument.get("segment"),
+                    "instrument_key": instrument["instrument_key"],
+                    "trading_symbol": instrument.get("trading_symbol"),
+                    "latency": instrument.get("latency") or "Provider interval not specified",
+                    "start_time": instrument.get("start_time"),
+                    "end_time": instrument.get("end_time"),
+                    "week_days": instrument.get("week_days"),
+                }
+                if item and item.get("last_price") is not None:
+                    row.update(_normalise_market_quote(item))
+                    row["source"] = "Upstox Global Instruments"
+                    row["status"] = "QUOTED"
+                else:
+                    row.update({"status": "NO_QUOTE", "error": "No quote returned for this instrument."})
+                if instrument.get("segment") == "GLOBAL_INDEX":
+                    indices.append(row)
+                else:
+                    name = str(instrument.get("name") or "").lower()
+                    symbol = str(instrument.get("trading_symbol") or "").lower()
+                    if "brent" in name or symbol == "bzusd":
+                        indicators["brent"] = row
+                    elif "wti" in name:
+                        indicators["wti"] = row
+                    elif "usd" in name and "inr" in name:
+                        indicators["usd_inr"] = row
+            indices.sort(key=lambda x: (x.get("country", ""), x.get("name", "")))
+            result = {
+                "updated_at": datetime.now(IST).isoformat(),
+                "source": "Upstox Global Instruments · Full Market Quotes V3",
+                "indices": indices,
+                "indicators": indicators,
+                "instrument_master_as_of": datetime.fromtimestamp(
+                    _GLOBAL_INSTRUMENTS_CACHE["loaded_at"], IST
+                ).isoformat(),
+                "note": "Each instrument refreshes at its own provider latency; the dashboard polling interval does not make delayed data real-time.",
+            }
+        except Exception as exc:
+            result = {"updated_at": datetime.now(IST).isoformat(), "source": "Upstox Global Instruments",
+                      "indices": [], "indicators": {},
+                      "error": f"{type(exc).__name__}: {str(exc)[:220]}"}
+        _GLOBAL_INDICES_QUOTES_CACHE.update({"loaded_at": now, "payload": result})
         return result
 
 
