@@ -244,21 +244,41 @@ function wireInteractivePayoffChart(container, curve, spot){
 let openPayoffSeries=[];
 function openPayoffMoney(x){return `${Number(x)<0?'−':''}₹${Math.abs(Number(x)||0).toLocaleString('en-IN',{maximumFractionDigits:0})}`;}
 function openCurveAt(curve,x){if(!Array.isArray(curve)||!curve.length)return null;const pts=[...curve].sort((a,b)=>Number(a.underlying)-Number(b.underlying));if(x<Number(pts[0].underlying)||x>Number(pts[pts.length-1].underlying))return null;for(let i=1;i<pts.length;i++){const a=pts[i-1],b=pts[i];if(x<=Number(b.underlying)){const t=(x-Number(a.underlying))/(Number(b.underlying)-Number(a.underlying)||1);return Number(a.pnl)+(Number(b.pnl)-Number(a.pnl))*t;}}return Number(pts[pts.length-1].pnl);}
+function renderOpenDailyHeatmap(item,scenarios,curve){
+ const host=$('openDailyHeatmap');if(!host||!item||!scenarios.length||!curve.length)return;
+ const rangeMode=$('openHeatRange')?.value||'2.5';
+ const step=Number($('openHeatStep')?.value||50);
+ const spot=Number(item.spot)||Number(curve[Math.floor(curve.length/2)].underlying);
+ const minModel=Number(curve[0].underlying),maxModel=Number(curve[curve.length-1].underlying);
+ let lo=minModel,hi=maxModel;
+ if(rangeMode!=='full'){
+  const pct=Number(rangeMode)/100;lo=Math.max(minModel,spot*(1-pct));hi=Math.min(maxModel,spot*(1+pct));
+ }
+ const first=Math.ceil(lo/step)*step,last=Math.floor(hi/step)*step,prices=[];
+ for(let price=last;price>=first;price-=step)prices.push(price);
+ if(!prices.length){prices.push(Math.round(spot/step)*step);}
+ const allValues=scenarios.flatMap(x=>(x.payoff||[]).map(y=>Number(y.pnl)));const maxAbs=Math.max(1,...allValues.map(Math.abs));
+ const head=scenarios.map(x=>`<th title="${esc(x.date)}">${esc(x.date.slice(5))}</th>`).join('');
+ const rows=prices.map(price=>`<tr class="${Math.abs(price-spot)<step/2?'heat-spot-row':''}"><th>${fmt(price,0)}${Math.abs(price-spot)<step/2?' · SPOT':''}</th>${scenarios.map(day=>{const v=openCurveAt(day.payoff,Number(price));if(v===null)return '<td>—</td>';const a=Math.min(.82,.12+.7*Math.abs(v)/maxAbs),bg=v>=0?`rgba(25,160,105,${a})`:`rgba(220,70,70,${a})`;return `<td style="background:${bg};color:#fff" title="${esc(day.date)} · NIFTY ${fmt(price,0)} · ${openPayoffMoney(v)}">${openPayoffMoney(v)}</td>`}).join('')}</tr>`).join('');
+ host.innerHTML=`<div class="sectiontitle" style="margin-top:14px"><h4>Daily MTM heatmap · NIFTY price vs date</h4></div><div class="formgrid" style="margin:8px 0 10px;align-items:end"><div class="field"><label for="openHeatRange">Strike range from current spot</label><select id="openHeatRange" onchange="renderOpenDailyHeatmapFromControls()"><option value="1" ${rangeMode==='1'?'selected':''}>Near spot · ±1%</option><option value="2.5" ${rangeMode==='2.5'?'selected':''}>Standard · ±2.5%</option><option value="5" ${rangeMode==='5'?'selected':''}>Wide · ±5%</option><option value="full" ${rangeMode==='full'?'selected':''}>Full model range</option></select></div><div class="field"><label for="openHeatStep">Strike interval</label><select id="openHeatStep" onchange="renderOpenDailyHeatmapFromControls()"><option value="25" ${step===25?'selected':''}>25 points · detailed</option><option value="50" ${step===50?'selected':''}>50 points · standard</option><option value="100" ${step===100?'selected':''}>100 points</option><option value="250" ${step===250?'selected':''}>250 points · broad</option></select></div><div class="field"><label>Displayed levels</label><div id="openHeatCount" class="sub" style="padding:10px 0">${prices.length} price levels</div></div></div><div class="tablewrap"><table class="table" style="font-size:11px;white-space:nowrap"><thead><tr><th>NIFTY</th>${head}</tr></thead><tbody>${rows}</tbody></table></div><div class="footerhint">Showing ${prices.length} NIFTY levels from ${fmt(Math.min(...prices),0)} to ${fmt(Math.max(...prices),0)}. Green = profit; red = loss. Heatmap values are interpolated from the daily Black–Scholes model curves. Dates include weekends; market holidays are not removed.</div>`;
+}
+function renderOpenDailyHeatmapFromControls(){
+ const id=$('openPayoffSelector')?.value,item=openPayoffSeries.find(x=>x.id===id);if(!item)return;
+ const scenarios=item.daily_scenarios||[],picker=$('openDailyDate'),idx=Math.max(0,scenarios.findIndex(x=>x.date===picker?.value)),sc=scenarios[idx]||scenarios[0];
+ renderOpenDailyHeatmap(item,scenarios,sc?.payoff||[]);
+}
 function renderOpenDailyScenario(){
  const id=$('openPayoffSelector')?.value,item=openPayoffSeries.find(x=>x.id===id),wrap=$('openDailyPayoff');if(!wrap||!item)return;
  const scenarios=item.daily_scenarios||[];if(!scenarios.length){wrap.innerHTML=`<div class="empty">${esc(item.daily_model_note||'Daily MTM unavailable. Live implied volatility is required for every option leg.')}</div>`;return;}
  const picker=$('openDailyDate'),idx=Math.max(0,scenarios.findIndex(x=>x.date===picker?.value)),sc=scenarios[idx]||scenarios[0],curve=sc.payoff||[],roots=sc.breakevens||[];
  const chart=document.createElement('div');chart.innerHTML=payoffSvg(curve,roots,{spot:item.spot,title:`MODELLED MTM · ${sc.label.toUpperCase()}`});
  const note=esc(item.daily_model_note||'');
- wrap.innerHTML=`<div class="payoff-kpis" style="margin:10px 0"><div><small>Modelled P&amp;L at current spot</small><b class="${Number(sc.pnl_at_spot)>=0?'positive':'negative'}">${sc.pnl_at_spot===null?'Unavailable':openPayoffMoney(sc.pnl_at_spot)}</b></div><div><small>Days remaining</small><b>${sc.days_remaining}</b></div><div><small>Scenario date</small><b>${esc(sc.date)}</b></div></div><div id="openDailyCurve"></div><div class="footerhint">${note}</div>`;
+ wrap.innerHTML=`<div class="payoff-kpis" style="margin:10px 0"><div><small>Modelled P&amp;L at current spot</small><b class="${Number(sc.pnl_at_spot)>=0?'positive':'negative'}">${sc.pnl_at_spot===null?'Unavailable':openPayoffMoney(sc.pnl_at_spot)}</b></div><div><small>Days remaining</small><b>${sc.days_remaining}</b></div><div><small>Scenario date</small><b>${esc(sc.date)}</b></div></div><div id="openDailyCurve"></div><div class="footerhint">${note}</div><div id="openDailyHeatmap"></div>`;
  $('openDailyCurve').innerHTML=chart.innerHTML;
- const prices=[];for(let j=0;j<9;j++){const point=curve[Math.round(j*(curve.length-1)/8)];if(point)prices.push(point.underlying);}
- const allValues=scenarios.flatMap(x=>(x.payoff||[]).map(y=>Number(y.pnl)));const maxAbs=Math.max(1,...allValues.map(Math.abs));
- const head=scenarios.map(x=>`<th title="${esc(x.date)}">${esc(x.date.slice(5))}</th>`).join('');
- const rows=prices.reverse().map(price=>`<tr><th>${fmt(price,0)}</th>${scenarios.map(day=>{const v=openCurveAt(day.payoff,Number(price));if(v===null)return '<td>—</td>';const a=Math.min(.82,.12+.7*Math.abs(v)/maxAbs),bg=v>=0?`rgba(25,160,105,${a})`:`rgba(220,70,70,${a})`;return `<td style="background:${bg};color:#fff" title="${esc(day.date)} · NIFTY ${fmt(price,0)} · ${openPayoffMoney(v)}">${openPayoffMoney(v)}</td>`}).join('')}</tr>`).join('');
- wrap.innerHTML+=`<div class="sectiontitle" style="margin-top:14px"><h4>Daily MTM heatmap · NIFTY price vs date</h4></div><div class="tablewrap"><table class="table" style="font-size:11px;white-space:nowrap"><thead><tr><th>NIFTY</th>${head}</tr></thead><tbody>${rows}</tbody></table></div><div class="footerhint">Heatmap values are modelled P&amp;L at the indicated NIFTY level and date. Green = profit; red = loss. Dates include weekends; market holidays are not removed.</div>`;
+ renderOpenDailyHeatmap(item,scenarios,curve);
  wireInteractivePayoffChart($('openDailyCurve'),curve,item.spot);
 }
+
 function renderSelectedOpenPayoff(){
  const id=$('openPayoffSelector')?.value,item=openPayoffSeries.find(x=>x.id===id),target=$('openPositionPayoff');
  if(!item){target.innerHTML='<div class="empty">Select a portfolio, account/expiry, or individual position above.</div>';return;}
