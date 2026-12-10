@@ -79,7 +79,7 @@ def _resolve_macro_future_instrument(underlying):
 
         sources = (
             [("MCX", {"MCX_FO"})] if underlying == "CRUDEOIL"
-            else [("NSE", {"NSE_CD", "NSE_FO"}), ("MCX", {"MCX_FO"})]
+            else [("NSE", {"NCD_FO"}), ("MCX", {"MCX_FO"})]
         )
         today = datetime.now(IST).date()
         candidates = []
@@ -129,7 +129,7 @@ def _resolve_macro_future_instrument(underlying):
             except Exception as exc:
                 source_errors.append(f"{exchange}: {type(exc).__name__}")
 
-            # Prefer NSE currency futures for USDINR; only try MCX if NSE has no match.
+            # Upstox labels NSE currency derivatives as NCD_FO; try MCX only as fallback.
             if candidates:
                 break
 
