@@ -601,7 +601,7 @@ _GLOBAL_INDICES_QUOTES_LOCK = threading.Lock()
 
 
 def _load_global_instruments(force=False):
-    """Load Upstox's daily Global Instruments master (indices + indicators)."""
+    """Load valid Upstox global index/indicator instruments from the daily master."""
     now = time.time()
     with _GLOBAL_INSTRUMENTS_LOCK:
         if (not force and _GLOBAL_INSTRUMENTS_CACHE["items"]
@@ -614,24 +614,41 @@ def _load_global_instruments(force=False):
         try:
             raw = gzip.decompress(raw)
         except OSError:
-            pass  # Some CDN responses may already be uncompressed.
+            pass
         payload = json.loads(raw.decode("utf-8-sig"))
         rows = payload if isinstance(payload, list) else payload.get("data", payload.get("instruments", []))
-        items = [x for x in rows if isinstance(x, dict) and x.get("instrument_key")
-                 and x.get("segment") in ("GLOBAL_INDEX", "GLOBAL_INDICATOR")] if isinstance(rows, list) else []
+        items, seen = [], set()
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("instrument_key") or "").strip()
+                # Reject malformed master rows such as the bare "GLOBAL_INDICATOR|"
+                # that caused the whole V3 request to fail with HTTP 400.
+                if not key or key in seen or "|" not in key:
+                    continue
+                segment, token = key.split("|", 1)
+                if segment not in ("GLOBAL_INDEX", "GLOBAL_INDICATOR") or not token.strip():
+                    continue
+                if row.get("segment") not in (None, segment):
+                    continue
+                row = dict(row)
+                row["segment"] = segment
+                row["instrument_key"] = key
+                items.append(row)
+                seen.add(key)
         if not items:
-            raise RuntimeError("Upstox Global Instruments file returned no supported instruments.")
+            raise RuntimeError("Upstox Global Instruments file contained no valid global instruments.")
         _GLOBAL_INSTRUMENTS_CACHE.update({"loaded_at": now, "items": items})
         return list(items)
 
 
 def _global_quote_for(data, instrument):
-    """Match V3 quote payloads by response key or instrument_token."""
+    """Match V3 quote payloads by key, token, or normalised key."""
     key = str(instrument.get("instrument_key") or "")
     if not isinstance(data, dict):
         return None
-    candidates = (key, key.replace("|", ":"))
-    for candidate in candidates:
+    for candidate in (key, key.replace("|", ":")):
         item = data.get(candidate)
         if isinstance(item, dict):
             return item
@@ -644,7 +661,7 @@ def _global_quote_for(data, instrument):
 
 @app.get("/api/global-indices")
 def global_indices(_: str = Depends(_auth)):
-    """Read-only Upstox global indices, Brent and WTI quotes with per-instrument latency labels."""
+    """Read-only Upstox global indices and commodity indicator quotes."""
     now = time.time()
     with _GLOBAL_INDICES_QUOTES_LOCK:
         cached = _GLOBAL_INDICES_QUOTES_CACHE.get("payload")
@@ -653,22 +670,38 @@ def global_indices(_: str = Depends(_auth)):
         try:
             import main as market_service
             instruments = _load_global_instruments()
-            # Keep the full provider catalogue; the client groups it by country.
-            keys = [str(x["instrument_key"]) for x in instruments]
-            data = {}
-            # Upstox V3 accepts at most 500 instrument keys per request.
-            for offset in range(0, len(keys), 500):
-                response = market_service.up_get(
-                    "/v3/market-quote/quotes", params={"instrument_key": ",".join(keys[offset:offset + 500])}
-                )
-                batch = response.get("data", response) if isinstance(response, dict) else {}
-                if isinstance(batch, dict):
-                    data.update(batch)
+            # Small batches keep query strings short. If one batch is rejected,
+            # retry its members individually so one bad symbol cannot blank the page.
+            data, quote_errors = {}, {}
+            keys = [x["instrument_key"] for x in instruments]
+            for offset in range(0, len(keys), 20):
+                batch_keys = keys[offset:offset + 20]
+                try:
+                    response = market_service.up_get(
+                        "/v3/market-quote/quotes", params={"instrument_key": ",".join(batch_keys)}
+                    )
+                    batch = response.get("data", response) if isinstance(response, dict) else {}
+                    if isinstance(batch, dict):
+                        data.update(batch)
+                except Exception as batch_exc:
+                    for key in batch_keys:
+                        try:
+                            response = market_service.up_get(
+                                "/v3/market-quote/quotes", params={"instrument_key": key}
+                            )
+                            single = response.get("data", response) if isinstance(response, dict) else {}
+                            if isinstance(single, dict):
+                                data.update(single)
+                        except Exception as single_exc:
+                            quote_errors[key] = f"{type(single_exc).__name__}: {str(single_exc)[:140]}"
             indices, indicators = [], {}
             for instrument in instruments:
                 item = _global_quote_for(data, instrument)
+                name = str(instrument.get("name") or instrument.get("trading_symbol") or instrument["instrument_key"])
+                symbol = str(instrument.get("trading_symbol") or "")
+                underlying = str(instrument.get("underlying_symbol") or "")
                 row = {
-                    "name": instrument.get("name") or instrument.get("trading_symbol") or instrument["instrument_key"],
+                    "name": name,
                     "country": instrument.get("country") or "Other",
                     "segment": instrument.get("segment"),
                     "instrument_key": instrument["instrument_key"],
@@ -683,17 +716,17 @@ def global_indices(_: str = Depends(_auth)):
                     row["source"] = "Upstox Global Instruments"
                     row["status"] = "QUOTED"
                 else:
-                    row.update({"status": "NO_QUOTE", "error": "No quote returned for this instrument."})
+                    row.update({"status": "ERROR" if instrument["instrument_key"] in quote_errors else "NO_QUOTE",
+                                "error": quote_errors.get(instrument["instrument_key"], "No quote returned by Upstox for this instrument.")})
                 if instrument.get("segment") == "GLOBAL_INDEX":
                     indices.append(row)
                 else:
-                    name = str(instrument.get("name") or "").lower()
-                    symbol = str(instrument.get("trading_symbol") or "").lower()
-                    if "brent" in name or symbol == "bzusd":
+                    searchable = " ".join((name, symbol, underlying, instrument["instrument_key"])).lower()
+                    if any(x in searchable for x in ("brent", "bzusd", "brn usd")):
                         indicators["brent"] = row
-                    elif "wti" in name:
+                    elif any(x in searchable for x in ("wti", "clusd", "crude oil")):
                         indicators["wti"] = row
-                    elif "usd" in name and "inr" in name:
+                    elif "usd" in searchable and "inr" in searchable:
                         indicators["usd_inr"] = row
             indices.sort(key=lambda x: (x.get("country", ""), x.get("name", "")))
             result = {
@@ -701,6 +734,8 @@ def global_indices(_: str = Depends(_auth)):
                 "source": "Upstox Global Instruments · Full Market Quotes V3",
                 "indices": indices,
                 "indicators": indicators,
+                "instrument_count": len(instruments),
+                "quoted_count": sum(1 for x in indices if x.get("status") == "QUOTED"),
                 "instrument_master_as_of": datetime.fromtimestamp(
                     _GLOBAL_INSTRUMENTS_CACHE["loaded_at"], IST
                 ).isoformat(),
@@ -708,7 +743,7 @@ def global_indices(_: str = Depends(_auth)):
             }
         except Exception as exc:
             result = {"updated_at": datetime.now(IST).isoformat(), "source": "Upstox Global Instruments",
-                      "indices": [], "indicators": {},
+                      "indices": [], "indicators": {}, "instrument_count": 0, "quoted_count": 0,
                       "error": f"{type(exc).__name__}: {str(exc)[:220]}"}
         _GLOBAL_INDICES_QUOTES_CACHE.update({"loaded_at": now, "payload": result})
         return result
