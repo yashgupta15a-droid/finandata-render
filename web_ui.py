@@ -43,21 +43,26 @@ app = FastAPI(title="Finandata Trading Terminal", docs_url=None, redoc_url=None,
 
 
 
-_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None}
+_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None, "usdinr_key": None, "usdinr_symbol": None, "usdinr_expiry": None}
 _MACRO_INSTRUMENT_LOCK = threading.Lock()
 
-def _resolve_mcx_crude_instrument():
-    """Resolve the nearest unexpired MCX CRUDEOIL future from Upstox's daily master."""
-    override = os.getenv("CRUDEOIL_INSTRUMENT_KEY", "").strip()
+def _resolve_mcx_future_instrument(underlying):
+    """Resolve the nearest unexpired MCX futures contract from Upstox's daily master."""
+    underlying = str(underlying).upper().strip()
+    env_prefix = "CRUDEOIL" if underlying == "CRUDEOIL" else "USDINR"
+    override = os.getenv(f"{env_prefix}_INSTRUMENT_KEY", "").strip()
     if override:
-        return {"instrument_key": override, "trading_symbol": os.getenv("CRUDEOIL_TRADING_SYMBOL", "CRUDEOIL FUT"),
-                "expiry": os.getenv("CRUDEOIL_EXPIRY", "") or None}
+        return {"instrument_key": override,
+                "trading_symbol": os.getenv(f"{env_prefix}_TRADING_SYMBOL", f"{underlying} FUT"),
+                "expiry": os.getenv(f"{env_prefix}_EXPIRY", "") or None}
     now = time.time()
+    cache_key = "crude" if underlying == "CRUDEOIL" else "usdinr"
     with _MACRO_INSTRUMENT_LOCK:
-        if _MACRO_INSTRUMENT_CACHE["crude_key"] and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600:
-            return {"instrument_key": _MACRO_INSTRUMENT_CACHE["crude_key"],
-                    "trading_symbol": _MACRO_INSTRUMENT_CACHE["crude_symbol"],
-                    "expiry": _MACRO_INSTRUMENT_CACHE["crude_expiry"]}
+        key_field, symbol_field, expiry_field = f"{cache_key}_key", f"{cache_key}_symbol", f"{cache_key}_expiry"
+        if _MACRO_INSTRUMENT_CACHE[key_field] and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600:
+            return {"instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
+                    "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field],
+                    "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field]}
         url = "https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
         request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 market-data"})
         with urllib.request.urlopen(request, timeout=10) as response:
@@ -69,10 +74,11 @@ def _resolve_mcx_crude_instrument():
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict):
                 continue
-            symbol = str(row.get("underlying_symbol") or row.get("trading_symbol") or row.get("name") or "").upper()
             if row.get("segment") != "MCX_FO" or str(row.get("instrument_type") or "").upper() != "FUT":
                 continue
-            if str(row.get("underlying_symbol") or "").upper() != "CRUDEOIL" and not str(row.get("trading_symbol") or "").upper().startswith("CRUDEOIL FUT"):
+            row_underlying = str(row.get("underlying_symbol") or "").upper()
+            trading_symbol = str(row.get("trading_symbol") or "").upper()
+            if row_underlying != underlying and not trading_symbol.startswith(f"{underlying} FUT"):
                 continue
             expiry_raw = row.get("expiry")
             expiry = None
@@ -86,12 +92,20 @@ def _resolve_mcx_crude_instrument():
             if expiry and expiry >= today and row.get("instrument_key"):
                 candidates.append((expiry, row))
         if not candidates:
-            raise RuntimeError("No unexpired MCX CRUDEOIL futures contract found in Upstox instrument master.")
+            raise RuntimeError(f"No unexpired MCX {underlying} futures contract found in Upstox instrument master.")
         expiry, row = min(candidates, key=lambda x: x[0])
-        _MACRO_INSTRUMENT_CACHE.update({"loaded_at": now, "crude_key": row["instrument_key"],
-            "crude_symbol": row.get("trading_symbol") or "CRUDEOIL FUT", "crude_expiry": expiry.isoformat()})
-        return {"instrument_key": _MACRO_INSTRUMENT_CACHE["crude_key"],
-                "trading_symbol": _MACRO_INSTRUMENT_CACHE["crude_symbol"], "expiry": _MACRO_INSTRUMENT_CACHE["crude_expiry"]}
+        _MACRO_INSTRUMENT_CACHE.update({"loaded_at": now, key_field: row["instrument_key"],
+            symbol_field: row.get("trading_symbol") or f"{underlying} FUT", expiry_field: expiry.isoformat()})
+        return {"instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
+                "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field], "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field]}
+
+
+def _resolve_mcx_crude_instrument():
+    return _resolve_mcx_future_instrument("CRUDEOIL")
+
+
+def _resolve_mcx_usdinr_instrument():
+    return _resolve_mcx_future_instrument("USDINR")
 
 def _extract_market_quote(data, instrument_key):
     if not isinstance(data, dict):
@@ -577,11 +591,7 @@ def global_macro_quotes(_: str = Depends(_auth)):
         cached = _GLOBAL_MACRO_CACHE.get("payload")
         if cached and now - _GLOBAL_MACRO_CACHE.get("loaded_at", 0) < 60:
             return cached
-        result = {"updated_at": datetime.now(IST).isoformat(), "usd_inr": None, "us10y": None}
-        try:
-            result["usd_inr"] = _yahoo_chart_snapshot("USDINR=X", "USD/INR")
-        except Exception as exc:
-            result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}", "source": "Yahoo Finance", "frequency": "Unavailable"}
+        result = {"updated_at": datetime.now(IST).isoformat(), "us10y": None}
         try:
             result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury", scale=0.1)
         except Exception as exc:
@@ -722,12 +732,8 @@ def global_indices(_: str = Depends(_auth)):
                     indices.append(row)
                 else:
                     searchable = " ".join((name, symbol, underlying, instrument["instrument_key"])).lower()
-                    if any(x in searchable for x in ("brent", "bzusd", "brn usd")):
-                        indicators["brent"] = row
-                    elif any(x in searchable for x in ("wti", "clusd", "crude oil")):
+                    if any(x in searchable for x in ("wti", "clusd", "crude oil")):
                         indicators["wti"] = row
-                    elif "usd" in searchable and "inr" in searchable:
-                        indicators["usd_inr"] = row
             indices.sort(key=lambda x: (x.get("country", ""), x.get("name", "")))
             result = {
                 "updated_at": datetime.now(IST).isoformat(),
@@ -757,7 +763,7 @@ def macro_quotes(_: str = Depends(_auth)):
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Market service unavailable: {type(exc).__name__}: {str(exc)[:160]}")
     gift_key = os.getenv("GIFT_NIFTY_INSTRUMENT_KEY", "GLOBAL_INDEX|SGX NIFTY").strip()
-    result = {"updated_at": datetime.now(IST).isoformat(), "gift_nifty": None, "crude_oil": None}
+    result = {"updated_at": datetime.now(IST).isoformat(), "gift_nifty": None, "crude_oil": None, "usd_inr": None}
     try:
         item = _quote_payload(market_service, gift_key)
         result["gift_nifty"] = {**_normalise_market_quote(item), "instrument_key": gift_key,
@@ -773,6 +779,14 @@ def macro_quotes(_: str = Depends(_auth)):
     except Exception as exc:
         result["crude_oil"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
             "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
+    try:
+        contract = _resolve_mcx_usdinr_instrument()
+        item = _quote_payload(market_service, contract["instrument_key"])
+        result["usd_inr"] = {**_normalise_market_quote(item), **contract,
+            "symbol": "MCX USDINR FUT", "source": "Upstox MCX futures"}
+    except Exception as exc:
+        result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "note": "Set USDINR_INSTRUMENT_KEY in Render to override instrument-master resolution."}
     return result
 
 @app.get("/api/index-ticker")
