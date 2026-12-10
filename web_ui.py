@@ -613,6 +613,110 @@ def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
             "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
 
 
+def _next_nse_usdinr_expiry(now=None):
+    """Nearest Friday currency-futures expiry; NSE weekly contracts expire Friday."""
+    now = now or datetime.now(IST)
+    days_ahead = (4 - now.weekday()) % 7
+    expiry = now.date() + timedelta(days=days_ahead)
+    # NSE currency futures expire at 12:30 IST on expiry day. After that time,
+    # select the following Friday rather than querying an already-expired series.
+    if days_ahead == 0 and now.time() >= datetime.strptime("12:30", "%H:%M").time():
+        expiry += timedelta(days=7)
+    return expiry
+
+
+def _nse_usdinr_future_snapshot():
+    """Fetch the nearest USDINR currency-futures quote from NSE, not Upstox."""
+    import http.cookiejar
+
+    expiry = _next_nse_usdinr_expiry()
+    expiry_label = expiry.strftime("%d-%b-%Y").upper()
+    identifier = f"FUTCURUSDINR{expiry_label}XX0.0000"
+    base = "https://www.nseindia.com"
+    api_url = base + "/api/quote-derivative?" + urllib.parse.urlencode({
+        "symbol": "USDINR", "identifier": identifier
+    })
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": base + "/currency-getquote?identifier=" + urllib.parse.quote(identifier),
+        "Connection": "keep-alive",
+    }
+    # NSE requires a browser-like session before its JSON endpoints are queried.
+    warm = urllib.request.Request(base + "/currency-getquote", headers={**headers, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
+    with opener.open(warm, timeout=10) as response:
+        response.read(256 * 1024)
+    request = urllib.request.Request(api_url, headers=headers)
+    with opener.open(request, timeout=10) as response:
+        payload = json.loads(response.read().decode("utf-8-sig"))
+
+    # NSE's quote response can wrap priceInfo at different nesting levels.
+    candidates = []
+    def walk(obj):
+        if isinstance(obj, dict):
+            if any(k in obj for k in ("lastPrice", "last_price", "ltp")):
+                candidates.append(obj)
+            for value in obj.values():
+                walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value)
+    walk(payload)
+    price_row = None
+    for candidate in candidates:
+        raw_last = candidate.get("lastPrice", candidate.get("last_price", candidate.get("ltp")))
+        try:
+            if raw_last is not None and float(raw_last) > 0:
+                price_row = candidate
+                break
+        except (TypeError, ValueError):
+            continue
+    if price_row is None:
+        raise RuntimeError("NSE returned no valid USDINR futures LTP for " + expiry_label)
+
+    def number(*keys):
+        for key in keys:
+            value = price_row.get(key)
+            if value not in (None, "", "-", "NA", "null"):
+                try:
+                    parsed = float(str(value).replace(",", ""))
+                    if math.isfinite(parsed):
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    last = number("lastPrice", "last_price", "ltp")
+    previous = number("previousClose", "prevClose", "previous_close", "closePrice")
+    change = number("change", "netChange", "net_change")
+    pct = number("pChange", "percentChange", "change_pct")
+    if last is None or last <= 0 or last > 200:
+        raise RuntimeError("NSE USDINR quote failed price validation")
+    if previous is not None and previous > 0:
+        if change is None:
+            change = last - previous
+        if pct is None:
+            pct = change / previous * 100.0
+    else:
+        previous, change, pct = None, None, None
+    return {
+        "last_price": last,
+        "previous_close": previous,
+        "change": change,
+        "change_pct": pct,
+        "symbol": "USDINR FUT",
+        "trading_symbol": f"USDINR FUT {expiry.strftime('%d %b %y').upper()}",
+        "expiry": expiry.isoformat(),
+        "exchange": "NSE",
+        "source": "NSE Currency Derivatives",
+        "frequency": "NSE exchange quote; refreshed on dashboard polling",
+        "as_of": datetime.now(IST).isoformat(),
+    }
+
+
 def _fred_dgs10_latest():
     """Fallback to the official daily FRED DGS10 series; never label it intraday."""
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
@@ -835,13 +939,18 @@ def macro_quotes(_: str = Depends(_auth)):
         result["crude_oil"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
             "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
     try:
-        contract = _resolve_usdinr_future_instrument()
-        item = _quote_payload(market_service, contract["instrument_key"])
-        result["usd_inr"] = {**_normalise_market_quote(item), **contract,
-            "symbol": "USDINR FUT", "source": f"Upstox {contract.get('exchange', 'NSE')} futures"}
+        # USDINR is deliberately sourced directly from NSE. Do not request or
+        # fall back to Upstox for this instrument: its currency-futures LTP was
+        # returning invalid zero values in the dashboard.
+        result["usd_inr"] = _nse_usdinr_future_snapshot()
     except Exception as exc:
-        result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
-            "note": "Uses the nearest unexpired USDINR FUT contract from the NSE currency-futures master; set USDINR_INSTRUMENT_KEY only for a manual override."}
+        result["usd_inr"] = {
+            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "symbol": "USDINR FUT",
+            "source": "NSE Currency Derivatives",
+            "frequency": "Unavailable",
+            "note": "NSE quote unavailable or blocked. No Upstox fallback is used; no zero price or fabricated percentage change is displayed.",
+        }
     return result
 
 @app.get("/api/index-ticker")
