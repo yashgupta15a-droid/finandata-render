@@ -1406,32 +1406,112 @@ def _payoff_value_at(curve, underlying):
     return round(pts[-1][1], 2) if x == pts[-1][0] else None
 
 
-def _positions_payoff_spot(underlying, expiry):
-    """Read current underlying spot from the matching option chain."""
+def _positions_payoff_market_snapshot(underlying, expiry):
+    """Read spot and per-contract IVs from the live Upstox option chain."""
     try:
         _symbol, _key, _contracts, rows = option_desk._chain(underlying, expiry)
         values = [float(row.get("underlying_spot_price")) for row in rows
                   if row.get("underlying_spot_price") not in (None, "", 0, "0")]
-        return values[0] if values else None
-    except Exception:
-        return None
+        ivs = {}
+        for row in rows:
+            try:
+                strike = float(row.get("strike_price") or 0)
+            except (TypeError, ValueError):
+                continue
+            for side in ("CE", "PE"):
+                try:
+                    iv = option_desk._opt(row, side).get("iv")
+                    if iv is not None and float(iv) > 0:
+                        ivs[(round(strike, 4), side)] = float(iv)
+                except Exception:
+                    pass
+        return {"spot": values[0] if values else None, "ivs": ivs,
+                "source": "Upstox option chain", "as_of": datetime.now(IST).isoformat()}
+    except Exception as exc:
+        return {"spot": None, "ivs": {}, "source": "Unavailable", "error": str(exc),
+                "as_of": datetime.now(IST).isoformat()}
+
+
+def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=31):
+    """Daily calendar-date MTM curves using Black-Scholes and live chain IV snapshots."""
+    if not spot or float(spot) <= 0:
+        return [], "Daily MTM unavailable: current underlying spot could not be retrieved."
+    try:
+        expiry_date = date.fromisoformat(str(expiry)[:10])
+    except ValueError:
+        return [], "Daily MTM unavailable: expiry date could not be parsed."
+    today = datetime.now(IST).date()
+    if expiry_date < today:
+        return [], "Daily MTM unavailable: the selected expiry has passed."
+    days_left = (expiry_date - today).days
+    if days_left > 120:
+        return [], "Daily MTM unavailable: selected expiry is more than 120 calendar days away."
+    model_legs = []
+    for leg in legs:
+        try:
+            iv = float(leg.get("iv") or 0)
+        except (TypeError, ValueError):
+            iv = 0.0
+        if iv > 3:
+            iv /= 100.0
+        iv += float(iv_shift or 0.0) / 100.0
+        if iv <= 0.01 or iv > 5:
+            return [], f"Daily MTM unavailable: valid live implied volatility is missing for {leg.get('symbol') or leg.get('strike')} {leg.get('type')}."
+        model_legs.append((leg, iv))
+    strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
+    center = float(spot)
+    span = max(center * 0.06, (max(strikes)-min(strikes))*1.5 if strikes else 0, 100.0)
+    lo, hi = max(0.0, center-span), center+span
+    rate = float(os.getenv("STRATEGY_RISK_FREE_RATE", "0.06"))
+    scenarios = []
+    for elapsed in range(days_left + 1):
+        scenario_date = today + timedelta(days=elapsed)
+        remaining = max((expiry_date-scenario_date).days, 0)
+        years = remaining / 365.0
+        curve = []
+        for i in range(points):
+            underlying = lo + (hi-lo)*i/(points-1)
+            pnl = 0.0
+            for leg, iv in model_legs:
+                theoretical = _bs_option_value(underlying, float(leg["strike"]), years, iv,
+                                              str(leg.get("type") or "").upper(), rate)
+                entry = float(leg.get("price", leg.get("average_price", 0)) or 0)
+                qty = abs(float(leg.get("quantity") or 0))
+                pnl += ((entry-theoretical) if str(leg.get("action") or "SELL").upper()=="SELL"
+                        else (theoretical-entry))*qty
+            curve.append({"underlying": round(underlying, 2), "pnl": round(pnl, 2)})
+        scenarios.append({"date": scenario_date.isoformat(), "days_elapsed": elapsed,
+                          "days_remaining": remaining,
+                          "label": f"{scenario_date.strftime('%d %b %Y')} · {remaining} calendar DTE",
+                          "payoff": curve, "breakevens": _payoff_breakevens(curve),
+                          "pnl_at_spot": _payoff_value_at(curve, spot)})
+    return scenarios, ("Indicative daily Black–Scholes MTM. Live Upstox IV is held constant for each leg; "
+                       "risk-free rate uses STRATEGY_RISK_FREE_RATE (default 6%), dividend yield is zero. "
+                       "Calendar dates include weekends; no charges, slippage, IV/skew changes or early-exercise effects. "
+                       "Not a live MTM forecast.")
+
 
 @app.get("/api/positions/payoff")
-def positions_payoff(_: str = Depends(_auth)):
-    """Expiry payoff selector: portfolio, account/expiry, and individual option legs."""
+def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
+    """Expiry payoff plus daily indicative MTM scenarios for selected open option legs."""
+    if not math.isfinite(float(iv_shift)) or abs(float(iv_shift)) > 100:
+        raise HTTPException(status_code=400, detail="IV shift must be between -100 and +100 percentage points.")
     snap = copy_trading.positions_snapshot("ALL")
     grouped = {}
     account_groups = {}
     series = []
     unmatched = []
     individual_index = 0
-    spot_cache = {}
+    market_cache = {}
+
+    def market_snapshot(underlying, expiry):
+        key = (underlying, expiry)
+        if key not in market_cache:
+            market_cache[key] = _positions_payoff_market_snapshot(underlying, expiry)
+        return market_cache[key]
 
     def current_spot(underlying, expiry):
-        key = (underlying, expiry)
-        if key not in spot_cache:
-            spot_cache[key] = _positions_payoff_spot(underlying, expiry)
-        return spot_cache[key]
+        return market_snapshot(underlying, expiry).get("spot")
 
     for account in snap.get("accounts", []):
         account_key = account.get("key") or "UNKNOWN"
@@ -1466,6 +1546,7 @@ def positions_payoff(_: str = Depends(_auth)):
                 "account": account_label,
                 "symbol": str(symbol),
                 "position_greeks": pos_greeks,
+                "iv": market_snapshot(parsed["underlying"], parsed["expiry"])["ivs"].get((round(float(parsed["strike"]), 4), parsed["type"])),
             }
             key = (parsed["underlying"], parsed["expiry"])
             group = grouped.setdefault(key, {
@@ -1485,6 +1566,7 @@ def positions_payoff(_: str = Depends(_auth)):
             individual_curve = _payoff_curve([leg], parsed["strike"], points=81, span_pct=0.06)
             individual_breakevens = _payoff_breakevens(individual_curve)
             position_spot = current_spot(parsed["underlying"], parsed["expiry"])
+            position_daily_scenarios, position_daily_note = _positions_daily_time_scenarios([leg], position_spot, parsed["expiry"], iv_shift=iv_shift)
             series.append({
                 "id": f"POSITION-{individual_index}",
                 "kind": "position",
@@ -1498,6 +1580,8 @@ def positions_payoff(_: str = Depends(_auth)):
                 "max_profit_in_sample": round(max(x["pnl"] for x in individual_curve), 2),
                 "max_loss_in_sample": round(min(x["pnl"] for x in individual_curve), 2),
                 "greeks": pos_greeks,
+                "daily_scenarios": position_daily_scenarios, "daily_model_note": position_daily_note,
+                "iv_shift": float(iv_shift or 0.0),
                 "note": "Single-position expiry payoff estimate using current net quantity and average price. Excludes charges, slippage and exercise costs.",
             })
 
@@ -1510,11 +1594,14 @@ def positions_payoff(_: str = Depends(_auth)):
         curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=121, span_pct=0.0)
         breakevens = _payoff_breakevens(curve)
         group_spot = current_spot(group["underlying"], group["expiry"])
+        daily_scenarios, daily_model_note = _positions_daily_time_scenarios(group["legs"], group_spot, group["expiry"], iv_shift=iv_shift)
         result = {
             "underlying": group["underlying"], "expiry": group["expiry"],
             "spot": group_spot, "pnl_at_spot": _payoff_value_at(curve, group_spot),
             "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
             "legs": group["legs"], "payoff": curve, "breakevens": breakevens,
+            "daily_scenarios": daily_scenarios, "daily_model_note": daily_model_note,
+            "iv_shift": float(iv_shift or 0.0),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
             "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded.",
@@ -1535,6 +1622,7 @@ def positions_payoff(_: str = Depends(_auth)):
         curve = _payoff_curve(group["legs"], (max(0, min(strikes)-span) + max(strikes)+span) / 2,
                               points=121, span_pct=0.0)
         account_spot = current_spot(underlying, expiry)
+        account_daily_scenarios, account_daily_note = _positions_daily_time_scenarios(group["legs"], account_spot, expiry, iv_shift=iv_shift)
         series.append({
             "id": f"ACCOUNT-{account_key}-{underlying}-{expiry}",
             "kind": "account",
@@ -1543,6 +1631,8 @@ def positions_payoff(_: str = Depends(_auth)):
             "account": group["account"], "account_key": account_key,
             "legs_count": len(group["legs"]), "legs": group["legs"],
             "payoff": curve, "breakevens": _payoff_breakevens(curve),
+            "daily_scenarios": account_daily_scenarios, "daily_model_note": account_daily_note,
+            "iv_shift": float(iv_shift or 0.0),
             "spot": account_spot, "pnl_at_spot": _payoff_value_at(curve, account_spot),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
