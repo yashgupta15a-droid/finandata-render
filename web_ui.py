@@ -1432,7 +1432,7 @@ def _positions_payoff_market_snapshot(underlying, expiry):
                 "as_of": datetime.now(IST).isoformat()}
 
 
-def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=31):
+def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=121):
     """Daily calendar-date MTM curves using Black-Scholes and live chain IV snapshots."""
     if not spot or float(spot) <= 0:
         return [], "Daily MTM unavailable: current underlying spot could not be retrieved."
