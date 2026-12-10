@@ -1139,7 +1139,12 @@ def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
     for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
         strike = float(row.get("strike_price") or 0)
         ce, pe = option_desk._opt(row, "CE"), option_desk._opt(row, "PE")
-        data.append({"strike": strike, "ce": ce, "pe": pe})
+        ce_lot, ce_meta = option_desk._lot_and_meta(_contracts, expiry, strike, "CE")
+        pe_lot, pe_meta = option_desk._lot_and_meta(_contracts, expiry, strike, "PE")
+        data.append({"strike": strike, "ce": ce, "pe": pe,
+                     "ce_lot_size": ce_lot, "pe_lot_size": pe_lot,
+                     "ce_tick_size": float(ce_meta.get("tick_size") or 0.05),
+                     "pe_tick_size": float(pe_meta.get("tick_size") or 0.05)})
     return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
             "as_of": datetime.now(IST).isoformat(), "rows": data}
 

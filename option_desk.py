@@ -330,17 +330,10 @@ def _lot_and_meta(contracts, expiry, strike, opt_type):
     return int(row["lot_size"]), row
 
 
-def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, allow_naked=False, leg_side=None):
+def _delta_candidate(symbol, expiry, lots=1):
     sym, _, contracts, rows = _chain(symbol, expiry)
     if lots < 1 or lots > MAX_LOTS:
         raise DeskError(f"Strategy size must be between 1 and configured MANUAL_TRADE_MAX_LOTS={MAX_LOTS} lots.")
-    try:
-        delta_min, delta_max = float(delta_min), float(delta_max)
-    except (TypeError, ValueError):
-        raise DeskError("Delta band must contain numeric absolute-delta limits.")
-    if not (0 < delta_min < delta_max <= 1):
-        raise DeskError("Delta band must satisfy 0 < minimum < maximum ≤ 1.")
-    target_delta = (delta_min + delta_max) / 2
     spots = [float(x.get("underlying_spot_price")) for x in rows if x.get("underlying_spot_price")]
     if not spots: raise DeskError("Spot price missing from option chain.")
     spot = spots[0]
@@ -358,47 +351,15 @@ def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, all
             except DeskError:
                 continue
             opt["lot_size"] = lot; opt["meta"] = meta
-            if side == "CE" and opt["strike"] > spot and delta_min <= abs(opt["delta"]) <= delta_max:
+            if side == "CE" and opt["strike"] > spot and 0.10 <= opt["delta"] <= 0.25:
                 dest.append(opt)
-            if side == "PE" and opt["strike"] < spot and delta_min <= abs(opt["delta"]) <= delta_max:
+            if side == "PE" and opt["strike"] < spot and 0.10 <= abs(opt["delta"]) <= 0.25:
                 dest.append(opt)
     if not calls or not puts:
-        raise DeskError(f"No sufficiently liquid OTM CE/PE pair found in {delta_min:.2f}–{delta_max:.2f} absolute delta band. No strategy suggested.")
-    if leg_side:
-        leg_side = str(leg_side).upper()
-        if leg_side not in ("CE", "PE"):
-            raise DeskError("Single-leg side must be CE or PE.")
-        pool = calls if leg_side == "CE" else puts
-        if not pool:
-            raise DeskError(f"No sufficiently liquid OTM {leg_side} found in {delta_min:.2f}–{delta_max:.2f} absolute delta band. No strategy suggested.")
-        selected = min(pool, key=lambda x: abs(abs(x["delta"]) - target_delta))
-        lot = selected["lot_size"]
-        credit = selected["bid"]
-        if credit <= 0:
-            raise DeskError("Estimated single-leg credit is not positive after bid/ask.")
-        leg = {**selected, "action": "SELL", "price": round(selected["bid"], 2),
-               "role": f"short {'call' if leg_side == 'CE' else 'put'}"}
-        leg["quantity"] = lot * lots
-        return {"symbol": sym, "expiry": expiry, "spot": spot, "lots": lots, "lot_size": lot,
-                "strategy": f"SINGLE_LEG_SHORT_{leg_side}", "credit_points": credit,
-                "max_profit": credit * lot * lots, "max_loss": None,
-                "net_delta": -selected["delta"] * lot * lots,
-                "delta_min": delta_min, "delta_max": delta_max, "legs": [leg]}
-    ce = min(calls, key=lambda x: abs(abs(x["delta"]) - target_delta))
-    pe = min(puts, key=lambda x: abs(abs(x["delta"]) - target_delta))
+        raise DeskError("No sufficiently liquid OTM CE/PE pair found in 0.10–0.25 absolute delta band. No strategy suggested.")
+    ce = min(calls, key=lambda x: abs(x["delta"] - 0.16))
+    pe = min(puts, key=lambda x: abs(abs(x["delta"]) - 0.16))
     if ce["lot_size"] != pe["lot_size"]: raise DeskError("Call and put lot sizes differ; strategy preview blocked.")
-    lot=ce["lot_size"]
-    if allow_naked:
-        credit = ce["bid"] + pe["bid"]
-        if credit <= 0: raise DeskError("Estimated naked strangle credit is not positive after bid/ask.")
-        legs=[{**pe,"action":"SELL","price":round(pe["bid"],2),"role":"short put"},
-              {**ce,"action":"SELL","price":round(ce["bid"],2),"role":"short call"}]
-        for leg in legs: leg["quantity"]=lot*lots
-        net_delta=(-ce["delta"]-pe["delta"])*lot*lots
-        return {"symbol":sym,"expiry":expiry,"spot":spot,"lots":lots,"lot_size":lot,
-                "strategy":"NAKED_SHORT_STRANGLE","credit_points":credit,
-                "max_profit":credit*lot*lots,"max_loss":None,"net_delta":net_delta,
-                "delta_min":delta_min,"delta_max":delta_max,"legs":legs}
     width = float(os.getenv("DELTA_CONDOR_WING_WIDTH", "100"))
     lc_pool = [x for x in rows if float(x.get("strike_price") or 0) >= ce["strike"] + width]
     lp_pool = [x for x in rows if float(x.get("strike_price") or 0) <= pe["strike"] - width]
@@ -417,6 +378,7 @@ def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, all
         if not choices: raise DeskError(f"No liquid protective {side} wing with valid Greeks and quotes.")
         return min(choices,key=lambda x:x["strike"]) if side=="CE" else max(choices,key=lambda x:x["strike"])
     lc=wing(lc_pool,"CE"); lp=wing(lp_pool,"PE")
+    lot=ce["lot_size"]
     if any(x["lot_size"]!=lot for x in (pe,lc,lp)): raise DeskError("Selected legs have inconsistent lot sizes.")
     credit=ce["bid"]+pe["bid"]-lc["ask"]-lp["ask"]
     max_width=max(lc["strike"]-ce["strike"],pe["strike"]-lp["strike"])
@@ -436,8 +398,8 @@ def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25, all
     ]
     for leg in legs: leg["quantity"]=lot*lots
     return {"symbol":sym,"expiry":expiry,"spot":spot,"lots":lots,"lot_size":lot,
-            "strategy":"IRON_CONDOR","credit_points":credit,"max_profit":max_profit,"max_loss":max_loss,
-            "net_delta":net_delta,"delta_min":delta_min,"delta_max":delta_max,"legs":legs}
+            "credit_points":credit,"max_profit":max_profit,"max_loss":max_loss,
+            "net_delta":net_delta,"legs":legs}
 
 
 def delta_neutral_text(symbol, expiry, lots=1):
@@ -511,24 +473,23 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
     if spread > SPREAD_LIMIT: raise DeskError(f"Bid/ask spread {spread:.1%} exceeds MANUAL_TRADE_MAX_SPREAD_PCT={SPREAD_LIMIT:.0%}.")
     qty = lot * parsed["lots"]
     quote_reference_price = float(opt["bid"] if parsed["transaction_type"] == "SELL" else opt["ask"])
-    requested_order_type = str(order_type or "LIMIT").strip().upper()
-    if requested_order_type not in ("LIMIT", "MARKET"):
+    order_type = str(order_type or "LIMIT").upper().strip()
+    if order_type not in ("LIMIT", "MARKET"):
         raise DeskError("Order type must be LIMIT or MARKET.")
     price = quote_reference_price
-    if requested_order_type == "LIMIT":
-        if limit_price is not None:
-            try:
-                manual_price = float(limit_price)
-            except (TypeError, ValueError):
-                raise DeskError("Enter a valid positive limit price.")
-            if not 0 < manual_price < 1_000_000:
-                raise DeskError("Limit price must be greater than zero.")
-            # Preserve the user's exact limit price. The broker/exchange remains
-            # authoritative for contract tick validation at order placement.
-            price = round(manual_price, 2)
-    else:
-        # Market orders carry no user-entered limit price; broker API receives 0.
+    if order_type == "MARKET":
         price = 0.0
+    elif limit_price is not None:
+        try:
+            manual_price = float(limit_price)
+        except (TypeError, ValueError):
+            raise DeskError("Enter a valid positive limit price.")
+        if not 0 < manual_price < 1_000_000:
+            raise DeskError("Limit price must be greater than zero.")
+        price = round(manual_price, 2)
+    tick=float(meta.get("tick_size") or 0.05)
+    if order_type == "LIMIT" and tick > 0 and abs(price / tick - round(price / tick)) > 1e-6:
+        raise DeskError(f"Limit price must follow the contract tick size of ₹{tick:g}.")
     mode = str(execution_mode or "live").strip().lower()
     if mode not in ("paper", "live"):
         raise DeskError("Execution mode must be paper or live.")
@@ -543,9 +504,8 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
                "exchange": "MCX" if sym == GOLDM_SYMBOL else "NSE",
                "segment": "MCX_FO" if sym == GOLDM_SYMBOL else "NSE_FO",
                "lot_size": lot, "quantity": qty, "upstox_quantity": parsed["lots"] if sym == GOLDM_SYMBOL else qty,
-               "tick_size": float(meta.get("tick_size") or 0.05),
+               "tick_size": float(meta.get("tick_size") or 0.05), "order_type": order_type,
                "limit_price": round(price,2),
-               "order_type": requested_order_type,
                "quote_reference_price": round(quote_reference_price,2),
                "bid": opt["bid"], "ask": opt["ask"], "ltp": opt["ltp"],
                "delta": opt["delta"], "iv": opt["iv"], "targets": target_keys,
@@ -557,19 +517,15 @@ def create_preview(path, chat_id, instruction, targets=None, execution_mode="liv
     with _db(path) as c:
         c.execute("INSERT INTO option_trade_previews(preview_id,chat_id,payload,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
                   (pid,str(chat_id),json.dumps(payload),"PREVIEW",created.isoformat(),expires.isoformat()))
-    price_line = (f"Proposed LIMIT price: ₹{price:.2f}\n" if requested_order_type == "LIMIT"
-                  else "Order type: MARKET (broker executes at available market price)\n")
-    return (
-        f"FINANDATA ORDER PREVIEW {pid}\n{parsed['transaction_type']} {sym} {parsed['strike']:.0f} {parsed['option_type']} | Expiry {expiry}\n"
-        f"Requested size: {parsed['lots']} lots × {lot} = {qty} units per account\n"
-        f"Snapshot: bid ₹{opt['bid']:.2f} | ask ₹{opt['ask']:.2f} | LTP ₹{opt['ltp']:.2f} | Δ {_fmt_num(opt['delta'],3)} | IV {_fmt_num(opt['iv'],1)}\n"
-        + price_line
-        + f"Execution mode: {mode.upper()} {'(simulation only; no broker API calls)' if mode == 'paper' else '(real broker submission; all live gates apply)'}\n"
-        + f"Targets: {', '.join(target_keys)}\n"
-        + f"Accounts configured: MASTER={'yes' if copy_trading.MASTER_TOKEN else 'no'}, UPSTOX={'yes' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'no'}, UPSTOX2={'yes' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'no'}, ZERODHA={'yes' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'no'}\n"
-        + f"Preview expires: {expires.strftime('%H:%M:%S')} IST\n\n"
-        + ("No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm in the web terminal or with /tradeconfirm {pid}. Live-trading, risk and broker routing checks apply.")
-    )
+    return (f"FINANDATA ORDER PREVIEW {pid}\n{parsed['transaction_type']} {sym} {parsed['strike']:.0f} {parsed['option_type']} | Expiry {expiry}\n"
+            f"Requested size: {parsed['lots']} lots × {lot} = {qty} units per account\n"
+            f"Snapshot: bid ₹{opt['bid']:.2f} | ask ₹{opt['ask']:.2f} | LTP ₹{opt['ltp']:.2f} | Δ {_fmt_num(opt['delta'],3)} | IV {_fmt_num(opt['iv'],1)}\n"
+            + (f"Proposed LIMIT price: ₹{price:.2f}\n" if order_type == "LIMIT" else "Order type: MARKET · broker executes at available market price\n")
+            + f"Execution mode: {mode.upper()} {'(simulation only; no broker API calls)' if mode == 'paper' else '(real broker submission; all live gates apply)'}\n"
+            f"Targets: {', '.join(target_keys)}\n"
+            f"Accounts configured: MASTER={'yes' if copy_trading.MASTER_TOKEN else 'no'}, UPSTOX={'yes' if copy_trading.UPSTOX_FOLLOWER_TOKEN else 'no'}, UPSTOX2={'yes' if copy_trading.UPSTOX_FOLLOWER2_TOKEN else 'no'}, ZERODHA={'yes' if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN else 'no'}\n"
+            f"Preview expires: {expires.strftime('%H:%M:%S')} IST\n\n"
+            + (f"No broker order has been placed. Confirm this paper simulation in the web terminal." if mode == "paper" else f"No order has been placed. Confirm in the web terminal or with /tradeconfirm {pid}. Live-trading, risk and broker routing checks apply."))
 
 
 _ZERODHA_MCX_CACHE = {"day": None, "rows": None}
@@ -621,10 +577,9 @@ def _account_tokens():
 def _place_upstox(account, payload, leg, tag):
     token = _account_tokens().get(account)
     if not token: raise DeskError(f"{account} Upstox token is not configured.")
-    broker_order_type = str(payload.get("order_type") or "LIMIT").upper()
     order = {"quantity": int(payload.get("upstox_quantity", leg["quantity"])) if payload.get("exchange")=="MCX" else int(leg["quantity"]), "product": payload["product_upstox"],
-             "validity":"DAY", "price":float(leg.get("price", payload.get("limit_price", 0))) if broker_order_type == "LIMIT" else 0,
-             "tag":tag, "instrument_token":leg["instrument_key"], "order_type":broker_order_type,
+             "validity":"DAY", "price":float(leg["price"]) if payload.get("order_type", "LIMIT") == "LIMIT" else 0, "tag":tag,
+             "instrument_token":leg["instrument_key"], "order_type":payload.get("order_type", "LIMIT"),
              "transaction_type":leg["action"], "disclosed_quantity":0,
              "trigger_price":0, "is_amo":False, "slice":True}
     result = copy_trading._upstox_request("POST", "/v3/order/place", token, data=order, order=True, broker_label=account)
@@ -648,12 +603,10 @@ def _place_zerodha(payload, leg, tag):
         raise DeskError("Zerodha product must be MIS or NRML.")
     if payload.get("exchange") == "MCX" and product != "NRML":
         raise DeskError("Zerodha blocks MIS for GOLDM commodity options. Use NRML; the broker may apply contract-specific restrictions near expiry.")
-    broker_order_type = str(payload.get("order_type") or "LIMIT").upper()
     data = {"exchange":"MCX" if payload.get("exchange")=="MCX" else "NFO", "tradingsymbol":contract["tradingsymbol"],
             "transaction_type":leg["action"], "quantity":qty,
-            "product":product, "order_type":broker_order_type, "validity":"DAY",
-            "price":float(leg.get("price", payload.get("limit_price", 0))) if broker_order_type == "LIMIT" else 0,
-            "tag":tag[:20]}
+            "product":product, "order_type":payload.get("order_type", "LIMIT"), "validity":"DAY",
+            "price":float(leg["price"]) if payload.get("order_type", "LIMIT") == "LIMIT" else 0, "tag":tag[:20]}
     result = copy_trading._kite_request("POST", "/orders/regular", data)
     return str(result.get("order_id") or ""), result
 
