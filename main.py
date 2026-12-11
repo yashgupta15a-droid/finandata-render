@@ -1,5 +1,5 @@
 import os, time, json, logging, sqlite3, threading, signal, sys, uuid, re, hashlib, email.utils
-from datetime import datetime, date, time as dtime, timedelta
+from datetime import datetime, date, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 import requests, feedparser
@@ -21,7 +21,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 AUTHORIZED_CHAT_IDS = {x.strip() for x in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
-NEWS_SECONDS = int(os.getenv("NEWS_SECONDS", "300"))
+NEWS_SECONDS = int(os.getenv("NEWS_SECONDS", "180"))
 OPTION_SECONDS = int(os.getenv("OPTION_SECONDS", "300"))
 MARKET_OPEN = os.getenv("MARKET_OPEN", "09:15")
 MARKET_CLOSE = os.getenv("MARKET_CLOSE", "15:30")
@@ -45,26 +45,33 @@ if not TELEGRAM_TOKEN:
 TG = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 UP = "https://api.upstox.com"
 
-# Hybrid news stack: primary-source Indian feeds + global aggregator + legacy Google fallback.
-# TrueData's public product page confirms a News API delivered by WebSockets/webhooks,
-# but production endpoint/authentication details are issued after API onboarding; do not guess them.
+# Hybrid news stack: primary Indian sources, reputable global RSS, and optional API providers.
+# Provider keys are optional; never expose them in logs or browser responses.
 NEWS_FEEDS = {
     "NSE / Corporate Announcements": "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml",
     "NSE / Circulars": "https://nsearchives.nseindia.com/content/RSS/Circulars.xml",
     "RBI / Press Releases": "https://rbi.org.in/pressreleases_rss.xml",
     "RBI / Notifications": "https://rbi.org.in/notifications_rss.xml",
-    # Last-resort aggregator feeds retained for breadth during official-feed outages.
+    "BBC / World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "BBC / Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "CNBC / World Markets": "https://www.cnbc.com/id/100727362/device/rss/rss.html",
+    # Kept as last-resort feeds only; provider outages are recorded, not hidden.
     "Google fallback / Indian Markets": "https://news.google.com/rss/search?q=NIFTY+OR+Sensex+OR+Indian+stock+market&hl=en-IN&gl=IN&ceid=IN:en",
-    "Google fallback / Banking": "https://news.google.com/rss/search?q=Indian+banks+OR+BANK+NIFTY+OR+RBI+banking&hl=en-IN&gl=IN&ceid=IN:en",
+    "Google fallback / World Markets": "https://news.google.com/rss/search?q=global+markets+OR+Federal+Reserve+OR+China+economy+OR+crude+oil+OR+geopolitics&hl=en&gl=US&ceid=US:en",
 }
 GDELT_ENDPOINT = "https://api.gdeltproject.org/api/v2/doc/doc"
 GDELT_QUERIES = {
-    "Global / Macro": '(Federal Reserve OR US markets OR US inflation OR China economy OR global markets OR crude oil OR geopolitics)',
+    "Global / World & Macro": '(global markets OR Federal Reserve OR US economy OR China OR Europe OR geopolitics OR crude oil OR central bank)',
     "India / Markets": '(India stock market OR NIFTY OR RBI OR Indian economy OR Indian banks OR rupee)',
 }
+NEWS_PROVIDER_INTERVALS = {"newsdata": 300, "fmp": 900, "finnhub": 300, "gdelt": 900}
 NEWS_USER_AGENT = "FinandataNewsBot/2.0 (+https://finandata.example)"
-NEWS_TIMEOUT_SECONDS = int(os.getenv("NEWS_TIMEOUT_SECONDS", "15"))
-NEWS_RETRIES = max(1, int(os.getenv("NEWS_RETRIES", "3")))
+NEWS_TIMEOUT_SECONDS = int(os.getenv("NEWS_TIMEOUT_SECONDS", "8"))
+NEWS_RETRIES = max(1, int(os.getenv("NEWS_RETRIES", "1")))
+NEWS_MAX_AGE_HOURS = max(1, int(os.getenv("NEWS_MAX_AGE_HOURS", "48")))
+NEWSDATA_API_KEY = os.getenv("NEWSDATA_API_KEY", "").strip()
+FMP_API_KEY = os.getenv("FMP_API_KEY", "").strip()
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 POS = ["beat estimates", "strong results", "upgrade", "inflow", "easing", "growth", "record high", "surge", "rally", "bullish", "rate cut"]
 NEG = ["miss estimates", "downgrade", "outflow", "inflation", "sanction", "war", "crash", "fall", "selloff", "bearish", "rate hike", "default"]
 
@@ -97,9 +104,15 @@ def init_db():
                                    ("resolved_url", "TEXT"), ("article_status", "TEXT"),
                                    ("rss_summary", "TEXT"), ("market_impact", "TEXT"),
                                    ("impact_direction", "TEXT"), ("importance", "TEXT"),
-                                   ("impact_reason", "TEXT")):
+                                   ("impact_reason", "TEXT"), ("published_epoch", "REAL")):
             if column not in news_columns:
                 c.execute(f"ALTER TABLE news ADD COLUMN {column} {definition}")
+        # Backfill parseable publication timestamps from the legacy news table.
+        for legacy in c.execute("SELECT id,published FROM news WHERE published_epoch IS NULL AND COALESCE(published,'')<>''").fetchall():
+            parsed = _parse_news_timestamp(legacy["published"])
+            if parsed:
+                c.execute("UPDATE news SET published_epoch=? WHERE id=?", (parsed.timestamp(), legacy["id"]))
+        c.execute("CREATE INDEX IF NOT EXISTS idx_news_published_epoch ON news(published_epoch DESC)")
         c.execute("""CREATE TABLE IF NOT EXISTS market_data(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, payload TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS option_data(
@@ -189,51 +202,6 @@ def fetch_candles(key, interval=5):
 
     log.error("No intraday or recent historical candles returned for instrument key %s", key)
     return []
-
-
-def fetch_candles_history(key, interval=5, lookback_days=15):
-    """
-    Return merged recent historical + current intraday candles in newest-first
-    order, matching fetch_candles(). Historical data is required for stable
-    multi-period indicators such as EMA 200 and ADX 14.
-    """
-    if not key:
-        return []
-    encoded_key = quote(key, safe="")
-    end_date = now().date()
-    start_date = end_date - timedelta(days=max(7, int(lookback_days)))
-    merged = {}
-
-    # Historical V3 candles cover prior sessions; keep the intraday endpoint
-    # as the freshest source for today's developing session.
-    try:
-        path = (
-            f"/v3/historical-candle/{encoded_key}/minutes/{interval}/"
-            f"{end_date.isoformat()}/{start_date.isoformat()}"
-        )
-        data = up_get(path)
-        rows = data.get("candles", []) if isinstance(data, dict) else []
-        for row in rows:
-            if row and len(row) >= 6:
-                merged[str(row[0])] = row
-        log.info("Fetched %s historical %s-minute candles for %s", len(rows), interval, key)
-    except Exception as exc:
-        log.warning("Historical candles failed for %s (%sm): %s", key, interval, exc)
-
-    try:
-        path = f"/v3/historical-candle/intraday/{encoded_key}/minutes/{interval}"
-        data = up_get(path)
-        rows = data.get("candles", []) if isinstance(data, dict) else []
-        for row in rows:
-            if row and len(row) >= 6:
-                merged[str(row[0])] = row
-        log.info("Fetched %s current intraday candles for %s", len(rows), key)
-    except Exception as exc:
-        log.warning("Intraday candles failed for %s (%sm): %s", key, interval, exc)
-
-    if not merged:
-        return []
-    return [merged[k] for k in sorted(merged.keys(), reverse=True)]
 
 
 def fetch_daily_candles(key, lookback_days=60):
@@ -508,22 +476,35 @@ def summarise_news_row(row):
     return summary, tags["sentiment"]
 
 
-def _news_time_label(value):
-    if not value:
-        return "Time unavailable"
+def _parse_news_timestamp(value):
+    """Normalize common RSS, ISO-8601, Unix and GDELT timestamps to aware IST."""
+    if value in (None, ""):
+        return None
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
+            number = float(value)
+            if number > 10_000_000_000:
+                number /= 1000.0
+            return datetime.fromtimestamp(number, tz=timezone.utc).astimezone(IST)
+        raw = str(value).strip()
+        # GDELT timestamps: 20261211T104500Z (sometimes without trailing Z).
+        if re.fullmatch(r"\d{8}T\d{6}Z?", raw):
+            parsed = datetime.strptime(raw.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+        else:
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = email.utils.parsedate_to_datetime(raw)
         if parsed.tzinfo is None:
-            return parsed.strftime("%d %b %Y")
-        return parsed.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(IST)
     except Exception:
-        try:
-            parsed = email.utils.parsedate_to_datetime(str(value))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=IST)
-            return parsed.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
-        except Exception:
-            return str(value)[:40]
+        return None
+
+
+def _news_time_label(value):
+    parsed = _parse_news_timestamp(value)
+    return parsed.strftime("%d %b %Y, %I:%M %p IST") if parsed else "Time unavailable"
 
 
 def _news_executive_takeaway(items, counts):
@@ -576,10 +557,12 @@ def _news_executive_takeaway(items, counts):
 
 def latest_news(limit=NEWS_LIMIT, cluster=None):
     """Institutional-style Telegram news brief with sentiment clusters and impact tags."""
+    cutoff = now().timestamp() - NEWS_MAX_AGE_HOURS * 3600
     with db() as c:
-        rows = c.execute("SELECT * FROM news ORDER BY id DESC LIMIT ?", (max(limit, 1),)).fetchall()
+        rows = c.execute("SELECT * FROM news WHERE published_epoch >= ? ORDER BY published_epoch DESC, id DESC LIMIT ?",
+                         (cutoff, max(limit, 1))).fetchall()
     if not rows:
-        return "FINANDATA | NEWS INTELLIGENCE\nNo news collected yet."
+        return f"FINANDATA | NEWS INTELLIGENCE\nNo timestamp-verified headlines within the last {NEWS_MAX_AGE_HOURS} hours. Check /newsstatus and provider credentials."
     grouped = {"Positive": [], "Negative": [], "Neutral": []}
     overview_items = []
     seen = set()
@@ -682,6 +665,29 @@ def ingest_truedata_news(payload):
     return inserted
 
 
+def _safe_news_error(exc):
+    """Redact provider credentials from exceptions before logging or storing health details."""
+    message = str(exc)
+    for secret in (NEWSDATA_API_KEY, FMP_API_KEY, FINNHUB_API_KEY):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    message = re.sub(r"(?i)(apikey|token)=([^&\s]+)", r"\1=[redacted]", message)
+    return f"{type(exc).__name__}: {message[:220]}"
+
+
+def _news_poll_due(key, min_interval):
+    """Persistent per-provider throttle shared by bot and web worker processes."""
+    setting_key = "news_last_poll_" + key
+    stamp = now().timestamp()
+    with db() as c:
+        row = c.execute("SELECT value FROM settings WHERE key=?", (setting_key,)).fetchone()
+        last = float(row["value"]) if row and str(row["value"]).replace(".", "", 1).isdigit() else 0.0
+        if stamp - last < min_interval:
+            return False
+        c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (setting_key, str(stamp)))
+    return True
+
+
 def _store_news_item(category, title, link, source_name, published="", excerpt=""):
     title = BeautifulSoup(str(title or ""), "html.parser").get_text(" ", strip=True).strip()
     if not title:
@@ -689,36 +695,58 @@ def _store_news_item(category, title, link, source_name, published="", excerpt="
     link = str(link or "").strip()
     source_name = clean_source_name(source_name, link)
     excerpt = BeautifulSoup(str(excerpt or ""), "html.parser").get_text(" ", strip=True)
+    parsed = _parse_news_timestamp(published)
+    current = now()
+    if parsed:
+        age_seconds = (current - parsed).total_seconds()
+        if age_seconds < -600:
+            log.info("Skipping future-dated news item from %s: %s", source_name, title[:120])
+            return 0
+        if age_seconds > NEWS_MAX_AGE_HOURS * 3600:
+            return 0
+        published_text = parsed.isoformat()
+        published_epoch = parsed.timestamp()
+    else:
+        # Keep timestamp-less items explicitly unverified; never pretend collection time is publication time.
+        published_text = ""
+        published_epoch = None
     with db() as c:
+        existing = c.execute("SELECT id,published_epoch FROM news WHERE title=? COLLATE NOCASE", (title,)).fetchone()
+        if existing:
+            old_epoch = existing["published_epoch"]
+            if published_epoch is not None and (old_epoch is None or published_epoch > float(old_epoch)):
+                c.execute("""UPDATE news SET published=?,published_epoch=?,category=?,link=?,source=?,
+                             collected_at=?,rss_summary=? WHERE id=?""",
+                          (published_text, published_epoch, category, link, source_name, current.isoformat(), excerpt, existing["id"]))
+            return 0
         cur = c.execute("""INSERT OR IGNORE INTO news
-            (published,category,title,link,source,score,collected_at,rss_summary)
-            VALUES(?,?,?,?,?,?,?,?)""",
-            (str(published or ""), category, title, link, source_name,
-             sentiment(title), now().isoformat(), excerpt))
+            (published,published_epoch,category,title,link,source,score,collected_at,rss_summary)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (published_text, published_epoch, category, title, link, source_name,
+             sentiment(title), current.isoformat(), excerpt))
         return cur.rowcount
 
 
-def _request_with_retry(url, *, params=None):
+def _request_with_retry(url, *, params=None, headers=None):
     last_error = None
+    request_headers = {"User-Agent": NEWS_USER_AGENT,
+        "Accept": "application/rss+xml, application/atom+xml, application/json, text/xml, */*"}
+    if headers:
+        request_headers.update(headers)
     for attempt in range(NEWS_RETRIES):
         try:
-            response = requests.get(
-                url, params=params,
-                headers={"User-Agent": NEWS_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/json, text/xml, */*"},
-                timeout=NEWS_TIMEOUT_SECONDS,
-            )
+            response = requests.get(url, params=params, headers=request_headers, timeout=NEWS_TIMEOUT_SECONDS)
             response.raise_for_status()
             return response
         except requests.RequestException as exc:
             last_error = exc
             status = getattr(getattr(exc, "response", None), "status_code", None)
-            # Do not hammer a source during an outage or rate limit.
             if attempt + 1 < NEWS_RETRIES:
                 retry_after = getattr(getattr(exc, "response", None), "headers", {}).get("Retry-After")
                 try:
-                    delay = min(30.0, float(retry_after)) if retry_after else min(12.0, 1.5 * (2 ** attempt))
+                    delay = min(30.0, float(retry_after)) if retry_after else min(8.0, 1.5 * (2 ** attempt))
                 except (TypeError, ValueError):
-                    delay = min(12.0, 1.5 * (2 ** attempt))
+                    delay = min(8.0, 1.5 * (2 ** attempt))
                 if status not in (429, 500, 502, 503, 504) and status is not None:
                     break
                 time.sleep(delay)
@@ -737,63 +765,152 @@ def _collect_rss_news():
                 log.warning("RSS parse warning for %s: %s", category, getattr(feed, "bozo_exception", "unknown"))
             entries = getattr(feed, "entries", []) or []
             fetched += len(entries)
-            _record_news_source_health(category, "OK", len(entries), "")
-            if not entries:
-                log.warning("RSS feed returned zero entries: %s (HTTP %s)", category, response.status_code)
+            _record_news_source_health(category, "OK" if entries else "EMPTY", len(entries), "")
             for item in entries[:NEWS_LIMIT]:
                 source_obj = item.get("source", {})
                 raw_source = source_obj.get("title", "") if isinstance(source_obj, dict) else ""
                 link = item.get("link", "")
                 source = raw_source or ("Google News" if "news.google.com" in url else category.split(" / ")[0])
-                inserted += _store_news_item(
-                    category, item.get("title", ""), link, source,
-                    item.get("published", item.get("updated", "")), item.get("summary", ""))
+                published = item.get("published") or item.get("updated") or ""
+                if not published and item.get("published_parsed"):
+                    try:
+                        published = datetime(*item.published_parsed[:6], tzinfo=timezone.utc).isoformat()
+                    except Exception:
+                        published = ""
+                inserted += _store_news_item(category, item.get("title", ""), link, source, published, item.get("summary", ""))
         except Exception as exc:
             failed += 1
-            _record_news_source_health(category, "ERROR", 0, f"{type(exc).__name__}: {exc}")
-            log.warning("News source unavailable: %s | %s: %s", category, type(exc).__name__, str(exc)[:240])
+            _record_news_source_health(category, "ERROR", 0, _safe_news_error(exc))
+            log.warning("News source unavailable: %s | %s: %s", category, type(exc).__name__, str(exc)[:200])
     return fetched, inserted, failed
 
 
+def _collect_newsdata_market():
+    source = "NewsData.io / Global Market News"
+    if not NEWSDATA_API_KEY:
+        _record_news_source_health(source, "NOT_CONFIGURED", 0, "Set NEWSDATA_API_KEY in Render environment.")
+        return 0, 0, 0
+    if not _news_poll_due("newsdata", NEWS_PROVIDER_INTERVALS["newsdata"]):
+        return 0, 0, 0
+    try:
+        response = _request_with_retry("https://newsdata.io/api/2/market", params={
+            "apikey": NEWSDATA_API_KEY, "language": "en", "size": 50, "sort": "pubdatedesc"})
+        payload = response.json()
+        if str(payload.get("status", "")).lower() == "error":
+            raise RuntimeError(str(payload.get("results") or payload.get("message") or "NewsData API error")[:200])
+        articles = payload.get("results", []) if isinstance(payload, dict) else []
+        inserted = 0
+        for item in articles if isinstance(articles, list) else []:
+            if not isinstance(item, dict):
+                continue
+            inserted += _store_news_item("Global / Market News", item.get("title"), item.get("link"),
+                item.get("source_name") or item.get("source_id") or "NewsData.io",
+                item.get("pubDate") or item.get("pubdate") or item.get("published_at"),
+                item.get("description") or item.get("content") or "")
+        _record_news_source_health(source, "OK" if articles else "EMPTY", len(articles), "")
+        return len(articles), inserted, 0
+    except Exception as exc:
+        _record_news_source_health(source, "ERROR", 0, _safe_news_error(exc))
+        log.warning("NewsData market feed failed: %s", _safe_news_error(exc))
+        return 0, 0, 1
+
+
+def _collect_fmp_news():
+    source = "FMP / Latest Stock News"
+    if not FMP_API_KEY:
+        _record_news_source_health(source, "NOT_CONFIGURED", 0, "Set FMP_API_KEY in Render environment.")
+        return 0, 0, 0
+    if not _news_poll_due("fmp", NEWS_PROVIDER_INTERVALS["fmp"]):
+        return 0, 0, 0
+    try:
+        response = _request_with_retry("https://financialmodelingprep.com/stable/news/stock-latest",
+            params={"page": 0, "limit": 50, "apikey": FMP_API_KEY})
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise RuntimeError(str(payload.get("message", "Unexpected FMP response"))[:200] if isinstance(payload, dict) else "Unexpected FMP response")
+        inserted = 0
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            inserted += _store_news_item("Global / Financial Markets", item.get("title"), item.get("url"),
+                item.get("publisher") or item.get("site") or "FMP",
+                item.get("publishedDate") or item.get("published_at"), item.get("text") or "")
+        _record_news_source_health(source, "OK" if payload else "EMPTY", len(payload), "")
+        return len(payload), inserted, 0
+    except Exception as exc:
+        _record_news_source_health(source, "ERROR", 0, _safe_news_error(exc))
+        log.warning("FMP news feed failed: %s", _safe_news_error(exc))
+        return 0, 0, 1
+
+
+def _collect_finnhub_news():
+    source = "Finnhub / General News"
+    if not FINNHUB_API_KEY:
+        _record_news_source_health(source, "NOT_CONFIGURED", 0, "Set FINNHUB_API_KEY in Render environment.")
+        return 0, 0, 0
+    if not _news_poll_due("finnhub", NEWS_PROVIDER_INTERVALS["finnhub"]):
+        return 0, 0, 0
+    try:
+        response = _request_with_retry("https://finnhub.io/api/v1/news", params={"category": "general"},
+            headers={"X-Finnhub-Token": FINNHUB_API_KEY})
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise RuntimeError("Unexpected Finnhub response")
+        inserted = 0
+        for item in payload[:50]:
+            if not isinstance(item, dict):
+                continue
+            inserted += _store_news_item("World / General News", item.get("headline"), item.get("url"),
+                item.get("source") or "Finnhub", item.get("datetime"), item.get("summary") or "")
+        _record_news_source_health(source, "OK" if payload else "EMPTY", len(payload), "")
+        return len(payload), inserted, 0
+    except Exception as exc:
+        _record_news_source_health(source, "ERROR", 0, _safe_news_error(exc))
+        log.warning("Finnhub general news failed: %s", _safe_news_error(exc))
+        return 0, 0, 1
+
+
 def _collect_gdelt_news():
-    """Global + India news backup via GDELT DOC 2.0 JSON article search."""
+    """Rate-limited global/India backup via GDELT DOC 2.0."""
+    source = "GDELT / Global & India"
+    if not _news_poll_due("gdelt", NEWS_PROVIDER_INTERVALS["gdelt"]):
+        return 0, 0, 0
     fetched = inserted = failed = 0
-    for query_index, (category, query) in enumerate(GDELT_QUERIES.items()):
+    for category, query in GDELT_QUERIES.items():
         try:
-            if query_index:
-                time.sleep(5.0)
             response = _request_with_retry(GDELT_ENDPOINT, params={
                 "query": query, "mode": "ArtList", "format": "json",
-                "maxrecords": min(NEWS_LIMIT, 50), "timespan": "1d", "sort": "DateDesc",
-            })
+                "maxrecords": min(NEWS_LIMIT, 30), "timespan": "24h", "sort": "DateDesc"})
             payload = response.json()
             articles = payload.get("articles", []) if isinstance(payload, dict) else []
             fetched += len(articles)
-            _record_news_source_health(f"GDELT | {category}", "OK", len(articles), "")
-            for article in articles[:NEWS_LIMIT]:
+            _record_news_source_health(f"GDELT | {category}", "OK" if articles else "EMPTY", len(articles), "")
+            for article in articles if isinstance(articles, list) else []:
                 if not isinstance(article, dict):
                     continue
-                title = article.get("title") or article.get("name") or ""
-                link = article.get("url") or article.get("link") or ""
-                source = article.get("domain") or article.get("sourceCountry") or "GDELT"
-                published = article.get("seendate") or article.get("seenDate") or article.get("date") or ""
-                inserted += _store_news_item(category, title, link, source, published, article.get("excerpt", ""))
+                inserted += _store_news_item(category, article.get("title") or article.get("name"),
+                    article.get("url") or article.get("link"), article.get("domain") or "GDELT",
+                    article.get("seendate") or article.get("seenDate") or article.get("date"), article.get("excerpt") or "")
         except Exception as exc:
             failed += 1
-            _record_news_source_health(f"GDELT | {category}", "ERROR", 0, f"{type(exc).__name__}: {exc}")
-            log.warning("GDELT source unavailable: %s | %s: %s", category, type(exc).__name__, str(exc)[:240])
+            _record_news_source_health(f"GDELT | {category}", "ERROR", 0, _safe_news_error(exc))
+            log.warning("GDELT source unavailable: %s | %s", category, _safe_news_error(exc))
     return fetched, inserted, failed
 
 
 def collect_news():
-    """Collect from official Indian feeds, global GDELT, then legacy Google RSS fallback."""
-    rss_fetched, rss_inserted, rss_failed = _collect_rss_news()
-    gdelt_fetched, gdelt_inserted, gdelt_failed = _collect_gdelt_news()
-    fetched = rss_fetched + gdelt_fetched
-    inserted = rss_inserted + gdelt_inserted
-    failed = rss_failed + gdelt_failed
-    log.info("News collection complete; fetched=%s entries; inserted=%s new headlines; failed_sources=%s",
-             fetched, inserted, failed)
+    """Collect hybrid Indian/global news; stale items are rejected at ingestion."""
+    totals = [0, 0, 0]
+    collectors = (_collect_rss_news, _collect_newsdata_market, _collect_fmp_news, _collect_finnhub_news, _collect_gdelt_news)
+    for collector in collectors:
+        try:
+            values = collector()
+            totals = [a + int(b or 0) for a, b in zip(totals, values)]
+        except Exception:
+            log.exception("News collector crashed: %s", getattr(collector, "__name__", "unknown"))
+    fetched, inserted, failed = totals
+    log.info("Hybrid news cycle complete; fetched=%s; inserted=%s; failed_sources=%s; freshness_window=%sh",
+             fetched, inserted, failed, NEWS_MAX_AGE_HOURS)
     return inserted
 
 

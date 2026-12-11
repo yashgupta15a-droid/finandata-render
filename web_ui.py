@@ -35,6 +35,7 @@ IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
+NEWS_MAX_AGE_HOURS = max(1, int(os.getenv("NEWS_MAX_AGE_HOURS", "48")))
 WEB_USERNAME = os.getenv("FINANDATA_WEB_USERNAME", "")
 WEB_PASSWORD = os.getenv("FINANDATA_WEB_PASSWORD", "")
 WEB_CHAT_ID = "finandata-web-terminal"
@@ -43,124 +44,69 @@ app = FastAPI(title="Finandata Trading Terminal", docs_url=None, redoc_url=None,
 
 
 
-_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None, "crude_exchange": None, "usdinr_key": None, "usdinr_symbol": None, "usdinr_expiry": None, "usdinr_exchange": None}
+_MACRO_INSTRUMENT_CACHE = {"loaded_at": 0.0, "crude_key": None, "crude_symbol": None, "crude_expiry": None, "usdinr_key": None, "usdinr_symbol": None, "usdinr_expiry": None}
 _MACRO_INSTRUMENT_LOCK = threading.Lock()
 
-def _resolve_macro_future_instrument(underlying):
-    """Resolve the nearest unexpired Upstox futures contract for a macro symbol."""
+def _resolve_mcx_future_instrument(underlying):
+    """Resolve the nearest unexpired MCX futures contract from Upstox's daily master."""
     underlying = str(underlying).upper().strip()
-    if underlying not in ("CRUDEOIL", "USDINR"):
-        raise ValueError(f"Unsupported macro future: {underlying}")
-
-    override = os.getenv(f"{underlying}_INSTRUMENT_KEY", "").strip()
+    env_prefix = "CRUDEOIL" if underlying == "CRUDEOIL" else "USDINR"
+    override = os.getenv(f"{env_prefix}_INSTRUMENT_KEY", "").strip()
     if override:
-        return {
-            "instrument_key": override,
-            "trading_symbol": os.getenv(f"{underlying}_TRADING_SYMBOL", f"{underlying} FUT"),
-            "expiry": os.getenv(f"{underlying}_EXPIRY", "") or None,
-            "exchange": "manual override",
-        }
-
-    cache_key = "crude" if underlying == "CRUDEOIL" else "usdinr"
-    key_field, symbol_field, expiry_field = (
-        f"{cache_key}_key", f"{cache_key}_symbol", f"{cache_key}_expiry"
-    )
+        return {"instrument_key": override,
+                "trading_symbol": os.getenv(f"{env_prefix}_TRADING_SYMBOL", f"{underlying} FUT"),
+                "expiry": os.getenv(f"{env_prefix}_EXPIRY", "") or None}
     now = time.time()
-
+    cache_key = "crude" if underlying == "CRUDEOIL" else "usdinr"
     with _MACRO_INSTRUMENT_LOCK:
-        if (_MACRO_INSTRUMENT_CACHE[key_field]
-                and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600):
-            return {
-                "instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
-                "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field],
-                "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field],
-                "exchange": _MACRO_INSTRUMENT_CACHE[f"{cache_key}_exchange"],
-            }
-
-        sources = (
-            [("MCX", {"MCX_FO"})] if underlying == "CRUDEOIL"
-            else [("NSE", {"NCD_FO"}), ("MCX", {"MCX_FO"})]
-        )
+        key_field, symbol_field, expiry_field = f"{cache_key}_key", f"{cache_key}_symbol", f"{cache_key}_expiry"
+        if _MACRO_INSTRUMENT_CACHE[key_field] and now - _MACRO_INSTRUMENT_CACHE["loaded_at"] < 21600:
+            return {"instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
+                    "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field],
+                    "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field]}
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
+        request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 market-data"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            raw = gzip.decompress(response.read())
+        payload = json.loads(raw.decode("utf-8"))
+        rows = payload if isinstance(payload, list) else payload.get("data", payload.get("instruments", []))
         today = datetime.now(IST).date()
         candidates = []
-        source_errors = []
-
-        for exchange, allowed_segments in sources:
-            url = f"https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz"
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("segment") != "MCX_FO" or str(row.get("instrument_type") or "").upper() != "FUT":
+                continue
+            row_underlying = str(row.get("underlying_symbol") or "").upper()
+            trading_symbol = str(row.get("trading_symbol") or "").upper()
+            if row_underlying != underlying and not trading_symbol.startswith(f"{underlying} FUT"):
+                continue
+            expiry_raw = row.get("expiry")
+            expiry = None
             try:
-                request = urllib.request.Request(
-                    url, headers={"User-Agent": "Finandata/9.9 market-data"}
-                )
-                with urllib.request.urlopen(request, timeout=12) as response:
-                    raw = response.read()
-                try:
-                    raw = gzip.decompress(raw)
-                except OSError:
-                    pass
-                payload = json.loads(raw.decode("utf-8-sig"))
-                rows = payload if isinstance(payload, list) else payload.get(
-                    "data", payload.get("instruments", [])
-                )
-
-                for row in rows if isinstance(rows, list) else []:
-                    if not isinstance(row, dict):
-                        continue
-                    if row.get("segment") not in allowed_segments:
-                        continue
-                    if str(row.get("instrument_type") or "").upper() != "FUT":
-                        continue
-                    row_underlying = str(row.get("underlying_symbol") or "").upper()
-                    trading_symbol = str(row.get("trading_symbol") or "").upper()
-                    if (row_underlying != underlying
-                            and not trading_symbol.startswith(f"{underlying} FUT")):
-                        continue
-
-                    expiry_raw = row.get("expiry")
-                    expiry = None
-                    try:
-                        if isinstance(expiry_raw, (int, float)):
-                            expiry = datetime.fromtimestamp(float(expiry_raw) / 1000, IST).date()
-                        elif expiry_raw:
-                            expiry = datetime.fromisoformat(str(expiry_raw)[:10]).date()
-                    except (TypeError, ValueError, OverflowError):
-                        expiry = None
-                    if expiry and expiry >= today and row.get("instrument_key"):
-                        candidates.append((expiry, row, exchange))
-            except Exception as exc:
-                source_errors.append(f"{exchange}: {type(exc).__name__}")
-
-            # Upstox labels NSE currency derivatives as NCD_FO; try MCX only as fallback.
-            if candidates:
-                break
-
+                if isinstance(expiry_raw, (int, float)):
+                    expiry = datetime.fromtimestamp(float(expiry_raw)/1000, IST).date()
+                elif expiry_raw:
+                    expiry = datetime.fromisoformat(str(expiry_raw)[:10]).date()
+            except Exception:
+                expiry = None
+            if expiry and expiry >= today and row.get("instrument_key"):
+                candidates.append((expiry, row))
         if not candidates:
-            detail = "; ".join(source_errors) or "no matching unexpired contract"
-            raise RuntimeError(
-                f"No unexpired {underlying} FUT contract found in Upstox instrument master ({detail})."
-            )
-
-        expiry, row, exchange = min(candidates, key=lambda x: x[0])
-        _MACRO_INSTRUMENT_CACHE.update({
-            "loaded_at": now,
-            key_field: row["instrument_key"],
-            symbol_field: row.get("trading_symbol") or f"{underlying} FUT",
-            expiry_field: expiry.isoformat(),
-            f"{cache_key}_exchange": exchange,
-        })
-        return {
-            "instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
-            "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field],
-            "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field],
-            "exchange": exchange,
-        }
+            raise RuntimeError(f"No unexpired MCX {underlying} futures contract found in Upstox instrument master.")
+        expiry, row = min(candidates, key=lambda x: x[0])
+        _MACRO_INSTRUMENT_CACHE.update({"loaded_at": now, key_field: row["instrument_key"],
+            symbol_field: row.get("trading_symbol") or f"{underlying} FUT", expiry_field: expiry.isoformat()})
+        return {"instrument_key": _MACRO_INSTRUMENT_CACHE[key_field],
+                "trading_symbol": _MACRO_INSTRUMENT_CACHE[symbol_field], "expiry": _MACRO_INSTRUMENT_CACHE[expiry_field]}
 
 
 def _resolve_mcx_crude_instrument():
-    return _resolve_macro_future_instrument("CRUDEOIL")
+    return _resolve_mcx_future_instrument("CRUDEOIL")
 
 
-def _resolve_usdinr_future_instrument():
-    return _resolve_macro_future_instrument("USDINR")
+def _resolve_mcx_usdinr_instrument():
+    return _resolve_mcx_future_instrument("USDINR")
 
 def _extract_market_quote(data, instrument_key):
     if not isinstance(data, dict):
@@ -426,6 +372,18 @@ def index(request: Request):
     )
 
 
+def _ensure_news_epoch_schema():
+    """Keep the web process compatible during a rolling worker/web deployment."""
+    with _db() as c:
+        columns = {row[1] for row in c.execute("PRAGMA table_info(news)").fetchall()}
+        if "published_epoch" not in columns:
+            c.execute("ALTER TABLE news ADD COLUMN published_epoch REAL")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_news_published_epoch ON news(published_epoch DESC)")
+        # SQLite handles common ISO/RFC-compatible values; the bot performs full parsing on ingest.
+        c.execute("UPDATE news SET published_epoch=strftime('%s',published) "
+                  "WHERE published_epoch IS NULL AND COALESCE(published,'')<>''")
+
+
 def _ensure_news_summaries(limit=8):
     """Populate cached article-grounded summaries for the newest headlines before rendering."""
     try:
@@ -446,10 +404,12 @@ def _ensure_news_summaries(limit=8):
 
 @app.get("/api/overview")
 def overview(_: str = Depends(_auth)):
+    _ensure_news_epoch_schema()
     _ensure_news_summaries(5)
     with _db() as c:
         news_count = c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        latest = c.execute("SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news ORDER BY COALESCE(julianday(published),julianday(collected_at),0) DESC, rowid DESC LIMIT 5").fetchall()
+        cutoff = datetime.now(IST).timestamp() - min(48, NEWS_MAX_AGE_HOURS) * 3600
+        latest = c.execute("SELECT published,published_epoch,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news WHERE published_epoch>=? ORDER BY published_epoch DESC, rowid DESC LIMIT 5", (cutoff,)).fetchall()
         copy_orders = c.execute("SELECT copy_state,COUNT(*) n FROM copy_master_orders GROUP BY copy_state").fetchall()
         copy_maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
         risk = c.execute("SELECT ts,account_key,daily_realised,unrealised,total_daily,coverage FROM risk_snapshots ORDER BY id DESC LIMIT 4").fetchall()
@@ -613,19 +573,6 @@ def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
             "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
 
 
-def _next_nse_usdinr_expiry(now=None):
-    """Nearest Friday currency-futures expiry; NSE weekly contracts expire Friday."""
-    now = now or datetime.now(IST)
-    days_ahead = (4 - now.weekday()) % 7
-    expiry = now.date() + timedelta(days=days_ahead)
-    # NSE currency futures expire at 12:30 IST on expiry day. After that time,
-    # select the following Friday rather than querying an already-expired series.
-    if days_ahead == 0 and now.time() >= datetime.strptime("12:30", "%H:%M").time():
-        expiry += timedelta(days=7)
-    return expiry
-
-
-
 def _fred_dgs10_latest():
     """Fallback to the official daily FRED DGS10 series; never label it intraday."""
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
@@ -706,7 +653,7 @@ def _load_global_instruments(force=False):
                 if not key or key in seen or "|" not in key:
                     continue
                 segment, token = key.split("|", 1)
-                if segment != "GLOBAL_INDEX" or not token.strip():
+                if segment not in ("GLOBAL_INDEX", "GLOBAL_INDICATOR") or not token.strip():
                     continue
                 if row.get("segment") not in (None, segment):
                     continue
@@ -739,7 +686,7 @@ def _global_quote_for(data, instrument):
 
 @app.get("/api/global-indices")
 def global_indices(_: str = Depends(_auth)):
-    """Read-only Upstox global index quotes; commodities use exchange futures."""
+    """Read-only Upstox global indices and commodity indicator quotes."""
     now = time.time()
     with _GLOBAL_INDICES_QUOTES_LOCK:
         cached = _GLOBAL_INDICES_QUOTES_CACHE.get("payload")
@@ -847,37 +794,14 @@ def macro_quotes(_: str = Depends(_auth)):
     except Exception as exc:
         result["crude_oil"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
             "note": "Set CRUDEOIL_INSTRUMENT_KEY in Render to override instrument-master resolution."}
-    # USD/INR spot reference from Yahoo Finance. The public NSE quote
-    # endpoint returned HTTP 404 in the deployed environment, so do not call it.
-    # Yahoo's USDINR=X ticker is the primary pair; INR=X is a symbol fallback.
     try:
-        try:
-            fx_quote = _yahoo_chart_snapshot("USDINR=X", "USD / INR", scale=1.0)
-            fx_symbol = "USDINR=X"
-        except Exception as primary_exc:
-            try:
-                fx_quote = _yahoo_chart_snapshot("INR=X", "USD / INR", scale=1.0)
-                fx_symbol = "INR=X"
-            except Exception as fallback_exc:
-                raise RuntimeError(
-                    f"Yahoo USDINR=X failed ({type(primary_exc).__name__}); "
-                    f"INR=X fallback failed ({type(fallback_exc).__name__})"
-                ) from fallback_exc
-        result["usd_inr"] = {
-            **fx_quote,
-            "symbol": "USD / INR",
-            "ticker": fx_symbol,
-            "source": f"Yahoo Finance FX ({fx_symbol})",
-            "frequency": "Indicative FX spot snapshot; provider may delay quotes",
-            "note": "Reference spot rate, not an NSE USDINR futures contract or an executable trading price.",
-        }
+        contract = _resolve_mcx_usdinr_instrument()
+        item = _quote_payload(market_service, contract["instrument_key"])
+        result["usd_inr"] = {**_normalise_market_quote(item), **contract,
+            "symbol": "MCX USDINR FUT", "source": "Upstox MCX futures"}
     except Exception as exc:
-        result["usd_inr"] = {
-            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
-            "source": "Yahoo Finance FX",
-            "frequency": "Unavailable",
-            "note": "USD/INR spot quote could not be retrieved from either Yahoo Finance ticker.",
-        }
+        result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "note": "Set USDINR_INSTRUMENT_KEY in Render to override instrument-master resolution."}
     return result
 
 @app.get("/api/index-ticker")
@@ -910,7 +834,7 @@ def index_ticker(_: str = Depends(_auth)):
 
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
-    """Read-only index candles, trend/momentum/volatility indicators and key price zones."""
+    """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
     symbol = symbol.upper().replace(" ", "")
     if symbol not in ("NIFTY", "BANKNIFTY"):
         raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
@@ -919,226 +843,71 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     try:
         import main as market_service
         key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
-        raw = list(reversed(market_service.fetch_candles_history(key, interval, 15) or []))
-        indicator_candles = []
-        for row in raw:
+        candles_raw = market_service.fetch_candles(key, interval)
+        candles_raw = list(reversed(candles_raw or []))
+        candles = []
+        for row in candles_raw[-180:]:
             try:
-                indicator_candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
-                                          "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+                candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
             except (IndexError, TypeError, ValueError):
                 continue
-        if not indicator_candles:
+        if not candles:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
-
-        candles = indicator_candles[-240:]
-        closes = [x["close"] for x in indicator_candles]
-        highs = [x["high"] for x in indicator_candles]
-        lows = [x["low"] for x in indicator_candles]
-        volumes = [x["volume"] for x in indicator_candles]
-
-        def ema(values, period):
+        closes = [x["close"] for x in candles]
+        highs = [x["high"] for x in candles]
+        lows = [x["low"] for x in candles]
+        volumes = [x["volume"] for x in candles]
+        def _ema(values, period):
             if len(values) < period: return None
             alpha = 2.0 / (period + 1)
             value = sum(values[:period]) / period
             for v in values[period:]: value = alpha * v + (1-alpha) * value
             return value
-
-        def rsi(values, period=14):
+        def _rsi(values, period=14):
             if len(values) <= period: return None
-            changes = [values[i]-values[i-1] for i in range(1, len(values))]
-            gains = [max(v, 0) for v in changes]
-            losses = [max(-v, 0) for v in changes]
-            ag, al = sum(gains[:period])/period, sum(losses[:period])/period
-            for i in range(period, len(gains)):
-                ag = (ag*(period-1)+gains[i])/period
-                al = (al*(period-1)+losses[i])/period
-            if al == 0: return 100.0 if ag else 50.0
-            return 100 - 100/(1+ag/al)
-
-        def atr(rows, period=14):
-            if len(rows) <= period: return None
-            trs=[]
-            for i, row in enumerate(rows):
-                tr=max(row["high"]-row["low"], abs(row["high"]-rows[i-1]["close"]), abs(row["low"]-rows[i-1]["close"])) if i else row["high"]-row["low"]
-                trs.append(tr)
-            value=sum(trs[1:period+1])/period
-            for tr in trs[period+1:]: value=(value*(period-1)+tr)/period
-            return value
-
-        def macd(values):
-            if len(values) < 35: return {"line":None,"signal":None,"histogram":None}
-            fast=[]; slow=[]
-            for i in range(len(values)):
-                fast.append(ema(values[:i+1],12))
-                slow.append(ema(values[:i+1],26))
-            line=[a-b for a,b in zip(fast,slow) if a is not None and b is not None]
-            signal=ema(line,9) if len(line)>=9 else None
-            ml=line[-1] if line else None
-            return {"line":ml,"signal":signal,"histogram":(ml-signal) if ml is not None and signal is not None else None}
-
-        def adx(rows, period=14):
-            if len(rows) < period*2+1: return None
-            tr=[]; plus=[]; minus=[]
-            for i in range(1,len(rows)):
-                cur, prev=rows[i],rows[i-1]
-                up=cur["high"]-prev["high"]; down=prev["low"]-cur["low"]
-                plus.append(up if up>down and up>0 else 0.0)
-                minus.append(down if down>up and down>0 else 0.0)
-                tr.append(max(cur["high"]-cur["low"],abs(cur["high"]-prev["close"]),abs(cur["low"]-prev["close"])))
-            sm_tr=sum(tr[:period]); sp=sum(plus[:period]); sm=sum(minus[:period]); dxs=[]
-            for i in range(period,len(tr)):
-                if i>period:
-                    sm_tr=sm_tr-sm_tr/period+tr[i]; sp=sp-sp/period+plus[i]; sm=sm-sm/period+minus[i]
-                pdi=100*sp/sm_tr if sm_tr else 0; mdi=100*sm/sm_tr if sm_tr else 0
-                dxs.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0)
-            if len(dxs)<period: return None
-            val=sum(dxs[:period])/period
-            for d in dxs[period:]: val=(val*(period-1)+d)/period
-            return val
-
-        def round_or_none(v): return round(float(v),2) if v is not None else None
-
-        latest_session=str(indicator_candles[-1]["time"])[:10]
-        session=[x for x in indicator_candles if str(x["time"])[:10]==latest_session]
-
-        # NIFTY/BANKNIFTY spot-index candles commonly carry zero volume. In that
-        # case calculate VWAP and relative volume from the configured futures
-        # contract, never from fabricated index volume.
-        volume_source = "index candles"
-        volume_rows = indicator_candles
-        if not any(x["volume"] > 0 for x in session):
-            fut_key = (getattr(market_service, "NIFTY_FUT_KEY", "") if symbol == "NIFTY"
-                       else getattr(market_service, "BANKNIFTY_FUT_KEY", ""))
-            volume_rows = []
-            if fut_key:
-                try:
-                    fut_raw = list(reversed(market_service.fetch_candles_history(fut_key, interval, 15) or []))
-                    for row in fut_raw:
-                        try:
-                            volume_rows.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
-                                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
-                        except (IndexError, TypeError, ValueError):
-                            continue
-                    if any(x["volume"] > 0 for x in volume_rows):
-                        volume_source = f"{symbol} futures"
-                    else:
-                        volume_rows = []
-                except Exception as exc:
-                    volume_rows = []
-                    volume_source = f"Futures volume unavailable: {type(exc).__name__}"
-            else:
-                volume_source = "Unavailable — configure the matching *_FUTURES_INSTRUMENT_KEY"
-
-        volume_session = [x for x in volume_rows if str(x["time"])[:10] == latest_session]
-        vol_sum = sum(x["volume"] for x in volume_session)
-        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in volume_session)/vol_sum
-                if vol_sum else None)
-        current_atr=atr(indicator_candles)
-        bb_mid=sum(closes[-20:])/20 if len(closes)>=20 else None
-        bb_std=(sum((v-bb_mid)**2 for v in closes[-20:])/20)**0.5 if bb_mid is not None else None
-        m=macd(closes)
-        e20,e50,e200=ema(closes,20),ema(closes,50),ema(closes,200)
-        r=rsi(closes); a=adx(indicator_candles)
-
-        # Compare the latest futures bar with the average volume at the same
-        # intraday time over prior sessions; this avoids mixing open/close
-        # volume with midday volume.
-        relative_vol = None
-        if volume_rows:
-            latest_bar = volume_rows[-1]
-            latest_hhmm = str(latest_bar["time"])[11:16]
-            prior_same_time = [x["volume"] for x in volume_rows[:-1]
-                               if str(x["time"])[:10] < latest_session
-                               and str(x["time"])[11:16] == latest_hhmm
-                               and x["volume"] > 0]
-            if prior_same_time:
-                avg_same_time = sum(prior_same_time[-10:]) / len(prior_same_time[-10:])
-                if avg_same_time > 0:
-                    relative_vol = latest_bar["volume"] / avg_same_time
-
+            changes = [values[i]-values[i-1] for i in range(1,len(values))]
+            gains = [max(v,0) for v in changes[-period:]]
+            losses = [max(-v,0) for v in changes[-period:]]
+            avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
+            if avg_loss == 0: return 100.0 if avg_gain else 50.0
+            return 100 - 100/(1+avg_gain/avg_loss)
+        latest_session = str(candles[-1]["time"])[:10]
+        session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
+        vwap_den = sum(x["volume"] for x in session_candles)
+        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
-            q=market_service.up_get("/v2/market-quote/ltp",params={"instrument_key":key})
-            qdata=q.get("data",q) if isinstance(q,dict) else {}; item=qdata.get(key) if isinstance(qdata,dict) else None
-            if item is None and isinstance(qdata,dict) and qdata: item=next(iter(qdata.values()))
-            if isinstance(item,dict) and item.get("last_price") is not None:
-                ltp=float(item["last_price"]); quote_source="Upstox LTP quote"
-        except Exception as exc: quote_error=f"{type(exc).__name__}: {str(exc)[:180]}"
-        if ltp is None: ltp=closes[-1]
-
-        daily_rows=[]
+            q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
+            qdata = q.get("data", q) if isinstance(q, dict) else {}
+            item = qdata.get(key) if isinstance(qdata, dict) else None
+            if item is None and isinstance(qdata, dict) and qdata:
+                item = next(iter(qdata.values()))
+            if isinstance(item, dict) and item.get("last_price") is not None:
+                ltp = float(item["last_price"]); quote_source = "Upstox LTP quote"
+        except Exception as exc:
+            quote_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        if ltp is None: ltp = closes[-1]
+        daily_levels = None
         try:
-            daily_raw=market_service.fetch_daily_candles(key, 90) or []
-            for row in daily_raw:
-                try: daily_rows.append({"time":str(row[0]),"open":float(row[1]),"high":float(row[2]),"low":float(row[3]),"close":float(row[4]),"volume":float(row[5] or 0)})
-                except (IndexError,TypeError,ValueError): continue
-        except Exception: daily_rows=[]
-        daily_rows=sorted(daily_rows,key=lambda x:x["time"])
-        daily_levels=None; support=[]; resistance=[]; previous={}
-        if len(daily_rows)>=2:
-            prev=daily_rows[-2]
-            try:
-                piv=market_service.pivot_levels(prev["high"],prev["low"],prev["close"])
-                daily_levels={k:round(float(v),2) for k,v in piv.items()}
-                pp=(prev["high"]+prev["low"]+prev["close"])/3
-                bc=(prev["high"]+prev["low"])/2
-                tc=2*pp-bc
-                daily_levels.update({"cpr_pivot":round(pp,2),"cpr_bc":round(min(bc,tc),2),"cpr_tc":round(max(bc,tc),2),"cpr_width":round(abs(tc-bc),2)})
-            except Exception: daily_levels=None
-            previous={"pdh":round(prev["high"],2),"pdl":round(prev["low"],2),"pdc":round(prev["close"],2)}
-            if len(daily_rows)>=6:
-                previous_week=daily_rows[-6:-1]
-                previous["pwh"]=round(max(x["high"] for x in previous_week),2)
-                previous["pwl"]=round(min(x["low"] for x in previous_week),2)
-            # Confirmed 2-left / 2-right daily swing points; only completed bars are used.
-            swings=[]
-            for i in range(2,len(daily_rows)-2):
-                w=daily_rows[i-2:i+3]; bar=daily_rows[i]
-                if bar["high"]==max(x["high"] for x in w): swings.append(("R",bar["high"]))
-                if bar["low"]==min(x["low"] for x in w): swings.append(("S",bar["low"]))
-            px=float(ltp)
-            below=sorted([v for t,v in swings if t=="S" and v<px],reverse=True)
-            above=sorted([v for t,v in swings if t=="R" and v>px])
-            # Include pivot levels as confluence candidates, then retain nearest zones.
-            if daily_levels:
-                below += [daily_levels[k] for k in ("s1","s2") if k in daily_levels and daily_levels[k]<px]
-                above += [daily_levels[k] for k in ("r1","r2") if k in daily_levels and daily_levels[k]>px]
-            def zones(vals):
-                out=[]
-                for v in sorted(set(round(x,2) for x in vals)):
-                    if out and abs(v-out[-1]["mid"])/max(v,1)*100 <= 0.22:
-                        out[-1]["low"]=round(min(out[-1]["low"],v),2); out[-1]["high"]=round(max(out[-1]["high"],v),2); out[-1]["mid"]=round((out[-1]["low"]+out[-1]["high"])/2,2); out[-1]["signals"]+=1
-                    else: out.append({"low":v,"high":v,"mid":v,"signals":1})
-                return sorted(out,key=lambda z:abs(z["mid"]-px))[:3]
-            support=zones(below); resistance=zones(above)
-
-        # First 15-minute opening range from the selected intraday candle interval.
-        today=[x for x in indicator_candles if str(x["time"])[:10]==latest_session]
-        opening=today[:max(1,15//interval)]
-        opening_range={"high":round(max(x["high"] for x in opening),2),"low":round(min(x["low"] for x in opening),2)} if len(opening)>=max(1,15//interval) else None
-        trend="Bullish" if e20 is not None and e50 is not None and e20>e50 else ("Bearish" if e20 is not None and e50 is not None else "Unavailable")
-        bias="Sideways"
-        if trend=="Bullish" and (r is None or r>=50) and (m["histogram"] is None or m["histogram"]>=0): bias="Bullish"
-        elif trend=="Bearish" and (r is None or r<=50) and (m["histogram"] is None or m["histogram"]<=0): bias="Bearish"
-        return {"symbol":symbol,"instrument_key":key,"ltp":ltp,"quote_source":quote_source,"quote_error":quote_error,
-                "interval":interval,"candles":candles,
-                "history_candles":len(indicator_candles),
-                "indicator_warmup":{"ema20":len(indicator_candles)>=20,"ema50":len(indicator_candles)>=50,
-                                    "ema200":len(indicator_candles)>=200,"adx14":len(indicator_candles)>=29},
-                "technicals":{"ema20":round_or_none(e20),"ema50":round_or_none(e50),"ema200":round_or_none(e200),
-                    "rsi14":round_or_none(r),"vwap":round_or_none(vwap),"macd":{k:round_or_none(v) for k,v in m.items()},
-                    "adx14":round_or_none(a),"atr14":round_or_none(current_atr),
-                    "bollinger":{"middle":round_or_none(bb_mid),"upper":round_or_none(bb_mid+2*bb_std if bb_mid is not None else None),"lower":round_or_none(bb_mid-2*bb_std if bb_mid is not None else None)},
-                    "relative_volume":round_or_none(relative_vol),"volume_source":volume_source,
-                    "trend":trend,"market_bias":bias,
-                    "vwap_position":"Above VWAP" if vwap is not None and (volume_rows[-1]["close"] if volume_rows else closes[-1])>vwap else ("Below VWAP" if vwap is not None else "Unavailable")},
-                "levels":daily_levels,"major_levels":{"support":support,"resistance":resistance},
-                "previous_session":previous,"opening_range_15m":opening_range,
-                "as_of":datetime.now(IST).isoformat(),"candle_time":candles[-1]["time"],
-                "notes":{"indicator_timeframe":f"{interval}-minute candles","major_levels_source":"Confirmed daily swing highs/lows with daily pivot confluence","major_levels_note":"Zones are calculated from available daily history; levels may be unavailable if historical candles are insufficient."}}
+            daily = market_service.fetch_daily_candles(key, 10)
+            if len(daily) >= 2:
+                prev = daily[-2]
+                lv = market_service.pivot_levels(float(prev[2]), float(prev[3]), float(prev[4]))
+                daily_levels = {k: round(float(v),2) for k,v in lv.items()}
+        except Exception:
+            daily_levels = None
+        return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
+                "quote_error": quote_error, "interval": interval, "candles": candles,
+                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
+                               "rsi14": _rsi(closes), "vwap": vwap,
+                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
+                "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
+                "candle_time": candles[-1]["time"]}
     except Exception as exc:
-        return {"symbol":symbol,"error":f"{type(exc).__name__}: {str(exc)[:240]}","candles":[],"ltp":None,"as_of":datetime.now(IST).isoformat()}
+        return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
 
 
 @app.get("/api/risk")
@@ -1179,150 +948,6 @@ def get_expiries(symbol: str = "NIFTY", _: str = Depends(_auth)):
     return {"symbol": sym, "expiries": dates, "as_of": datetime.now(IST).isoformat()}
 
 
-
-
-@app.get("/api/oi-analysis")
-def oi_analysis(symbol: str = "NIFTY", count: int = 3, _: str = Depends(_auth)):
-    """Read-only multi-expiry OI snapshot with changes measured from prior dashboard polls."""
-    symbol = symbol.upper().replace(" ", "")
-    if symbol not in ("NIFTY", "BANKNIFTY"):
-        raise HTTPException(status_code=400, detail="OI analysis supports NIFTY and BANKNIFTY.")
-    count = max(1, min(int(count), 3))
-    try:
-        sym, underlying_key, dates, _contracts = option_desk.expiries(symbol)
-        selected = dates[:count]
-        if not selected:
-            raise RuntimeError("No upcoming option expiries returned by Upstox.")
-
-        with _db() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS oi_snapshots(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                expiry TEXT NOT NULL,
-                payload TEXT NOT NULL
-            )""")
-
-        expiry_results = []
-        for expiry in selected:
-            chain_payload = option_desk._up_get(
-                "/v2/option/chain", {"instrument_key": underlying_key, "expiry_date": expiry}
-            )
-            chain_rows = option_desk._rows(chain_payload, ("option_chain", "data", "chain"))
-            strikes = []
-            spot = None
-            for row in chain_rows:
-                try:
-                    strike = float(row.get("strike_price") or 0)
-                    ce = option_desk._opt(row, "CE")
-                    pe = option_desk._opt(row, "PE")
-                    if spot is None and row.get("underlying_spot_price") is not None:
-                        spot = float(row.get("underlying_spot_price"))
-                    strikes.append({
-                        "strike": strike,
-                        "ce_oi": float(ce.get("oi") or 0),
-                        "pe_oi": float(pe.get("oi") or 0),
-                        "ce_volume": float(ce.get("volume") or 0),
-                        "pe_volume": float(pe.get("volume") or 0),
-                        "ce_ltp": float(ce.get("ltp") or 0),
-                        "pe_ltp": float(pe.get("ltp") or 0),
-                    })
-                except (TypeError, ValueError):
-                    continue
-            strikes.sort(key=lambda x: x["strike"])
-            if not strikes:
-                expiry_results.append({"expiry": expiry, "status": "EMPTY", "error": "No strike rows returned."})
-                continue
-
-            previous_payload = None
-            previous_ts = None
-            with _db() as conn:
-                previous = conn.execute(
-                    "SELECT ts,payload FROM oi_snapshots WHERE symbol=? AND expiry=? ORDER BY id DESC LIMIT 1",
-                    (sym, expiry),
-                ).fetchone()
-                if previous:
-                    previous_ts = previous["ts"]
-                    # Do not compare today's data with a snapshot from an earlier session.
-                    if str(previous_ts)[:10] == datetime.now(IST).date().isoformat():
-                        try:
-                            previous_payload = json.loads(previous["payload"])
-                        except Exception:
-                            previous_payload = None
-
-            previous_by_strike = {
-                round(float(x.get("strike") or 0), 2): x
-                for x in (previous_payload or {}).get("strike_rows", [])
-            }
-            for item in strikes:
-                prior = previous_by_strike.get(round(item["strike"], 2))
-                item["ce_oi_change"] = (item["ce_oi"] - float(prior.get("ce_oi") or 0)) if prior else None
-                item["pe_oi_change"] = (item["pe_oi"] - float(prior.get("pe_oi") or 0)) if prior else None
-
-            call_oi = sum(x["ce_oi"] for x in strikes)
-            put_oi = sum(x["pe_oi"] for x in strikes)
-            pcr = put_oi / call_oi if call_oi else None
-            max_call = max(strikes, key=lambda x: x["ce_oi"])
-            max_put = max(strikes, key=lambda x: x["pe_oi"])
-            max_pain = min(
-                strikes,
-                key=lambda candidate: sum(
-                    x["ce_oi"] * max(candidate["strike"] - x["strike"], 0)
-                    + x["pe_oi"] * max(x["strike"] - candidate["strike"], 0)
-                    for x in strikes
-                ),
-            )
-
-            def ranked_change(side, positive=True):
-                field = f"{side}_oi_change"
-                valid = [x for x in strikes if x[field] is not None and
-                         ((x[field] > 0) if positive else (x[field] < 0))]
-                valid.sort(key=lambda x: x[field], reverse=positive)
-                return [{"strike": x["strike"], "oi_change": x[field],
-                         "oi": x[f"{side}_oi"]} for x in valid[:5]]
-
-            result = {
-                "expiry": expiry, "status": "OK", "spot": spot,
-                "call_oi": call_oi, "put_oi": put_oi, "pcr": pcr,
-                "call_oi_change": (sum(x["ce_oi_change"] or 0 for x in strikes)
-                                   if previous_payload else None),
-                "put_oi_change": (sum(x["pe_oi_change"] or 0 for x in strikes)
-                                  if previous_payload else None),
-                "max_call_oi_strike": max_call["strike"],
-                "max_put_oi_strike": max_put["strike"],
-                "max_pain": max_pain["strike"],
-                "top_call_buildup": ranked_change("ce", True),
-                "top_put_buildup": ranked_change("pe", True),
-                "top_call_unwinding": ranked_change("ce", False),
-                "top_put_unwinding": ranked_change("pe", False),
-                "strike_rows": strikes,
-                "change_basis": "Since previous same-day Finandata snapshot" if previous_payload else "Baseline snapshot — changes populate after next poll",
-                "previous_snapshot_at": previous_ts if previous_payload else None,
-            }
-            snapshot_payload = {"strike_rows": [
-                {k: x[k] for k in ("strike", "ce_oi", "pe_oi")} for x in strikes
-            ]}
-            with _db() as conn:
-                conn.execute(
-                    "INSERT INTO oi_snapshots(ts,symbol,expiry,payload) VALUES(?,?,?,?)",
-                    (datetime.now(IST).isoformat(), sym, expiry, json.dumps(snapshot_payload)),
-                )
-                conn.execute("DELETE FROM oi_snapshots WHERE id NOT IN (SELECT id FROM oi_snapshots ORDER BY id DESC LIMIT 3000)")
-            expiry_results.append(result)
-
-        return {
-            "symbol": sym, "underlying_key": underlying_key,
-            "spot": next((x.get("spot") for x in expiry_results if x.get("spot") is not None), None),
-            "expiries": expiry_results,
-            "as_of": datetime.now(IST).isoformat(),
-            "note": "OI is a broker snapshot. OI change is measured against the previous same-day Finandata snapshot, not the prior exchange close. Max pain is an OI-derived estimate, not a forecast.",
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
-                "expiries": [], "as_of": datetime.now(IST).isoformat()}
-
 @app.get("/api/chain")
 def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry or ""):
@@ -1333,12 +958,7 @@ def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
     for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
         strike = float(row.get("strike_price") or 0)
         ce, pe = option_desk._opt(row, "CE"), option_desk._opt(row, "PE")
-        ce_lot, ce_meta = option_desk._lot_and_meta(_contracts, expiry, strike, "CE")
-        pe_lot, pe_meta = option_desk._lot_and_meta(_contracts, expiry, strike, "PE")
-        data.append({"strike": strike, "ce": ce, "pe": pe,
-                     "ce_lot_size": ce_lot, "pe_lot_size": pe_lot,
-                     "ce_tick_size": float(ce_meta.get("tick_size") or 0.05),
-                     "pe_tick_size": float(pe_meta.get("tick_size") or 0.05)})
+        data.append({"strike": strike, "ce": ce, "pe": pe})
     return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
             "as_of": datetime.now(IST).isoformat(), "rows": data}
 
@@ -1605,112 +1225,32 @@ def _payoff_value_at(curve, underlying):
     return round(pts[-1][1], 2) if x == pts[-1][0] else None
 
 
-def _positions_payoff_market_snapshot(underlying, expiry):
-    """Read spot and per-contract IVs from the live Upstox option chain."""
+def _positions_payoff_spot(underlying, expiry):
+    """Read current underlying spot from the matching option chain."""
     try:
         _symbol, _key, _contracts, rows = option_desk._chain(underlying, expiry)
         values = [float(row.get("underlying_spot_price")) for row in rows
                   if row.get("underlying_spot_price") not in (None, "", 0, "0")]
-        ivs = {}
-        for row in rows:
-            try:
-                strike = float(row.get("strike_price") or 0)
-            except (TypeError, ValueError):
-                continue
-            for side in ("CE", "PE"):
-                try:
-                    iv = option_desk._opt(row, side).get("iv")
-                    if iv is not None and float(iv) > 0:
-                        ivs[(round(strike, 4), side)] = float(iv)
-                except Exception:
-                    pass
-        return {"spot": values[0] if values else None, "ivs": ivs,
-                "source": "Upstox option chain", "as_of": datetime.now(IST).isoformat()}
-    except Exception as exc:
-        return {"spot": None, "ivs": {}, "source": "Unavailable", "error": str(exc),
-                "as_of": datetime.now(IST).isoformat()}
-
-
-def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=121):
-    """Daily calendar-date MTM curves using Black-Scholes and live chain IV snapshots."""
-    if not spot or float(spot) <= 0:
-        return [], "Daily MTM unavailable: current underlying spot could not be retrieved."
-    try:
-        expiry_date = date.fromisoformat(str(expiry)[:10])
-    except ValueError:
-        return [], "Daily MTM unavailable: expiry date could not be parsed."
-    today = datetime.now(IST).date()
-    if expiry_date < today:
-        return [], "Daily MTM unavailable: the selected expiry has passed."
-    days_left = (expiry_date - today).days
-    if days_left > 120:
-        return [], "Daily MTM unavailable: selected expiry is more than 120 calendar days away."
-    model_legs = []
-    for leg in legs:
-        try:
-            iv = float(leg.get("iv") or 0)
-        except (TypeError, ValueError):
-            iv = 0.0
-        if iv > 3:
-            iv /= 100.0
-        iv += float(iv_shift or 0.0) / 100.0
-        if iv <= 0.01 or iv > 5:
-            return [], f"Daily MTM unavailable: valid live implied volatility is missing for {leg.get('symbol') or leg.get('strike')} {leg.get('type')}."
-        model_legs.append((leg, iv))
-    strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
-    center = float(spot)
-    span = max(center * 0.06, (max(strikes)-min(strikes))*1.5 if strikes else 0, 100.0)
-    lo, hi = max(0.0, center-span), center+span
-    rate = float(os.getenv("STRATEGY_RISK_FREE_RATE", "0.06"))
-    scenarios = []
-    for elapsed in range(days_left + 1):
-        scenario_date = today + timedelta(days=elapsed)
-        remaining = max((expiry_date-scenario_date).days, 0)
-        years = remaining / 365.0
-        curve = []
-        for i in range(points):
-            underlying = lo + (hi-lo)*i/(points-1)
-            pnl = 0.0
-            for leg, iv in model_legs:
-                theoretical = _bs_option_value(underlying, float(leg["strike"]), years, iv,
-                                              str(leg.get("type") or "").upper(), rate)
-                entry = float(leg.get("price", leg.get("average_price", 0)) or 0)
-                qty = abs(float(leg.get("quantity") or 0))
-                pnl += ((entry-theoretical) if str(leg.get("action") or "SELL").upper()=="SELL"
-                        else (theoretical-entry))*qty
-            curve.append({"underlying": round(underlying, 2), "pnl": round(pnl, 2)})
-        scenarios.append({"date": scenario_date.isoformat(), "days_elapsed": elapsed,
-                          "days_remaining": remaining,
-                          "label": f"{scenario_date.strftime('%d %b %Y')} · {remaining} calendar DTE",
-                          "payoff": curve, "breakevens": _payoff_breakevens(curve),
-                          "pnl_at_spot": _payoff_value_at(curve, spot)})
-    return scenarios, ("Indicative daily Black–Scholes MTM. Live Upstox IV is held constant for each leg; "
-                       "risk-free rate uses STRATEGY_RISK_FREE_RATE (default 6%), dividend yield is zero. "
-                       "Calendar dates include weekends; no charges, slippage, IV/skew changes or early-exercise effects. "
-                       "Not a live MTM forecast.")
-
+        return values[0] if values else None
+    except Exception:
+        return None
 
 @app.get("/api/positions/payoff")
-def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
-    """Expiry payoff plus daily indicative MTM scenarios for selected open option legs."""
-    if not math.isfinite(float(iv_shift)) or abs(float(iv_shift)) > 100:
-        raise HTTPException(status_code=400, detail="IV shift must be between -100 and +100 percentage points.")
+def positions_payoff(_: str = Depends(_auth)):
+    """Expiry payoff selector: portfolio, account/expiry, and individual option legs."""
     snap = copy_trading.positions_snapshot("ALL")
     grouped = {}
     account_groups = {}
     series = []
     unmatched = []
     individual_index = 0
-    market_cache = {}
-
-    def market_snapshot(underlying, expiry):
-        key = (underlying, expiry)
-        if key not in market_cache:
-            market_cache[key] = _positions_payoff_market_snapshot(underlying, expiry)
-        return market_cache[key]
+    spot_cache = {}
 
     def current_spot(underlying, expiry):
-        return market_snapshot(underlying, expiry).get("spot")
+        key = (underlying, expiry)
+        if key not in spot_cache:
+            spot_cache[key] = _positions_payoff_spot(underlying, expiry)
+        return spot_cache[key]
 
     for account in snap.get("accounts", []):
         account_key = account.get("key") or "UNKNOWN"
@@ -1745,7 +1285,6 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
                 "account": account_label,
                 "symbol": str(symbol),
                 "position_greeks": pos_greeks,
-                "iv": market_snapshot(parsed["underlying"], parsed["expiry"])["ivs"].get((round(float(parsed["strike"]), 4), parsed["type"])),
             }
             key = (parsed["underlying"], parsed["expiry"])
             group = grouped.setdefault(key, {
@@ -1765,7 +1304,6 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
             individual_curve = _payoff_curve([leg], parsed["strike"], points=81, span_pct=0.06)
             individual_breakevens = _payoff_breakevens(individual_curve)
             position_spot = current_spot(parsed["underlying"], parsed["expiry"])
-            position_daily_scenarios, position_daily_note = _positions_daily_time_scenarios([leg], position_spot, parsed["expiry"], iv_shift=iv_shift)
             series.append({
                 "id": f"POSITION-{individual_index}",
                 "kind": "position",
@@ -1779,8 +1317,6 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
                 "max_profit_in_sample": round(max(x["pnl"] for x in individual_curve), 2),
                 "max_loss_in_sample": round(min(x["pnl"] for x in individual_curve), 2),
                 "greeks": pos_greeks,
-                "daily_scenarios": position_daily_scenarios, "daily_model_note": position_daily_note,
-                "iv_shift": float(iv_shift or 0.0),
                 "note": "Single-position expiry payoff estimate using current net quantity and average price. Excludes charges, slippage and exercise costs.",
             })
 
@@ -1793,14 +1329,11 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
         curve = _payoff_curve(group["legs"], (lo + hi) / 2, points=121, span_pct=0.0)
         breakevens = _payoff_breakevens(curve)
         group_spot = current_spot(group["underlying"], group["expiry"])
-        daily_scenarios, daily_model_note = _positions_daily_time_scenarios(group["legs"], group_spot, group["expiry"], iv_shift=iv_shift)
         result = {
             "underlying": group["underlying"], "expiry": group["expiry"],
             "spot": group_spot, "pnl_at_spot": _payoff_value_at(curve, group_spot),
             "accounts": sorted(group["accounts"]), "legs_count": len(group["legs"]),
             "legs": group["legs"], "payoff": curve, "breakevens": breakevens,
-            "daily_scenarios": daily_scenarios, "daily_model_note": daily_model_note,
-            "iv_shift": float(iv_shift or 0.0),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
             "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded.",
@@ -1821,7 +1354,6 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
         curve = _payoff_curve(group["legs"], (max(0, min(strikes)-span) + max(strikes)+span) / 2,
                               points=121, span_pct=0.0)
         account_spot = current_spot(underlying, expiry)
-        account_daily_scenarios, account_daily_note = _positions_daily_time_scenarios(group["legs"], account_spot, expiry, iv_shift=iv_shift)
         series.append({
             "id": f"ACCOUNT-{account_key}-{underlying}-{expiry}",
             "kind": "account",
@@ -1830,8 +1362,6 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
             "account": group["account"], "account_key": account_key,
             "legs_count": len(group["legs"]), "legs": group["legs"],
             "payoff": curve, "breakevens": _payoff_breakevens(curve),
-            "daily_scenarios": account_daily_scenarios, "daily_model_note": account_daily_note,
-            "iv_shift": float(iv_shift or 0.0),
             "spot": account_spot, "pnl_at_spot": _payoff_value_at(curve, account_spot),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
@@ -1939,54 +1469,9 @@ def position_trade_preview(body: dict):
             f"Preview expires: {expires.strftime('%H:%M:%S')} IST\nNo order has been placed. Explicit confirmation and all live broker/risk gates still apply.")}
 
 
-@app.post("/api/positions/manual-realised", dependencies=[Depends(_auth), Depends(_write_guard)])
-def save_manual_zerodha_realised(body: dict):
-    """Save or replace today's manually reconciled Zerodha realised P&L."""
-    raw = body.get("amount")
-    try:
-        amount = float(raw)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Enter a valid realised P&L amount in rupees.")
-    if not math.isfinite(amount):
-        raise HTTPException(status_code=400, detail="Amount must be a finite number.")
-    trade_day = datetime.now(IST).date().isoformat()
-    note = str(body.get("note") or "").strip()[:240]
-    with _db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS manual_daily_realised_pnl(
-            trade_date TEXT NOT NULL, account_key TEXT NOT NULL, amount REAL NOT NULL,
-            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
-            PRIMARY KEY(trade_date, account_key))""")
-        c.execute("""INSERT INTO manual_daily_realised_pnl(trade_date,account_key,amount,note,updated_at)
-            VALUES(?,?,?,?,?) ON CONFLICT(trade_date,account_key) DO UPDATE SET
-            amount=excluded.amount,note=excluded.note,updated_at=excluded.updated_at""",
-            (trade_day, "ZERODHA", amount, note, datetime.now(IST).isoformat()))
-    return {"ok": True, "trade_date": trade_day, "account_key": "ZERODHA",
-            "amount": amount, "note": note, "message": "Today's manual Zerodha realised P&L saved. It replaces the previous manual value for today."}
-
-
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
-    def _position_unrealised_pnl(row):
-        """Return only open-position MTM; never include already realised P&L."""
-        for field in ("unrealised", "unrealised_profit", "unrealised_pnl", "unrealized", "unrealized_pnl"):
-            value = row.get(field)
-            if value is not None and str(value).strip() != "":
-                try:
-                    return float(value)
-                except (TypeError, ValueError):
-                    return None
-        # Some broker payloads expose only combined P&L and realised P&L.
-        # Derive unrealised only when both components are explicitly present.
-        combined = row.get("pnl")
-        realised_component = row.get("realised", row.get("realized", row.get("realised_profit", row.get("realized_profit"))))
-        if combined is not None and realised_component is not None:
-            try:
-                return float(combined) - float(realised_component)
-            except (TypeError, ValueError):
-                return None
-        return None
-
     accounts = []
     all_accounts_ok = True
     combined_open = 0.0
@@ -1996,7 +1481,7 @@ def positions(_: str = Depends(_auth)):
         pnl_complete = acc.get("status") == "OK"
         analysis_rows = snap.get("analyses", {}).get(acc.get("key"), {}).get("positions", [])
         for p in acc.get("rows", []):
-            pnl = _position_unrealised_pnl(p)
+            pnl = copy_trading._position_pnl(p)
             if pnl is None:
                 pnl_complete = False
             else:
@@ -2033,172 +1518,6 @@ def positions(_: str = Depends(_auth)):
                          "open_pnl": account_pnl if pnl_complete else None,
                          "pnl_complete": pnl_complete,
                          "greeks": snap.get("analyses", {}).get(acc.get("key"), {}).get("greeks")})
-    # Closed / realised positions for every configured broker account.
-    # Position endpoints are preferred because they provide broker-calculated
-    # realised P&L and average buy/sell prices. Zerodha tradebook is used as a
-    # fallback when Kite's day-position list is unexpectedly empty or has no
-    # closed/partly-closed rows.
-    def _cp_num(value, default=0.0):
-        try:
-            return float(value) if value is not None and str(value).strip() != "" else default
-        except (TypeError, ValueError):
-            return default
-
-    def _cp_normalize(items, broker):
-        output = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            net_qty = _cp_num(item.get("quantity", item.get("net_quantity")), 0.0)
-            buy_qty = _cp_num(item.get("buy_quantity"), 0.0)
-            sell_qty = _cp_num(item.get("sell_quantity"), 0.0)
-            realised = _cp_num(item.get("realised", item.get("realized_pnl", item.get("realised_pnl"))), 0.0)
-            total_pnl = _cp_num(item.get("pnl"), 0.0)
-            # A close is evidenced by executions on both sides, a flat net
-            # position with traded quantity, or a non-zero broker realised P&L.
-            has_closed_quantity = ((buy_qty > 0 and sell_qty > 0)
-                                   or (net_qty == 0 and (buy_qty + sell_qty > 0 or total_pnl != 0)))
-            if not has_closed_quantity and realised == 0:
-                continue
-            booked = realised
-            if booked == 0 and net_qty == 0 and total_pnl != 0:
-                booked = total_pnl
-            output.append({
-                "symbol": item.get("trading_symbol") or item.get("tradingsymbol") or item.get("symbol") or "—",
-                "exchange": item.get("exchange") or "—",
-                "product": item.get("product") or "—",
-                "buy_quantity": buy_qty if item.get("buy_quantity") is not None else None,
-                "sell_quantity": sell_qty if item.get("sell_quantity") is not None else None,
-                "buy_price": item.get("buy_price", item.get("average_buy_price")),
-                "sell_price": item.get("sell_price", item.get("average_sell_price")),
-                "net_quantity": net_qty,
-                "realised_pnl": booked,
-                "fully_closed": net_qty == 0,
-                "source": broker,
-            })
-        return output
-
-    def _cp_kite_tradebook_rows(trades):
-        # Reconstruct closed quantities from today's executed Kite trades using
-        # FIFO matching. This is only a detail fallback; positions API P&L wins.
-        grouped = {}
-        for trade in trades if isinstance(trades, list) else []:
-            if not isinstance(trade, dict):
-                continue
-            symbol = trade.get("tradingsymbol") or trade.get("symbol")
-            exchange = trade.get("exchange") or "—"
-            product = trade.get("product") or "—"
-            side = str(trade.get("transaction_type") or trade.get("side") or "").upper()
-            qty = abs(_cp_num(trade.get("quantity"), 0.0))
-            price = _cp_num(trade.get("average_price", trade.get("price")), 0.0)
-            if not symbol or side not in ("BUY", "SELL") or qty <= 0 or price <= 0:
-                continue
-            key = (str(exchange), str(symbol), str(product))
-            grouped.setdefault(key, []).append(dict(trade, _side=side, _qty=qty, _price=price))
-
-        result = []
-        for (exchange, symbol, product), rows in grouped.items():
-            rows.sort(key=lambda x: str(x.get("exchange_timestamp") or x.get("fill_timestamp") or x.get("order_timestamp") or ""))
-            queue = []  # FIFO lots: [signed quantity, price]
-            buy_qty = sell_qty = buy_value = sell_value = closed_qty = realised = 0.0
-            for trade in rows:
-                qty, price, side = trade["_qty"], trade["_price"], trade["_side"]
-                if side == "BUY":
-                    buy_qty += qty; buy_value += qty * price
-                    signed = qty
-                else:
-                    sell_qty += qty; sell_value += qty * price
-                    signed = -qty
-                remaining = abs(signed)
-                while remaining > 1e-9 and queue and queue[0][0] * signed < 0:
-                    lot_qty, lot_price = queue[0]
-                    matched = min(abs(lot_qty), remaining)
-                    if lot_qty > 0:  # long opened by BUY, closed by SELL
-                        realised += (price - lot_price) * matched
-                    else:            # short opened by SELL, closed by BUY
-                        realised += (lot_price - price) * matched
-                    closed_qty += matched
-                    lot_qty = lot_qty - (matched if lot_qty > 0 else -matched)
-                    remaining -= matched
-                    if abs(lot_qty) < 1e-9:
-                        queue.pop(0)
-                    else:
-                        queue[0][0] = lot_qty
-                if remaining > 1e-9:
-                    queue.append([remaining if signed > 0 else -remaining, price])
-            if closed_qty <= 0:
-                continue
-            net_qty = buy_qty - sell_qty
-            result.append({
-                "symbol": symbol, "exchange": exchange, "product": product,
-                "buy_quantity": buy_qty, "sell_quantity": sell_qty,
-                "buy_price": buy_value / buy_qty if buy_qty else None,
-                "sell_price": sell_value / sell_qty if sell_qty else None,
-                "net_quantity": net_qty, "realised_pnl": realised,
-                "fully_closed": abs(net_qty) < 1e-9, "source": "Kite tradebook FIFO estimate",
-            })
-        return result
-
-    closed_positions_by_account = []
-    upstox_tokens = {
-        "MASTER": copy_trading.MASTER_TOKEN,
-        "UPSTOX": copy_trading.UPSTOX_FOLLOWER_TOKEN,
-        "UPSTOX2": copy_trading.UPSTOX_FOLLOWER2_TOKEN,
-    }
-    for cfg in _account_config():
-        key = cfg["key"]
-        entry = {"key": key, "label": cfg["label"], "broker": cfg["broker"],
-                 "status": "UNAVAILABLE", "rows": [], "source": None, "error": None}
-        try:
-            if cfg["broker"] == "Upstox":
-                token = upstox_tokens.get(key)
-                if not token:
-                    raise RuntimeError("Upstox access token is not configured for this account.")
-                payload = copy_trading._upstox_request(
-                    "GET", "/v2/portfolio/short-term-positions", token,
-                    broker_label=f"UPSTOX_{key}")
-                position_rows = payload if isinstance(payload, list) else (payload.get("data", []) if isinstance(payload, dict) else [])
-                entry["rows"] = _cp_normalize(position_rows, "Upstox positions")
-                entry["source"] = "Upstox short-term positions"
-                entry["raw_rows"] = len(position_rows)
-            else:
-                kite_payload = copy_trading._kite_request("GET", "/portfolio/positions")
-                if isinstance(kite_payload, dict) and isinstance(kite_payload.get("data"), dict):
-                    kite_payload = kite_payload["data"]
-                if not isinstance(kite_payload, dict) or not isinstance(kite_payload.get("day"), list):
-                    raise RuntimeError("Kite positions response did not contain a day list.")
-                day_rows = kite_payload["day"]
-                entry["rows"] = _cp_normalize(day_rows, "Kite day positions")
-                entry["source"] = "Kite day positions"
-                entry["raw_rows"] = len(day_rows)
-                # Always reconcile against today's executed trades as well.
-                # This recovers fully closed break-even rows and symbols omitted
-                # from the positions payload, while retaining Kite's realised
-                # P&L wherever the positions endpoint supplied it.
-                try:
-                    trades = copy_trading._kite_request("GET", "/trades")
-                    tradebook_rows = _cp_kite_tradebook_rows(trades)
-                    entry["tradebook_rows"] = len(trades) if isinstance(trades, list) else 0
-                    existing_keys = {(str(r.get("exchange")), str(r.get("symbol")), str(r.get("product"))) for r in entry["rows"]}
-                    for trade_row in tradebook_rows:
-                        trade_key = (str(trade_row.get("exchange")), str(trade_row.get("symbol")), str(trade_row.get("product")))
-                        if trade_key not in existing_keys:
-                            entry["rows"].append(trade_row)
-                            existing_keys.add(trade_key)
-                    if tradebook_rows:
-                        entry["source"] = "Kite day positions + tradebook reconciliation"
-                    if not entry["rows"] and tradebook_rows:
-                        entry["source"] = "Kite tradebook FIFO estimate"
-                except Exception as trade_exc:
-                    # Keep any valid positions data visible if tradebook is
-                    # temporarily unavailable; expose the fallback error.
-                    entry["tradebook_error"] = f"{type(trade_exc).__name__}: {trade_exc}"
-            entry["status"] = "OK"
-        except Exception as exc:
-            entry["status"] = "ERROR"
-            entry["error"] = f"{type(exc).__name__}: {exc}"
-        closed_positions_by_account.append(entry)
-
     combined = snap.get("combined", {})
     with _db() as c:
         realised = _realised_summary(c)
@@ -2206,10 +1525,6 @@ def positions(_: str = Depends(_auth)):
         day_rows = [dict(r) for r in c.execute(
             "SELECT account_id,account_name,broker,segment,gross_pnl,charges,net_pnl,coverage_status,coverage_note,updated_at "
             "FROM daily_pnl WHERE trade_date=? ORDER BY account_name,segment", (trade_day,)).fetchall()] if _table_exists(c, "daily_pnl") else []
-        manual_row = None
-        if _table_exists(c, "manual_daily_realised_pnl"):
-            found = c.execute("SELECT amount,note,updated_at FROM manual_daily_realised_pnl WHERE trade_date=? AND account_key='ZERODHA'", (trade_day,)).fetchone()
-            manual_row = dict(found) if found else None
     day_known = 0.0
     day_value_count = 0
     day_incomplete = not bool(day_rows)
@@ -2226,34 +1541,17 @@ def positions(_: str = Depends(_auth)):
             day_gross_only = True
         if row.get("net_pnl") is None or str(row.get("coverage_status") or "").upper() not in ("COMPLETE", "OK", "SUCCESS"):
             day_incomplete = True
-    if manual_row is not None:
-        day_known += float(manual_row["amount"])
-        day_value_count += 1
-        day_rows.append({"account_id": "ZERODHA", "account_name": "Zerodha · Manual entry",
-                         "broker": "Zerodha", "segment": "MANUAL", "gross_pnl": manual_row["amount"],
-                         "charges": None, "net_pnl": manual_row["amount"], "coverage_status": "MANUAL",
-                         "coverage_note": manual_row.get("note") or "User-entered realised P&L; verify against Zerodha ledger.",
-                         "updated_at": manual_row.get("updated_at")})
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
-    # Today's running P&L = today's captured realised P&L + current open-position MTM.
-    # Keep this separate from lifetime realised P&L so historical imports are not included.
-    today_total_value = (float(day_known) + float(open_value)) if day_value_count and open_value is not None else None
-    today_total_complete = bool(day_rows) and not day_incomplete and all_accounts_ok and len(accounts) == 4
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
-            "closed_positions_by_account": closed_positions_by_account,
             "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
-            "manual_zerodha_realised": ({"amount": float(manual_row["amount"]), "note": manual_row.get("note", ""),
-                                         "updated_at": manual_row.get("updated_at")} if manual_row else None),
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
                                "known_value": day_known if day_value_count else None,
                                "complete": bool(day_rows) and not day_incomplete, "gross_only": day_gross_only, "rows": day_rows,
                                "note": ("Today's realised P&L includes broker-reported closed-position values. "
                                         + ("Some account values are before charges; see coverage details. " if day_gross_only else "")
                                         + "A partial figure is shown when a broker cannot provide fully reconciled net P&L." )},
-            "today_total_pnl": {"value": today_total_value, "complete": today_total_value is not None and today_total_complete,
-                                "note": "Today's realised P&L from daily broker captures + current open-position unrealised MTM. Historical imported P&L is excluded. Coverage may be partial if any account data or charges are unavailable."},
             "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
                           "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,
@@ -2473,13 +1771,25 @@ def paper_orders(limit: int = 100, _: str = Depends(_auth)):
 
 
 @app.get("/api/news")
-def news(limit: int = 100, sort: str = "latest", _: str = Depends(_auth)):
+def news(limit: int = 100, sort: str = "latest", hours: int = 48, scope: str = "all", _: str = Depends(_auth)):
+    _ensure_news_epoch_schema()
     limit = max(1, min(int(limit), 200))
     sort = sort.lower().strip()
+    scope = scope.lower().strip()
+    hours = max(1, min(int(hours), 168, NEWS_MAX_AGE_HOURS))
     if sort not in ("latest", "oldest", "importance"):
         raise HTTPException(status_code=400, detail="sort must be latest, oldest or importance.")
+    if scope not in ("all", "india", "global"):
+        raise HTTPException(status_code=400, detail="scope must be all, india or global.")
     _ensure_news_summaries(min(limit, 20))
-    chronological = "COALESCE(julianday(published),julianday(collected_at),0)"
+    cutoff = datetime.now(IST).timestamp() - hours * 3600
+    where = "published_epoch >= ?"
+    params = [cutoff]
+    if scope == "india":
+        where += " AND (LOWER(COALESCE(category,'')) LIKE '%india%' OR LOWER(COALESCE(category,'')) LIKE 'nse%' OR LOWER(COALESCE(category,'')) LIKE 'rbi%')"
+    elif scope == "global":
+        where += " AND (LOWER(COALESCE(category,'')) LIKE '%global%' OR LOWER(COALESCE(category,'')) LIKE '%world%' OR LOWER(COALESCE(category,'')) LIKE '%macro%' OR LOWER(COALESCE(category,'')) LIKE '%financial markets%' OR LOWER(COALESCE(category,'')) LIKE '%bbc / business%' OR LOWER(COALESCE(category,'')) LIKE '%cnbc%')"
+    chronological = "COALESCE(published_epoch,0)"
     if sort == "oldest":
         order = f"{chronological} ASC, rowid ASC"
     elif sort == "importance":
@@ -2487,9 +1797,28 @@ def news(limit: int = 100, sort: str = "latest", _: str = Depends(_auth)):
     else:
         order = f"{chronological} DESC, rowid DESC"
     with _db() as c:
-        rows = c.execute(f"SELECT published,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news ORDER BY {order} LIMIT ?", (limit,)).fetchall()
+        rows = c.execute(f"SELECT published,published_epoch,collected_at,title,category,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,article_status,COALESCE(resolved_url,link) AS link FROM news WHERE {where} ORDER BY {order} LIMIT ?", (*params, limit)).fetchall()
         health = c.execute("SELECT source,status,checked_at,items_seen,error FROM news_source_health ORDER BY source").fetchall()
-    return {"items": [dict(x) for x in rows], "sources": [dict(x) for x in health], "sort": sort}
+        last_check = c.execute("SELECT MAX(checked_at) FROM news_source_health").fetchone()[0]
+        counts = c.execute("SELECT SUM(CASE WHEN published_epoch>=? THEN 1 ELSE 0 END) AS m15, SUM(CASE WHEN published_epoch>=? THEN 1 ELSE 0 END) AS h1, SUM(CASE WHEN published_epoch>=? THEN 1 ELSE 0 END) AS h24 FROM news",
+                           (datetime.now(IST).timestamp()-900, datetime.now(IST).timestamp()-3600, datetime.now(IST).timestamp()-86400)).fetchone()
+    items = []
+    current_epoch = datetime.now(IST).timestamp()
+    for row in rows:
+        item = dict(row)
+        epoch = item.get("published_epoch")
+        item["age_minutes"] = max(0, int((current_epoch-float(epoch))/60)) if epoch is not None else None
+        items.append(item)
+    latest_item = items[0] if items else None
+    freshness = {
+        "window_hours": hours, "latest_published_at": latest_item.get("published") if latest_item else None,
+        "latest_age_minutes": latest_item.get("age_minutes") if latest_item else None,
+        "within_15m": int(counts["m15"] or 0), "within_1h": int(counts["h1"] or 0),
+        "within_24h": int(counts["h24"] or 0), "last_source_check": last_check,
+        "server_time": datetime.now(IST).isoformat(),
+    }
+    return {"items": items, "sources": [dict(x) for x in health], "sort": sort,
+            "scope": scope, "hours": hours, "freshness": freshness}
 
 
 @app.post("/api/trades/preview", dependencies=[Depends(_auth), Depends(_write_guard)])
