@@ -64,13 +64,14 @@ GDELT_QUERIES = {
     "Global / World & Macro": '(global markets OR Federal Reserve OR US economy OR China OR Europe OR geopolitics OR crude oil OR central bank)',
     "India / Markets": '(India stock market OR NIFTY OR RBI OR Indian economy OR Indian banks OR rupee)',
 }
-NEWS_PROVIDER_INTERVALS = {"newsdata": 300, "fmp": 900, "finnhub": 300, "gdelt": 900}
+NEWS_PROVIDER_INTERVALS = {"newsdata": 900, "fmp": 900, "finnhub": 300, "gdelt": 900}  # Free NewsData plan: ~96 calls/day at 15-minute intervals
 NEWS_USER_AGENT = "FinandataNewsBot/2.0 (+https://finandata.example)"
-NEWS_TIMEOUT_SECONDS = int(os.getenv("NEWS_TIMEOUT_SECONDS", "8"))
-NEWS_RETRIES = max(1, int(os.getenv("NEWS_RETRIES", "1")))
+NEWS_TIMEOUT_SECONDS = int(os.getenv("NEWS_TIMEOUT_SECONDS", "15"))
+NEWS_RETRIES = max(1, int(os.getenv("NEWS_RETRIES", "2")))
 NEWS_MAX_AGE_HOURS = max(1, int(os.getenv("NEWS_MAX_AGE_HOURS", "48")))
 NEWSDATA_API_KEY = os.getenv("NEWSDATA_API_KEY", "").strip()
 FMP_API_KEY = os.getenv("FMP_API_KEY", "").strip()
+FMP_NEWS_ENABLED = os.getenv("FMP_NEWS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 POS = ["beat estimates", "strong results", "upgrade", "inflow", "easing", "growth", "record high", "surge", "rally", "bullish", "rate cut"]
 NEG = ["miss estimates", "downgrade", "outflow", "inflation", "sanction", "war", "crash", "fall", "selloff", "bearish", "rate hike", "default"]
@@ -793,8 +794,10 @@ def _collect_newsdata_market():
     if not _news_poll_due("newsdata", NEWS_PROVIDER_INTERVALS["newsdata"]):
         return 0, 0, 0
     try:
+        # Free tier permits at most 10 articles per request and has a 12-hour feed delay.
         response = _request_with_retry("https://newsdata.io/api/2/market", params={
-            "apikey": NEWSDATA_API_KEY, "language": "en", "size": 50, "sort": "pubdatedesc"})
+            "apikey": NEWSDATA_API_KEY, "language": "en", "size": 10,
+            "sort": "pubdatedesc", "timezone": "Asia/Kolkata"})
         payload = response.json()
         if str(payload.get("status", "")).lower() == "error":
             raise RuntimeError(str(payload.get("results") or payload.get("message") or "NewsData API error")[:200])
@@ -803,11 +806,13 @@ def _collect_newsdata_market():
         for item in articles if isinstance(articles, list) else []:
             if not isinstance(item, dict):
                 continue
-            inserted += _store_news_item("Global / Market News", item.get("title"), item.get("link"),
-                item.get("source_name") or item.get("source_id") or "NewsData.io",
-                item.get("pubDate") or item.get("pubdate") or item.get("published_at"),
-                item.get("description") or item.get("content") or "")
+            inserted += _store_news_item("Global / Market News", item.get("title"),
+                item.get("url") or item.get("link"),
+                item.get("source_name") or item.get("source_id") or item.get("source") or "NewsData.io",
+                item.get("published_at") or item.get("pubDate") or item.get("pubdate"),
+                item.get("meta_description") or item.get("description") or item.get("content") or "")
         _record_news_source_health(source, "OK" if articles else "EMPTY", len(articles), "")
+        log.info("NewsData market feed: fetched=%s inserted=%s (free tier; 10/request; 15-minute polling)", len(articles), inserted)
         return len(articles), inserted, 0
     except Exception as exc:
         _record_news_source_health(source, "ERROR", 0, _safe_news_error(exc))
@@ -817,8 +822,13 @@ def _collect_newsdata_market():
 
 def _collect_fmp_news():
     source = "FMP / Latest Stock News"
+    if not FMP_NEWS_ENABLED:
+        _record_news_source_health(source, "NOT_CONFIGURED", 0,
+            "Disabled by default: FMP free-plan access to this news endpoint returned HTTP 402. Set FMP_NEWS_ENABLED=true only if your plan explicitly includes it.")
+        log.info("FMP news feed skipped: disabled for free-plan configuration")
+        return 0, 0, 0
     if not FMP_API_KEY:
-        _record_news_source_health(source, "NOT_CONFIGURED", 0, "Set FMP_API_KEY in Render environment.")
+        _record_news_source_health(source, "NOT_CONFIGURED", 0, "FMP_NEWS_ENABLED=true but FMP_API_KEY is missing.")
         return 0, 0, 0
     if not _news_poll_due("fmp", NEWS_PROVIDER_INTERVALS["fmp"]):
         return 0, 0, 0
@@ -863,6 +873,7 @@ def _collect_finnhub_news():
             inserted += _store_news_item("World / General News", item.get("headline"), item.get("url"),
                 item.get("source") or "Finnhub", item.get("datetime"), item.get("summary") or "")
         _record_news_source_health(source, "OK" if payload else "EMPTY", len(payload), "")
+        log.info("Finnhub general news: fetched=%s inserted=%s", len(payload), inserted)
         return len(payload), inserted, 0
     except Exception as exc:
         _record_news_source_health(source, "ERROR", 0, _safe_news_error(exc))
