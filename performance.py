@@ -410,19 +410,45 @@ def sync_daily_realised_pnl(db_path: str, trade_day: str | None = None):
             day_rows = payload.get("day", []) if isinstance(payload, dict) else []
             totals = {"OPTIONS": 0.0, "EQUITY": 0.0}
             nrows = {"OPTIONS": 0, "EQUITY": 0}
+            closed_fallback_rows = {"OPTIONS": 0, "EQUITY": 0}
             for row in day_rows:
                 exchange = str(row.get("exchange", "")).upper()
                 symbol = str(row.get("tradingsymbol", "")).upper()
                 seg = "OPTIONS" if exchange in ("NFO", "BFO", "CDS", "BCD") or symbol.endswith(("CE", "PE")) else "EQUITY"
-                totals[seg] += _num(row.get("realised"))
+
+                # Kite can return a fully closed day position with quantity=0,
+                # realised=0, while pnl contains the booked result (some API
+                # responses also mirror that amount in `unrealised`). For a
+                # closed row there is no open quantity left, so `pnl` is the
+                # safe broker-reported fallback. Never use total pnl as realised
+                # for a row that still has an open quantity: that would include
+                # unrealised MTM and overstate realised profit.
+                realised_raw = row.get("realised")
+                realised_value = _num(realised_raw, None) if realised_raw is not None else None
+                quantity_raw = row.get("quantity")
+                try:
+                    is_fully_closed = quantity_raw is not None and float(quantity_raw) == 0.0
+                except (TypeError, ValueError):
+                    is_fully_closed = False
+                pnl_value = _num(row.get("pnl"), None) if row.get("pnl") is not None else None
+                used_closed_fallback = (
+                    is_fully_closed and pnl_value is not None and pnl_value != 0.0
+                    and (realised_value is None or realised_value == 0.0)
+                )
+                if used_closed_fallback:
+                    realised_value = pnl_value
+                    closed_fallback_rows[seg] += 1
+                totals[seg] += realised_value if realised_value is not None else 0.0
                 nrows[seg] += 1
+
             # Options and intraday equity realised values are broker-reported.
             for seg in ("OPTIONS", "EQUITY"):
-                note = (f"{nrows[seg]} Zerodha day-position rows; broker-reported realised field only. "
-                        "Delivery equity realised P&L may not be represented by this endpoint; upload daily Console report to complete it.")
+                note = (f"{nrows[seg]} Zerodha day-position rows; broker-reported realised values. "
+                        f"Used closed-position pnl fallback for {closed_fallback_rows[seg]} rows where quantity=0 and realised=0. "
+                        "Delivery equity P&L may not be fully represented by this endpoint; upload the daily Console report to complete it.")
                 _save_daily_row(db_path, "ES1839", ACCOUNT_LABELS["ES1839"], "ZERODHA", trade_day,
-                    seg, totals[seg], None, None, "PARTIAL", note, "Kite positions day.realised")
-                outcomes.append(f"{ACCOUNT_LABELS['ES1839']} {seg}: broker realised {_fmt(totals[seg])} (charges/delivery coverage incomplete)")
+                    seg, totals[seg], None, None, "PARTIAL", note, "Kite positions day.realised with closed-row pnl fallback")
+                outcomes.append(f"{ACCOUNT_LABELS['ES1839']} {seg}: broker realised {_fmt(totals[seg])} (charges/delivery coverage incomplete; closed-row fallback {closed_fallback_rows[seg]})")
         except Exception as exc:
             LOG.exception("Daily Zerodha P&L sync failed")
             outcomes.append(f"Manisha Gupta: ERROR {type(exc).__name__}: {exc}")
