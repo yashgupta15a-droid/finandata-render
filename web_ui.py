@@ -1939,6 +1939,31 @@ def position_trade_preview(body: dict):
             f"Preview expires: {expires.strftime('%H:%M:%S')} IST\nNo order has been placed. Explicit confirmation and all live broker/risk gates still apply.")}
 
 
+@app.post("/api/positions/manual-realised", dependencies=[Depends(_auth), Depends(_write_guard)])
+def save_manual_zerodha_realised(body: dict):
+    """Save or replace today's manually reconciled Zerodha realised P&L."""
+    raw = body.get("amount")
+    try:
+        amount = float(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Enter a valid realised P&L amount in rupees.")
+    if not math.isfinite(amount):
+        raise HTTPException(status_code=400, detail="Amount must be a finite number.")
+    trade_day = datetime.now(IST).date().isoformat()
+    note = str(body.get("note") or "").strip()[:240]
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS manual_daily_realised_pnl(
+            trade_date TEXT NOT NULL, account_key TEXT NOT NULL, amount REAL NOT NULL,
+            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+            PRIMARY KEY(trade_date, account_key))""")
+        c.execute("""INSERT INTO manual_daily_realised_pnl(trade_date,account_key,amount,note,updated_at)
+            VALUES(?,?,?,?,?) ON CONFLICT(trade_date,account_key) DO UPDATE SET
+            amount=excluded.amount,note=excluded.note,updated_at=excluded.updated_at""",
+            (trade_day, "ZERODHA", amount, note, datetime.now(IST).isoformat()))
+    return {"ok": True, "trade_date": trade_day, "account_key": "ZERODHA",
+            "amount": amount, "note": note, "message": "Today's manual Zerodha realised P&L saved. It replaces the previous manual value for today."}
+
+
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
@@ -2181,6 +2206,10 @@ def positions(_: str = Depends(_auth)):
         day_rows = [dict(r) for r in c.execute(
             "SELECT account_id,account_name,broker,segment,gross_pnl,charges,net_pnl,coverage_status,coverage_note,updated_at "
             "FROM daily_pnl WHERE trade_date=? ORDER BY account_name,segment", (trade_day,)).fetchall()] if _table_exists(c, "daily_pnl") else []
+        manual_row = None
+        if _table_exists(c, "manual_daily_realised_pnl"):
+            found = c.execute("SELECT amount,note,updated_at FROM manual_daily_realised_pnl WHERE trade_date=? AND account_key='ZERODHA'", (trade_day,)).fetchone()
+            manual_row = dict(found) if found else None
     day_known = 0.0
     day_value_count = 0
     day_incomplete = not bool(day_rows)
@@ -2197,6 +2226,14 @@ def positions(_: str = Depends(_auth)):
             day_gross_only = True
         if row.get("net_pnl") is None or str(row.get("coverage_status") or "").upper() not in ("COMPLETE", "OK", "SUCCESS"):
             day_incomplete = True
+    if manual_row is not None:
+        day_known += float(manual_row["amount"])
+        day_value_count += 1
+        day_rows.append({"account_id": "ZERODHA", "account_name": "Zerodha · Manual entry",
+                         "broker": "Zerodha", "segment": "MANUAL", "gross_pnl": manual_row["amount"],
+                         "charges": None, "net_pnl": manual_row["amount"], "coverage_status": "MANUAL",
+                         "coverage_note": manual_row.get("note") or "User-entered realised P&L; verify against Zerodha ledger.",
+                         "updated_at": manual_row.get("updated_at")})
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
     # Today's running P&L = today's captured realised P&L + current open-position MTM.
@@ -2207,6 +2244,8 @@ def positions(_: str = Depends(_auth)):
             "closed_positions_by_account": closed_positions_by_account,
             "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
+            "manual_zerodha_realised": ({"amount": float(manual_row["amount"]), "note": manual_row.get("note", ""),
+                                         "updated_at": manual_row.get("updated_at")} if manual_row else None),
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
                                "known_value": day_known if day_value_count else None,
                                "complete": bool(day_rows) and not day_incomplete, "gross_only": day_gross_only, "rows": day_rows,
