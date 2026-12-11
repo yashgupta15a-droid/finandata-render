@@ -130,7 +130,7 @@
 <div class="macrogrid">
 <div class="macrocard"><div class="macrohead"><div><div class="macrotitle">US Treasury</div><b>10-YEAR YIELD</b></div><span class="badge" id="globalUs10yStatus">Waiting</span></div><div class="macrovalue" id="globalUs10yPrice">—</div><div class="macrochange" id="globalUs10yChange">—</div><div class="macrometa" id="globalUs10yMeta">Yahoo Finance snapshot / FRED daily fallback</div></div>
 <div class="macrocard"><div class="macrohead"><div><div class="macrotitle">MCX · Futures</div><b>CRUDEOIL FUT</b></div><span class="badge" id="globalCrudeStatus">Waiting</span></div><div class="macrovalue" id="globalCrudePrice">—</div><div class="macrochange" id="globalCrudeChange">—</div><div class="macrometa" id="globalCrudeMeta">Nearest unexpired MCX contract</div></div>
-<div class="macrocard"><div class="macrohead"><div><div class="macrotitle">Global commodity · Upstox</div><b>WTI CRUDE</b></div><span class="badge" id="globalWtiStatus">Waiting</span></div><div class="macrovalue" id="globalWtiPrice">—</div><div class="macrochange" id="globalWtiChange">—</div><div class="macrometa" id="globalWtiMeta">Provider interval pending</div></div>
+
 <div class="macrocard"><div class="macrohead"><div><div class="macrotitle">MCX · Futures</div><b>USDINR FUT</b></div><span class="badge" id="globalUsdInrStatus">Waiting</span></div><div class="macrovalue" id="globalUsdInrPrice">—</div><div class="macrochange" id="globalUsdInrChange">—</div><div class="macrometa" id="globalUsdInrMeta">Nearest unexpired MCX contract</div></div>
 </div>
 <div class="sectiontitle"><h3>International stock indices</h3><small id="globalIndicesCount">Waiting for quotes</small></div>
@@ -196,7 +196,7 @@ async function loadGlobalIndices(){
  try{
   const [d,m,f]=await Promise.all([api('/api/global-indices'),api('/api/global-macro-quotes'),api('/api/macro-quotes')]);
   globalIndicesData=d.indices||[];renderGlobalIndices();
-  globalMacroCard('Crude',f.crude_oil,2,' ₹');globalMacroCard('Wti',d.indicators?.wti,2,' USD');globalMacroCard('UsdInr',f.usd_inr,4,'');globalMacroCard('Us10y',m.us10y,3,'%');
+  globalMacroCard('Crude',f.crude_oil,2,' ₹');globalMacroCard('UsdInr',f.usd_inr,4,'');globalMacroCard('Us10y',m.us10y,3,'%');
   $('globalMacroUpdated').textContent='Updated '+new Date(d.updated_at||Date.now()).toLocaleTimeString('en-IN',{hour12:false});
   $('globalIndicesNote').textContent=d.error?'Upstox feed error: '+d.error:(d.note||'')+' Instrument master loaded '+(d.instrument_master_as_of||'—')+'.';
  }catch(e){$('globalIndicesGrid').innerHTML=`<div class="empty">Global market data unavailable: ${esc(e.message)}</div>`;$('globalIndicesNote').textContent=e.message;}
