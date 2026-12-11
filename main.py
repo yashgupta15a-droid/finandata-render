@@ -191,6 +191,51 @@ def fetch_candles(key, interval=5):
     return []
 
 
+def fetch_candles_history(key, interval=5, lookback_days=15):
+    """
+    Return merged recent historical + current intraday candles in newest-first
+    order, matching fetch_candles(). Historical data is required for stable
+    multi-period indicators such as EMA 200 and ADX 14.
+    """
+    if not key:
+        return []
+    encoded_key = quote(key, safe="")
+    end_date = now().date()
+    start_date = end_date - timedelta(days=max(7, int(lookback_days)))
+    merged = {}
+
+    # Historical V3 candles cover prior sessions; keep the intraday endpoint
+    # as the freshest source for today's developing session.
+    try:
+        path = (
+            f"/v3/historical-candle/{encoded_key}/minutes/{interval}/"
+            f"{end_date.isoformat()}/{start_date.isoformat()}"
+        )
+        data = up_get(path)
+        rows = data.get("candles", []) if isinstance(data, dict) else []
+        for row in rows:
+            if row and len(row) >= 6:
+                merged[str(row[0])] = row
+        log.info("Fetched %s historical %s-minute candles for %s", len(rows), interval, key)
+    except Exception as exc:
+        log.warning("Historical candles failed for %s (%sm): %s", key, interval, exc)
+
+    try:
+        path = f"/v3/historical-candle/intraday/{encoded_key}/minutes/{interval}"
+        data = up_get(path)
+        rows = data.get("candles", []) if isinstance(data, dict) else []
+        for row in rows:
+            if row and len(row) >= 6:
+                merged[str(row[0])] = row
+        log.info("Fetched %s current intraday candles for %s", len(rows), key)
+    except Exception as exc:
+        log.warning("Intraday candles failed for %s (%sm): %s", key, interval, exc)
+
+    if not merged:
+        return []
+    return [merged[k] for k in sorted(merged.keys(), reverse=True)]
+
+
 def fetch_daily_candles(key, lookback_days=60):
     """Fetch daily candles, including the latest available session."""
     if not key:

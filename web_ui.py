@@ -919,22 +919,23 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     try:
         import main as market_service
         key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
-        raw = list(reversed(market_service.fetch_candles(key, interval) or []))
-        candles = []
-        for row in raw[-240:]:
+        raw = list(reversed(market_service.fetch_candles_history(key, interval, 15) or []))
+        indicator_candles = []
+        for row in raw:
             try:
-                candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
-                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+                indicator_candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                          "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
             except (IndexError, TypeError, ValueError):
                 continue
-        if not candles:
+        if not indicator_candles:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
 
-        closes = [x["close"] for x in candles]
-        highs = [x["high"] for x in candles]
-        lows = [x["low"] for x in candles]
-        volumes = [x["volume"] for x in candles]
+        candles = indicator_candles[-240:]
+        closes = [x["close"] for x in indicator_candles]
+        highs = [x["high"] for x in indicator_candles]
+        lows = [x["low"] for x in indicator_candles]
+        volumes = [x["volume"] for x in indicator_candles]
 
         def ema(values, period):
             if len(values) < period: return None
@@ -998,18 +999,63 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
 
         def round_or_none(v): return round(float(v),2) if v is not None else None
 
-        latest_session=str(candles[-1]["time"])[:10]
-        session=[x for x in candles if str(x["time"])[:10]==latest_session]
-        vol_sum=sum(x["volume"] for x in session)
-        vwap=sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session)/vol_sum if vol_sum else None
-        current_atr=atr(candles)
+        latest_session=str(indicator_candles[-1]["time"])[:10]
+        session=[x for x in indicator_candles if str(x["time"])[:10]==latest_session]
+
+        # NIFTY/BANKNIFTY spot-index candles commonly carry zero volume. In that
+        # case calculate VWAP and relative volume from the configured futures
+        # contract, never from fabricated index volume.
+        volume_source = "index candles"
+        volume_rows = indicator_candles
+        if not any(x["volume"] > 0 for x in session):
+            fut_key = (getattr(market_service, "NIFTY_FUT_KEY", "") if symbol == "NIFTY"
+                       else getattr(market_service, "BANKNIFTY_FUT_KEY", ""))
+            volume_rows = []
+            if fut_key:
+                try:
+                    fut_raw = list(reversed(market_service.fetch_candles_history(fut_key, interval, 15) or []))
+                    for row in fut_raw:
+                        try:
+                            volume_rows.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+                        except (IndexError, TypeError, ValueError):
+                            continue
+                    if any(x["volume"] > 0 for x in volume_rows):
+                        volume_source = f"{symbol} futures"
+                    else:
+                        volume_rows = []
+                except Exception as exc:
+                    volume_rows = []
+                    volume_source = f"Futures volume unavailable: {type(exc).__name__}"
+            else:
+                volume_source = "Unavailable — configure the matching *_FUTURES_INSTRUMENT_KEY"
+
+        volume_session = [x for x in volume_rows if str(x["time"])[:10] == latest_session]
+        vol_sum = sum(x["volume"] for x in volume_session)
+        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in volume_session)/vol_sum
+                if vol_sum else None)
+        current_atr=atr(indicator_candles)
         bb_mid=sum(closes[-20:])/20 if len(closes)>=20 else None
         bb_std=(sum((v-bb_mid)**2 for v in closes[-20:])/20)**0.5 if bb_mid is not None else None
         m=macd(closes)
         e20,e50,e200=ema(closes,20),ema(closes,50),ema(closes,200)
-        r=rsi(closes); a=adx(candles)
-        avg_vol=sum(volumes[-20:])/20 if len(volumes)>=20 else None
-        relative_vol=volumes[-1]/avg_vol if avg_vol else None
+        r=rsi(closes); a=adx(indicator_candles)
+
+        # Compare the latest futures bar with the average volume at the same
+        # intraday time over prior sessions; this avoids mixing open/close
+        # volume with midday volume.
+        relative_vol = None
+        if volume_rows:
+            latest_bar = volume_rows[-1]
+            latest_hhmm = str(latest_bar["time"])[11:16]
+            prior_same_time = [x["volume"] for x in volume_rows[:-1]
+                               if str(x["time"])[:10] < latest_session
+                               and str(x["time"])[11:16] == latest_hhmm
+                               and x["volume"] > 0]
+            if prior_same_time:
+                avg_same_time = sum(prior_same_time[-10:]) / len(prior_same_time[-10:])
+                if avg_same_time > 0:
+                    relative_vol = latest_bar["volume"] / avg_same_time
 
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
@@ -1068,7 +1114,7 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
             support=zones(below); resistance=zones(above)
 
         # First 15-minute opening range from the selected intraday candle interval.
-        today=[x for x in candles if str(x["time"])[:10]==latest_session]
+        today=[x for x in indicator_candles if str(x["time"])[:10]==latest_session]
         opening=today[:max(1,15//interval)]
         opening_range={"high":round(max(x["high"] for x in opening),2),"low":round(min(x["low"] for x in opening),2)} if len(opening)>=max(1,15//interval) else None
         trend="Bullish" if e20 is not None and e50 is not None and e20>e50 else ("Bearish" if e20 is not None and e50 is not None else "Unavailable")
@@ -1077,12 +1123,16 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
         elif trend=="Bearish" and (r is None or r<=50) and (m["histogram"] is None or m["histogram"]<=0): bias="Bearish"
         return {"symbol":symbol,"instrument_key":key,"ltp":ltp,"quote_source":quote_source,"quote_error":quote_error,
                 "interval":interval,"candles":candles,
+                "history_candles":len(indicator_candles),
+                "indicator_warmup":{"ema20":len(indicator_candles)>=20,"ema50":len(indicator_candles)>=50,
+                                    "ema200":len(indicator_candles)>=200,"adx14":len(indicator_candles)>=29},
                 "technicals":{"ema20":round_or_none(e20),"ema50":round_or_none(e50),"ema200":round_or_none(e200),
                     "rsi14":round_or_none(r),"vwap":round_or_none(vwap),"macd":{k:round_or_none(v) for k,v in m.items()},
                     "adx14":round_or_none(a),"atr14":round_or_none(current_atr),
                     "bollinger":{"middle":round_or_none(bb_mid),"upper":round_or_none(bb_mid+2*bb_std if bb_mid is not None else None),"lower":round_or_none(bb_mid-2*bb_std if bb_mid is not None else None)},
-                    "relative_volume":round_or_none(relative_vol),"trend":trend,"market_bias":bias,
-                    "vwap_position":"Above VWAP" if vwap is not None and closes[-1]>vwap else ("Below VWAP" if vwap is not None else "Unavailable")},
+                    "relative_volume":round_or_none(relative_vol),"volume_source":volume_source,
+                    "trend":trend,"market_bias":bias,
+                    "vwap_position":"Above VWAP" if vwap is not None and (volume_rows[-1]["close"] if volume_rows else closes[-1])>vwap else ("Below VWAP" if vwap is not None else "Unavailable")},
                 "levels":daily_levels,"major_levels":{"support":support,"resistance":resistance},
                 "previous_session":previous,"opening_range_15m":opening_range,
                 "as_of":datetime.now(IST).isoformat(),"candle_time":candles[-1]["time"],
@@ -1128,6 +1178,150 @@ def get_expiries(symbol: str = "NIFTY", _: str = Depends(_auth)):
     sym, _, dates, _contracts = option_desk.expiries(symbol)
     return {"symbol": sym, "expiries": dates, "as_of": datetime.now(IST).isoformat()}
 
+
+
+
+@app.get("/api/oi-analysis")
+def oi_analysis(symbol: str = "NIFTY", count: int = 3, _: str = Depends(_auth)):
+    """Read-only multi-expiry OI snapshot with changes measured from prior dashboard polls."""
+    symbol = symbol.upper().replace(" ", "")
+    if symbol not in ("NIFTY", "BANKNIFTY"):
+        raise HTTPException(status_code=400, detail="OI analysis supports NIFTY and BANKNIFTY.")
+    count = max(1, min(int(count), 3))
+    try:
+        sym, underlying_key, dates, _contracts = option_desk.expiries(symbol)
+        selected = dates[:count]
+        if not selected:
+            raise RuntimeError("No upcoming option expiries returned by Upstox.")
+
+        with _db() as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS oi_snapshots(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                expiry TEXT NOT NULL,
+                payload TEXT NOT NULL
+            )""")
+
+        expiry_results = []
+        for expiry in selected:
+            chain_payload = option_desk._up_get(
+                "/v2/option/chain", {"instrument_key": underlying_key, "expiry_date": expiry}
+            )
+            chain_rows = option_desk._rows(chain_payload, ("option_chain", "data", "chain"))
+            strikes = []
+            spot = None
+            for row in chain_rows:
+                try:
+                    strike = float(row.get("strike_price") or 0)
+                    ce = option_desk._opt(row, "CE")
+                    pe = option_desk._opt(row, "PE")
+                    if spot is None and row.get("underlying_spot_price") is not None:
+                        spot = float(row.get("underlying_spot_price"))
+                    strikes.append({
+                        "strike": strike,
+                        "ce_oi": float(ce.get("oi") or 0),
+                        "pe_oi": float(pe.get("oi") or 0),
+                        "ce_volume": float(ce.get("volume") or 0),
+                        "pe_volume": float(pe.get("volume") or 0),
+                        "ce_ltp": float(ce.get("ltp") or 0),
+                        "pe_ltp": float(pe.get("ltp") or 0),
+                    })
+                except (TypeError, ValueError):
+                    continue
+            strikes.sort(key=lambda x: x["strike"])
+            if not strikes:
+                expiry_results.append({"expiry": expiry, "status": "EMPTY", "error": "No strike rows returned."})
+                continue
+
+            previous_payload = None
+            previous_ts = None
+            with _db() as conn:
+                previous = conn.execute(
+                    "SELECT ts,payload FROM oi_snapshots WHERE symbol=? AND expiry=? ORDER BY id DESC LIMIT 1",
+                    (sym, expiry),
+                ).fetchone()
+                if previous:
+                    previous_ts = previous["ts"]
+                    # Do not compare today's data with a snapshot from an earlier session.
+                    if str(previous_ts)[:10] == datetime.now(IST).date().isoformat():
+                        try:
+                            previous_payload = json.loads(previous["payload"])
+                        except Exception:
+                            previous_payload = None
+
+            previous_by_strike = {
+                round(float(x.get("strike") or 0), 2): x
+                for x in (previous_payload or {}).get("strike_rows", [])
+            }
+            for item in strikes:
+                prior = previous_by_strike.get(round(item["strike"], 2))
+                item["ce_oi_change"] = (item["ce_oi"] - float(prior.get("ce_oi") or 0)) if prior else None
+                item["pe_oi_change"] = (item["pe_oi"] - float(prior.get("pe_oi") or 0)) if prior else None
+
+            call_oi = sum(x["ce_oi"] for x in strikes)
+            put_oi = sum(x["pe_oi"] for x in strikes)
+            pcr = put_oi / call_oi if call_oi else None
+            max_call = max(strikes, key=lambda x: x["ce_oi"])
+            max_put = max(strikes, key=lambda x: x["pe_oi"])
+            max_pain = min(
+                strikes,
+                key=lambda candidate: sum(
+                    x["ce_oi"] * max(candidate["strike"] - x["strike"], 0)
+                    + x["pe_oi"] * max(x["strike"] - candidate["strike"], 0)
+                    for x in strikes
+                ),
+            )
+
+            def ranked_change(side, positive=True):
+                field = f"{side}_oi_change"
+                valid = [x for x in strikes if x[field] is not None and
+                         ((x[field] > 0) if positive else (x[field] < 0))]
+                valid.sort(key=lambda x: x[field], reverse=positive)
+                return [{"strike": x["strike"], "oi_change": x[field],
+                         "oi": x[f"{side}_oi"]} for x in valid[:5]]
+
+            result = {
+                "expiry": expiry, "status": "OK", "spot": spot,
+                "call_oi": call_oi, "put_oi": put_oi, "pcr": pcr,
+                "call_oi_change": (sum(x["ce_oi_change"] or 0 for x in strikes)
+                                   if previous_payload else None),
+                "put_oi_change": (sum(x["pe_oi_change"] or 0 for x in strikes)
+                                  if previous_payload else None),
+                "max_call_oi_strike": max_call["strike"],
+                "max_put_oi_strike": max_put["strike"],
+                "max_pain": max_pain["strike"],
+                "top_call_buildup": ranked_change("ce", True),
+                "top_put_buildup": ranked_change("pe", True),
+                "top_call_unwinding": ranked_change("ce", False),
+                "top_put_unwinding": ranked_change("pe", False),
+                "strike_rows": strikes,
+                "change_basis": "Since previous same-day Finandata snapshot" if previous_payload else "Baseline snapshot — changes populate after next poll",
+                "previous_snapshot_at": previous_ts if previous_payload else None,
+            }
+            snapshot_payload = {"strike_rows": [
+                {k: x[k] for k in ("strike", "ce_oi", "pe_oi")} for x in strikes
+            ]}
+            with _db() as conn:
+                conn.execute(
+                    "INSERT INTO oi_snapshots(ts,symbol,expiry,payload) VALUES(?,?,?,?)",
+                    (datetime.now(IST).isoformat(), sym, expiry, json.dumps(snapshot_payload)),
+                )
+                conn.execute("DELETE FROM oi_snapshots WHERE id NOT IN (SELECT id FROM oi_snapshots ORDER BY id DESC LIMIT 3000)")
+            expiry_results.append(result)
+
+        return {
+            "symbol": sym, "underlying_key": underlying_key,
+            "spot": next((x.get("spot") for x in expiry_results if x.get("spot") is not None), None),
+            "expiries": expiry_results,
+            "as_of": datetime.now(IST).isoformat(),
+            "note": "OI is a broker snapshot. OI change is measured against the previous same-day Finandata snapshot, not the prior exchange close. Max pain is an OI-derived estimate, not a forecast.",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                "expiries": [], "as_of": datetime.now(IST).isoformat()}
 
 @app.get("/api/chain")
 def get_chain(symbol: str = "NIFTY", expiry: str = "", _: str = Depends(_auth)):
