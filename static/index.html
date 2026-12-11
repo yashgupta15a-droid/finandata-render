@@ -153,12 +153,14 @@ function showPage(name){currentPage=name;if(chainTimer){clearInterval(chainTimer
 document.querySelectorAll('.nav button[data-page]').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.page)));$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
 function fmt(v,d=2){return v===null||v===undefined||v===''?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:d,minimumFractionDigits:d})}function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function friendlyOptionInstrument(raw){
- const value=String(raw??'').trim().toUpperCase();
- // Upstox option trading symbol: UNDERLYING + YY + month code (A-L) + DD + STRIKE + CE/PE
- const m=value.match(/^([A-Z]+?)(\d{2})([A-L])(\d{2})(\d+)(CE|PE)$/);
- if(!m) return {name:value||'Unknown instrument',expiry:'Expiry unavailable'};
- const months={A:1,B:2,C:3,D:4,E:5,F:6,G:7,H:8,I:9,J:10,K:11,L:12};
- const year=2000+Number(m[2]), month=months[m[3]], day=Number(m[4]);
+ const value=String(raw??'').trim().toUpperCase().replace(/\s+/g,'');
+ // NSE compact option symbol: UNDERLYING + YY + month code + DD + STRIKE + CE/PE.
+ // Month codes are 1-9 for Jan-Sep, O=Oct, N=Nov and D=Dec.
+ const m=value.match(/^(NIFTY|BANKNIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$/);
+ if(!m) return {name:String(raw??'').trim()||'Unknown instrument',expiry:'Expiry unavailable'};
+ const monthCode=m[3];
+ const month= /^\d$/.test(monthCode) ? Number(monthCode) : ({O:10,N:11,D:12}[monthCode]);
+ const year=2000+Number(m[2]), day=Number(m[4]);
  const date=new Date(Date.UTC(year,month-1,day));
  const valid=date.getUTCFullYear()===year && date.getUTCMonth()===month-1 && date.getUTCDate()===day;
  const expiry=valid?new Intl.DateTimeFormat('en-IN',{day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'}).format(date):'Expiry unavailable';
