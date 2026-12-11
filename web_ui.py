@@ -1942,6 +1942,26 @@ def position_trade_preview(body: dict):
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
+    def _position_unrealised_pnl(row):
+        """Return only open-position MTM; never include already realised P&L."""
+        for field in ("unrealised", "unrealised_profit", "unrealised_pnl", "unrealized", "unrealized_pnl"):
+            value = row.get(field)
+            if value is not None and str(value).strip() != "":
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    return None
+        # Some broker payloads expose only combined P&L and realised P&L.
+        # Derive unrealised only when both components are explicitly present.
+        combined = row.get("pnl")
+        realised_component = row.get("realised", row.get("realized", row.get("realised_profit", row.get("realized_profit"))))
+        if combined is not None and realised_component is not None:
+            try:
+                return float(combined) - float(realised_component)
+            except (TypeError, ValueError):
+                return None
+        return None
+
     accounts = []
     all_accounts_ok = True
     combined_open = 0.0
@@ -1951,7 +1971,7 @@ def positions(_: str = Depends(_auth)):
         pnl_complete = acc.get("status") == "OK"
         analysis_rows = snap.get("analyses", {}).get(acc.get("key"), {}).get("positions", [])
         for p in acc.get("rows", []):
-            pnl = copy_trading._position_pnl(p)
+            pnl = _position_unrealised_pnl(p)
             if pnl is None:
                 pnl_complete = False
             else:
@@ -2179,6 +2199,10 @@ def positions(_: str = Depends(_auth)):
             day_incomplete = True
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
+    # Today's running P&L = today's captured realised P&L + current open-position MTM.
+    # Keep this separate from lifetime realised P&L so historical imports are not included.
+    today_total_value = (float(day_known) + float(open_value)) if day_value_count and open_value is not None else None
+    today_total_complete = bool(day_rows) and not day_incomplete and all_accounts_ok and len(accounts) == 4
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
             "closed_positions_by_account": closed_positions_by_account,
             "combined_open_pnl": open_value,
@@ -2189,6 +2213,8 @@ def positions(_: str = Depends(_auth)):
                                "note": ("Today's realised P&L includes broker-reported closed-position values. "
                                         + ("Some account values are before charges; see coverage details. " if day_gross_only else "")
                                         + "A partial figure is shown when a broker cannot provide fully reconciled net P&L." )},
+            "today_total_pnl": {"value": today_total_value, "complete": today_total_value is not None and today_total_complete,
+                                "note": "Today's realised P&L from daily broker captures + current open-position unrealised MTM. Historical imported P&L is excluded. Coverage may be partial if any account data or charges are unavailable."},
             "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
                           "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,
