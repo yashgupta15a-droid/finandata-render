@@ -282,7 +282,11 @@ def import_report(db_path: str, file_bytes: bytes, filename: str):
 
 
 def _api_json(method, url, headers, params=None):
-    if url.startswith(UPSTOX_API + "/"):
+    # Both Upstox and Zerodha broker APIs must use the configured transport.
+    # Zerodha requires the registered static egress IP; a direct requests call
+    # bypasses the Lightsail SOCKS tunnel and can be rejected even when the
+    # same Kite credentials work through copy_trading._kite_request.
+    if url.startswith((UPSTOX_API + "/", KITE_API + "/")):
         response = upstox_transport.request(method, url, headers=headers, params=params, timeout=20)
     else:
         response = requests.request(method, url, headers=headers, params=params, timeout=20)
@@ -407,7 +411,11 @@ def sync_daily_realised_pnl(db_path: str, trade_day: str | None = None):
         try:
             headers = {"X-Kite-Version": "3", "Authorization": f"token {KITE_API_KEY}:{KITE_ACCESS_TOKEN}"}
             payload = _api_json("GET", KITE_API + "/portfolio/positions", headers)
-            day_rows = payload.get("day", []) if isinstance(payload, dict) else []
+            if not isinstance(payload, dict) or not isinstance(payload.get("day"), list):
+                keys = sorted(payload.keys()) if isinstance(payload, dict) else [type(payload).__name__]
+                raise RuntimeError(f"Kite positions response did not contain the expected data.day list; response keys/types: {keys}")
+            day_rows = payload["day"]
+            LOG.info("Zerodha daily positions fetched successfully: %d day rows for %s", len(day_rows), trade_day)
             totals = {"OPTIONS": 0.0, "EQUITY": 0.0}
             nrows = {"OPTIONS": 0, "EQUITY": 0}
             closed_fallback_rows = {"OPTIONS": 0, "EQUITY": 0}
@@ -449,6 +457,7 @@ def sync_daily_realised_pnl(db_path: str, trade_day: str | None = None):
                 _save_daily_row(db_path, "ES1839", ACCOUNT_LABELS["ES1839"], "ZERODHA", trade_day,
                     seg, totals[seg], None, None, "PARTIAL", note, "Kite positions day.realised with closed-row pnl fallback")
                 outcomes.append(f"{ACCOUNT_LABELS['ES1839']} {seg}: broker realised {_fmt(totals[seg])} (charges/delivery coverage incomplete; closed-row fallback {closed_fallback_rows[seg]})")
+            LOG.info("Zerodha daily P&L saved for %s: OPTIONS=%s EQUITY=%s", trade_day, _fmt(totals["OPTIONS"]), _fmt(totals["EQUITY"]))
         except Exception as exc:
             LOG.exception("Daily Zerodha P&L sync failed")
             outcomes.append(f"Manisha Gupta: ERROR {type(exc).__name__}: {exc}")
