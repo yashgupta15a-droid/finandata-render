@@ -7,6 +7,16 @@
 :root{--bg:#08111f;--panel:#101c2d;--panel2:#142238;--line:#24344b;--muted:#8fa2bb;--text:#e8eef7;--gold:#d8b56d;--green:#32c48d;--red:#f06c75;--blue:#75a9f8;--shadow:0 14px 38px #0005}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),var(--bg);color:var(--text);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:245px 1fr;min-height:100vh}.sidebar{background:#091321;border-right:1px solid var(--line);padding:24px 16px;position:sticky;top:0;height:100vh}.brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:19px;letter-spacing:.3px;padding:0 10px 28px}.brandmark{width:32px;height:32px;border-radius:10px;background:linear-gradient(135deg,#f0d38c,#8b6b37);display:grid;place-items:center;color:#101827;font-weight:900}.brand span{color:var(--gold)}.navlabel{font-size:10px;letter-spacing:1.5px;color:#6f849e;padding:15px 12px 8px}.nav button{display:flex;width:100%;border:0;background:transparent;color:#9eb0c6;padding:11px 12px;border-radius:9px;text-align:left;gap:12px;margin:2px 0}.nav button.active,.nav button:hover{background:#172941;color:#fff}.nav .ico{width:17px;text-align:center;color:var(--gold)}.sidebottom{position:absolute;bottom:18px;left:16px;right:16px;border-top:1px solid var(--line);padding:15px 10px;color:var(--muted);font-size:11px}.main{min-width:0}.topbar{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 30px;background:#0a1524d9;position:sticky;top:0;z-index:5;backdrop-filter:blur(12px)}.index-ticker{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;scrollbar-width:none}.index-ticker::-webkit-scrollbar{display:none}.ticker-item{display:flex;align-items:center;gap:7px;white-space:nowrap;border:1px solid var(--line);background:#0c1929;border-radius:8px;padding:6px 9px;font-size:11px}.ticker-name{color:var(--muted);font-weight:700}.ticker-price{font-weight:800;font-variant-numeric:tabular-nums}.ticker-change{font-size:10px;font-variant-numeric:tabular-nums}.ticker-change.positive{color:var(--green)}.ticker-change.negative{color:var(--red)}.ticker-stamp{font-size:9px;color:var(--muted);white-space:nowrap}.topbar{gap:12px;flex-wrap:wrap;height:auto;min-height:72px;padding-top:8px;padding-bottom:8px}.topbar-left{display:flex;align-items:center;gap:14px;min-width:0}.ticker-wrap{display:flex;align-items:center;gap:8px;min-width:0;flex:1}.ticker-label{font-size:9px;letter-spacing:1px;color:var(--gold);white-space:nowrap}@media(max-width:980px){.topbar{align-items:flex-start}.ticker-wrap{order:3;flex-basis:100%;width:100%}.topbar-left{flex:1}.index-ticker{width:100%}}@media(max-width:720px){.ticker-item{padding:5px 7px;gap:5px}.ticker-name{font-size:9px}.ticker-price{font-size:10px}.ticker-change{font-size:9px}.ticker-stamp{display:none}.topbar{padding-left:12px;padding-right:12px}}
 .crumb{color:var(--muted);font-size:12px}.topright{display:flex;align-items:center;gap:14px}.statuspill{border:1px solid #31523f;color:#7ce0b0;background:#10271f;padding:6px 10px;border-radius:20px;font-size:11px}.clock{font-variant-numeric:tabular-nums;color:#a8b7ca;font-size:12px}.content{padding:28px 30px 50px;max-width:1600px;margin:auto}.pagehead{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px}.eyebrow{font-size:10px;color:var(--gold);letter-spacing:1.6px;text-transform:uppercase}.pagehead h1{font-size:25px;margin:4px 0 5px;letter-spacing:-.5px}.sub{color:var(--muted);font-size:12px}.btn{border:1px solid var(--line);background:#17263b;color:var(--text);padding:9px 13px;border-radius:8px;font-weight:600}.btn:hover{border-color:#607b9e}.btn.gold{background:linear-gradient(135deg,#e4c681,#b48c48);color:#101827;border:0}.btn.danger{background:#391c29;border-color:#743642;color:#ffb0b5}.btn:disabled{opacity:.45;cursor:not-allowed}.grid{display:grid;gap:14px}.stats{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}.card{background:linear-gradient(180deg,#122137,#0f1b2b);border:1px solid var(--line);border-radius:13px;padding:17px;box-shadow:var(--shadow);min-width:0}.statlabel{font-size:11px;color:var(--muted)}.statvalue{font-size:22px;font-weight:750;margin:7px 0 2px;font-variant-numeric:tabular-nums}.statnote{font-size:10px;color:#8094ad}.two{grid-template-columns:1.25fr .75fr}.three{grid-template-columns:repeat(3,minmax(0,1fr))}.sectiontitle{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px}.sectiontitle h3{font-size:14px;margin:0}.sectiontitle small{color:var(--muted)}.accountgrid{grid-template-columns:repeat(4,minmax(0,1fr))}.account{padding:13px;background:#0d1929;border:1px solid var(--line);border-radius:10px}.account strong{display:block;font-size:12px}.account small{color:var(--muted);font-size:10px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:6px}.dot.off{background:#69798c}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:10px}.table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}.table th{position:sticky;top:0;background:#17273d;color:#9fb1c8;font-size:10px;text-transform:uppercase;letter-spacing:.6px;padding:10px 9px;text-align:right}.table th:first-child,.table td:first-child{text-align:left}.table td{padding:9px;border-top:1px solid #203047;text-align:right;font-size:11px}.table tr:hover td{background:#16263a}.ce{color:#8db8ff}.pe{color:#e7b66b}.strike{font-weight:800;color:#fff}.muted{color:var(--muted)}.positive{color:var(--green)}.negative{color:var(--red)}.toolbar{display:flex;flex-wrap:wrap;gap:9px;align-items:center}.field{display:flex;flex-direction:column;gap:5px}.field label{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}.field input,.field select{background:#0a1625;color:var(--text);border:1px solid #2b3c53;border-radius:8px;padding:9px 10px;min-width:125px;outline:none}.field input:focus,.field select:focus{border-color:var(--gold)}.chaincontrols{display:flex;justify-content:space-between;align-items:end;gap:12px;flex-wrap:wrap;margin-bottom:13px}.chainstats{display:flex;gap:18px;color:var(--muted);font-size:11px}.chainstats b{color:#fff;font-size:13px}.layout-order{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px}.formgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.formgrid .wide{grid-column:1/-1}.targets{display:grid;grid-template-columns:1fr 1fr;gap:8px}.target{display:flex;align-items:center;gap:7px;background:#0b1726;padding:8px;border:1px solid var(--line);border-radius:8px;font-size:11px}.target input{accent-color:var(--gold)}.previewbox{white-space:pre-wrap;background:#091522;border:1px solid #293c55;border-radius:9px;padding:12px;font-size:11px;color:#cbd7e6;min-height:70px;max-height:260px;overflow:auto}.hidden{display:none!important}.notice{border:1px solid #59482b;background:#2a2418;color:#e8d19c;padding:11px 13px;border-radius:9px;font-size:11px;margin-bottom:14px}.dangerbox{border:1px solid #713b43;background:#2b1820;padding:12px;border-radius:10px;color:#ffb8bd;font-size:11px}.newsitem{padding:11px 0;border-bottom:1px solid var(--line)}.newsitem:last-child{border:0}.newsitem a{color:#dce7f6;text-decoration:none;font-weight:600}.newsitem a:hover{color:var(--gold)}.newsmeta{font-size:10px;color:var(--muted);margin-top:4px}.badge{display:inline-block;border:1px solid var(--line);padding:3px 7px;border-radius:12px;font-size:9px;color:#a9bbd0}.badge.good{color:#7ee0b2;border-color:#285a45}.badge.warn{color:#edc77d;border-color:#69532c}.badge.bad{color:#ff9ea5;border-color:#69333c}.toast{position:fixed;right:24px;bottom:24px;background:#14263a;border:1px solid #4a617d;border-radius:10px;padding:12px 16px;max-width:420px;z-index:20;box-shadow:var(--shadow)}.empty{padding:28px;text-align:center;color:var(--muted)}.footerhint{font-size:10px;color:#758aa3;margin-top:12px}.mobilemenu{display:none}
 .marketgrid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(260px,.75fr);gap:14px;margin-bottom:14px}
+.oi-expiry-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:10px}
+.oi-expiry{background:#0b1726;border:1px solid var(--line);border-radius:10px;padding:13px;min-width:0}
+.oi-expiry h4{margin:0 0 9px;font-size:12px}
+.oi-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.oi-kpi{padding:8px;border:1px solid #24364d;border-radius:8px}
+.oi-kpi small{display:block;color:var(--muted);font-size:9px}.oi-kpi b{display:block;font-size:13px;margin-top:3px;font-variant-numeric:tabular-nums}
+.oi-ranks{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.oi-ranks b{font-size:10px}.oi-ranks .newsmeta{line-height:1.65}
+@media(max-width:1050px){.oi-expiry-grid{grid-template-columns:1fr}}
+
 .marketprice{font-size:29px;font-weight:800;letter-spacing:-.7px;font-variant-numeric:tabular-nums}
 .marketchange{font-size:11px;color:var(--muted)}
 .chartbox{height:360px;position:relative;background:#0a1625;border:1px solid var(--line);border-radius:9px;padding:8px;overflow:hidden;touch-action:none;user-select:none}.chartbox svg{touch-action:none}.chart-tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:0 0 9px}.chart-tools .btn{padding:6px 10px;font-size:11px}.chart-tools select{background:#0a1625;color:var(--text);border:1px solid #2b3c53;border-radius:7px;padding:7px}.chart-help{font-size:10px;color:var(--muted);margin-left:auto}
@@ -80,6 +90,12 @@
 <div class="sectiontitle" style="margin-top:13px"><h3>Previous session & opening range</h3></div><div class="summarytext" id="niftyPrevLevels">Waiting for previous-session data.</div>
 <div class="sectiontitle" style="margin-top:13px"><h3>Daily pivot levels</h3></div><div id="niftyLevels" class="summarytext">Waiting for previous-session levels.</div>
 <div class="footerhint">Indicators use the selected intraday candle interval. Major zones use confirmed daily swing highs/lows with pivot confluence. Values are unavailable when source history is insufficient.</div></div>
+</div>
+<div class="card" style="margin-bottom:14px">
+ <div class="sectiontitle"><div><h3>Options open-interest analysis</h3><small class="muted">Next three expiries · CE/PE positioning · OI buildup and unwinding</small></div><button class="btn" onclick="loadOiAnalysis(true)">↻ Refresh OI</button></div>
+ <div class="footerhint" id="oiAnalysisMeta">Loading option-chain snapshots…</div>
+ <div id="oiAnalysisGrid" class="oi-expiry-grid"><div class="empty">Fetching OI for the next three expiries…</div></div>
+ <div class="footerhint">OI changes compare consecutive same-day Finandata snapshots; they are not exchange previous-day changes. Max pain is a mathematical OI estimate, not a prediction. First snapshot establishes the baseline.</div>
 </div>
 <div class="card" style="margin-bottom:14px"><div class="sectiontitle"><h3>Broker accounts</h3><small>Four-account execution architecture</small></div><div class="grid accountgrid" id="overviewAccounts"></div></div>
 <div class="grid two"><div class="card"><div class="sectiontitle"><h3>Latest market intelligence</h3><button class="btn" onclick="showPage('news')">View all</button></div><div id="overviewNews"></div></div><div class="card"><div class="sectiontitle"><h3>Copy-trading pulse</h3><small>Existing engine</small></div><div id="copyPulse" class="sub">Loading…</div><div class="footerhint">Use the existing Telegram copy commands for full reconciliation workflows. Web UI is currently a monitoring and manual-order interface.</div></div></div></section>
@@ -415,7 +431,77 @@ if(chartState.pending){const xx=left+(chartState.pending.index-start+.5)*step,yy
 function renderCandlestickChart(candles){const signature=String($('marketSymbol')?.value||'NIFTY')+'|'+String($('marketInterval')?.value||5);if(signature!==chartState.signature){chartState.zoom=1;chartState.offset=0;chartState.drawings=[];chartState.pending=null;chartState.signature=signature}chartState.candles=(candles||[]).filter(c=>[c.open,c.high,c.low,c.close].every(v=>Number.isFinite(Number(v))));const maxOffset=Math.max(0,chartState.candles.length-Math.max(8,Math.floor(chartState.candles.length/chartState.zoom)));chartState.offset=Math.min(chartState.offset,maxOffset);drawInteractiveCandles()}
 
 function zoneText(zones){if(!zones||!zones.length)return 'No confirmed zone available from current daily history.';return zones.map((z,i)=>`<div style="margin:5px 0"><b>${i+1}. ${fmt(z.low)} – ${fmt(z.high)}</b><span class="muted"> · ${z.signals} overlapping signal(s)</span></div>`).join('')}
-async function loadMarket(){try{const interval=Number($('marketInterval')?.value||5),symbol=$('marketSymbol')?.value||'NIFTY',chartType=$('marketChartType')?.value||'candles',d=await api('/api/market?symbol='+encodeURIComponent(symbol)+'&interval='+interval);if(d.error)throw Error(d.error);const t=d.technicals||{},m=t.macd||{},bb=t.bollinger||{},prev=d.previous_session||{},op=d.opening_range_15m||{};$('niftyLtp').textContent=fmt(d.ltp);$('niftyQuoteMeta').textContent=(d.quote_source||'Quote unavailable')+' · '+new Date(d.as_of).toLocaleTimeString('en-IN');$('niftyEma20').textContent=fmt(t.ema20);$('niftyEma50').textContent=fmt(t.ema50);$('niftyEma200').textContent=fmt(t.ema200);$('niftyRsi').textContent=fmt(t.rsi14);$('niftyVwap').textContent=fmt(t.vwap);$('niftyAdx').textContent=fmt(t.adx14);$('niftyAtr').textContent=fmt(t.atr14);$('niftyRelVol').textContent=t.relative_volume==null?'—':t.relative_volume.toFixed(2)+'x';$('niftyTrend').textContent=(t.market_bias||t.trend||'—')+' · '+(t.trend||'');$('niftyMomentum').innerHTML=`MACD ${fmt(m.line)} · Signal ${fmt(m.signal)} · Histogram ${fmt(m.histogram)}<br>Bollinger upper ${fmt(bb.upper)} · Middle ${fmt(bb.middle)} · Lower ${fmt(bb.lower)}<br>${esc(t.vwap_position||'VWAP unavailable')} · ${t.adx14==null?'ADX unavailable':(t.adx14>=25?'Trend strength: strong':'Trend strength: weak / developing')}`;$('niftyMajorSupport').innerHTML=zoneText(d.major_levels?.support);$('niftyMajorResistance').innerHTML=zoneText(d.major_levels?.resistance);$('niftyPrevLevels').innerHTML=`Previous day high ${fmt(prev.pdh)} · low ${fmt(prev.pdl)} · close ${fmt(prev.pdc)}<br>Previous week high ${fmt(prev.pwh)} · low ${fmt(prev.pwl)}<br>15-minute opening range high ${fmt(op.high)} · low ${fmt(op.low)}`;const lv=d.levels||{};$('niftyLevels').innerHTML=Object.keys(lv).length?`Pivot ${fmt(lv.pivot)}<br>R1 ${fmt(lv.r1)} · R2 ${fmt(lv.r2)}<br>S1 ${fmt(lv.s1)} · S2 ${fmt(lv.s2)}<br>CPR ${fmt(lv.cpr_bc)} – ${fmt(lv.cpr_tc)} · Width ${fmt(lv.cpr_width)}`:'Previous-session pivots unavailable.';if(chartType==='line')renderLineChart(d.candles);else renderCandlestickChart(d.candles);$('niftyChartTime').textContent=symbol+' · '+(chartType==='line'?'Line':'Candlestick')+' · Candle '+esc(d.candle_time)+' · Updated '+esc(d.as_of)+' · Interval '+interval+'m';}catch(e){$('niftyQuoteMeta').textContent='Market feed unavailable: '+e.message;$('niftyChart').innerHTML='<div class="empty">Market chart unavailable. Check Upstox market-data token and API permissions.</div>'}}
-
+let oiBusy=false,oiLastAt=0,oiLastSymbol='';
+function oiRankText(rows){
+ if(!rows||!rows.length)return '<span class="muted">Waiting for the next snapshot to calculate changes.</span>';
+ return rows.slice(0,4).map(x=>`${fmt(x.strike,0)}: <b class="${Number(x.oi_change)>=0?'positive':'negative'}">${Number(x.oi_change)>=0?'+':''}${fmt(x.oi_change,0)}</b>`).join('<br>');
+}
+async function loadOiAnalysis(force=false){
+ const symbol=$('marketSymbol')?.value||'NIFTY';
+ if(oiBusy||(!force&&symbol===oiLastSymbol&&Date.now()-oiLastAt<60000))return;
+ oiBusy=true;
+ $('oiAnalysisMeta').textContent='Fetching option-chain OI for '+symbol+'…';
+ try{
+  const d=await api('/api/oi-analysis?symbol='+encodeURIComponent(symbol)+'&count=3');
+  if(d.error)throw Error(d.error);
+  const expiries=d.expiries||[];
+  if(!expiries.length)throw Error('No expiry OI data returned.');
+  $('oiAnalysisGrid').innerHTML=expiries.map(x=>{
+   if(x.status!=='OK')return `<div class="oi-expiry"><h4>${esc(x.expiry||'Expiry')}</h4><div class="muted">${esc(x.error||'No data')}</div></div>`;
+   const change=(v)=>v===null||v===undefined?'Baseline':(Number(v)>=0?'+':'')+fmt(v,0);
+   return `<div class="oi-expiry">
+    <h4>${esc(x.expiry)} <span class="badge good">Snapshot</span></h4>
+    <div class="oi-kpis">
+     <div class="oi-kpi"><small>Spot</small><b>${fmt(x.spot)}</b></div>
+     <div class="oi-kpi"><small>PCR · OI</small><b>${x.pcr==null?'—':Number(x.pcr).toFixed(2)}</b></div>
+     <div class="oi-kpi"><small>Total CE OI</small><b>${fmt(x.call_oi,0)}</b><small>Δ ${change(x.call_oi_change)}</small></div>
+     <div class="oi-kpi"><small>Total PE OI</small><b>${fmt(x.put_oi,0)}</b><small>Δ ${change(x.put_oi_change)}</small></div>
+     <div class="oi-kpi"><small>Highest Call OI</small><b>${fmt(x.max_call_oi_strike,0)}</b></div>
+     <div class="oi-kpi"><small>Highest Put OI</small><b>${fmt(x.max_put_oi_strike,0)}</b></div>
+     <div class="oi-kpi"><small>Estimated Max Pain</small><b>${fmt(x.max_pain,0)}</b></div>
+     <div class="oi-kpi"><small>OI strikes</small><b>${(x.strike_rows||[]).length}</b></div>
+    </div>
+    <div class="oi-ranks">
+     <div><b class="ce">Call OI buildup</b><div class="newsmeta">${oiRankText(x.top_call_buildup)}</div></div>
+     <div><b class="pe">Put OI buildup</b><div class="newsmeta">${oiRankText(x.top_put_buildup)}</div></div>
+     <div><b class="ce">Call unwinding</b><div class="newsmeta">${oiRankText(x.top_call_unwinding)}</div></div>
+     <div><b class="pe">Put unwinding</b><div class="newsmeta">${oiRankText(x.top_put_unwinding)}</div></div>
+    </div>
+    <div class="footerhint">${esc(x.change_basis||'')}</div>
+   </div>`;
+  }).join('');
+  $('oiAnalysisMeta').textContent=`${symbol} · Spot ${fmt(d.spot)} · Updated ${new Date(d.as_of).toLocaleTimeString('en-IN')} · ${expiries.length} expiries`;
+  oiLastAt=Date.now();oiLastSymbol=symbol;
+ }catch(e){
+  $('oiAnalysisMeta').textContent='OI analysis unavailable: '+e.message;
+  $('oiAnalysisGrid').innerHTML=`<div class="empty">Option-chain OI unavailable. ${esc(e.message)}</div>`;
+ }finally{oiBusy=false}
+}
+async function loadMarket(){
+ try{
+  const interval=Number($('marketInterval')?.value||5),symbol=$('marketSymbol')?.value||'NIFTY',chartType=$('marketChartType')?.value||'candles';
+  const d=await api('/api/market?symbol='+encodeURIComponent(symbol)+'&interval='+interval);
+  if(d.error)throw Error(d.error);
+  const t=d.technicals||{},m=t.macd||{},bb=t.bollinger||{},prev=d.previous_session||{},op=d.opening_range_15m||{};
+  $('niftyLtp').textContent=fmt(d.ltp);
+  $('niftyQuoteMeta').textContent=(d.quote_source||'Quote unavailable')+' · '+new Date(d.as_of).toLocaleTimeString('en-IN');
+  $('niftyEma20').textContent=fmt(t.ema20);$('niftyEma50').textContent=fmt(t.ema50);$('niftyEma200').textContent=fmt(t.ema200);
+  $('niftyRsi').textContent=fmt(t.rsi14);$('niftyVwap').textContent=fmt(t.vwap);$('niftyAdx').textContent=fmt(t.adx14);$('niftyAtr').textContent=fmt(t.atr14);
+  $('niftyRelVol').textContent=t.relative_volume==null?'—':t.relative_volume.toFixed(2)+'x';
+  $('niftyTrend').textContent=(t.market_bias||t.trend||'—')+' · '+(t.trend||'');
+  $('niftyMomentum').innerHTML=`MACD ${fmt(m.line)} · Signal ${fmt(m.signal)} · Histogram ${fmt(m.histogram)}<br>Bollinger upper ${fmt(bb.upper)} · Middle ${fmt(bb.middle)} · Lower ${fmt(bb.lower)}<br>${esc(t.vwap_position||'VWAP unavailable')} · ${t.adx14==null?'ADX unavailable':(t.adx14>=25?'Trend strength: strong':'Trend strength: weak / developing')}<br>Volume source: ${esc(t.volume_source||'Unavailable')} · Indicator candles: ${fmt(d.history_candles,0)}`;
+  $('niftyMajorSupport').innerHTML=zoneText(d.major_levels?.support);
+  $('niftyMajorResistance').innerHTML=zoneText(d.major_levels?.resistance);
+  $('niftyPrevLevels').innerHTML=`Previous day high ${fmt(prev.pdh)} · low ${fmt(prev.pdl)} · close ${fmt(prev.pdc)}<br>Previous week high ${fmt(prev.pwh)} · low ${fmt(prev.pwl)}<br>15-minute opening range high ${fmt(op.high)} · low ${fmt(op.low)}`;
+  const lv=d.levels||{};
+  $('niftyLevels').innerHTML=Object.keys(lv).length?`Pivot ${fmt(lv.pivot)}<br>R1 ${fmt(lv.r1)} · R2 ${fmt(lv.r2)}<br>S1 ${fmt(lv.s1)} · S2 ${fmt(lv.s2)}<br>CPR ${fmt(lv.cpr_bc)} – ${fmt(lv.cpr_tc)} · Width ${fmt(lv.cpr_width)}`:'Previous-session pivots unavailable.';
+  if(chartType==='line')renderLineChart(d.candles);else renderCandlestickChart(d.candles);
+  $('niftyChartTime').textContent=symbol+' · '+(chartType==='line'?'Line':'Candlestick')+' · Candle '+esc(d.candle_time)+' · Updated '+esc(d.as_of)+' · Interval '+interval+'m';
+  loadOiAnalysis(false);
+ }catch(e){
+  $('niftyQuoteMeta').textContent='Market feed unavailable: '+e.message;
+  $('niftyChart').innerHTML='<div class="empty">Market chart unavailable. Check Upstox market-data token and API permissions.</div>';
+ }
+}
 marketTimer=setInterval(()=>{if(currentPage==='overview'&&!document.hidden){loadMarket();loadMacroQuotes()}},30000);loadIndexTicker();setInterval(()=>{if(!document.hidden)loadIndexTicker()},5000);function tick(){const d=new Date();$('clock').textContent=d.toLocaleTimeString('en-IN',{hour12:false,timeZone:'Asia/Kolkata'})+' IST'}setInterval(tick,1000);tick();renderTargets();refreshOverview();loadMarket();
 </script></body></html>
