@@ -1794,6 +1794,62 @@ def positions(_: str = Depends(_auth)):
                          "open_pnl": account_pnl if pnl_complete else None,
                          "pnl_complete": pnl_complete,
                          "greeks": snap.get("analyses", {}).get(acc.get("key"), {}).get("greeks")})
+    # Zerodha day positions include both open and closed intraday rows.
+    # Keep this read-only and use the same Kite transport/tunnel as the rest
+    # of the broker integration. A non-zero realised value is shown even if
+    # part of the position remains open; quantity=0 identifies fully closed.
+    zerodha_closed_positions = []
+    zerodha_closed_positions_status = "UNAVAILABLE"
+    zerodha_closed_positions_error = None
+    if copy_trading.KITE_API_KEY and copy_trading.KITE_ACCESS_TOKEN:
+        try:
+            kite_payload = copy_trading._kite_request("GET", "/portfolio/positions")
+            if isinstance(kite_payload, dict) and isinstance(kite_payload.get("data"), dict):
+                kite_payload = kite_payload["data"]
+            if not isinstance(kite_payload, dict) or not isinstance(kite_payload.get("day"), list):
+                raise RuntimeError("Kite positions response did not contain a day list.")
+            for item in kite_payload["day"]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    net_qty = float(item.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    net_qty = 0.0
+                try:
+                    realised_value = float(item.get("realised") or 0)
+                except (TypeError, ValueError):
+                    realised_value = 0.0
+                try:
+                    total_pnl_value = float(item.get("pnl") or 0)
+                except (TypeError, ValueError):
+                    total_pnl_value = 0.0
+                # Do not use total P&L for a position that is still open:
+                # it may contain unrealised MTM. For fully closed rows only,
+                # Kite's pnl is a fallback when realised is returned as zero.
+                booked_value = realised_value
+                if net_qty == 0 and booked_value == 0 and total_pnl_value != 0:
+                    booked_value = total_pnl_value
+                if booked_value == 0 and net_qty != 0:
+                    continue
+                zerodha_closed_positions.append({
+                    "symbol": item.get("tradingsymbol") or item.get("symbol") or "—",
+                    "exchange": item.get("exchange") or "—",
+                    "product": item.get("product") or "—",
+                    "net_quantity": net_qty,
+                    "buy_quantity": item.get("buy_quantity"),
+                    "sell_quantity": item.get("sell_quantity"),
+                    "buy_price": item.get("buy_price"),
+                    "sell_price": item.get("sell_price"),
+                    "realised_pnl": booked_value,
+                    "fully_closed": net_qty == 0,
+                })
+            zerodha_closed_positions_status = "OK"
+        except Exception as exc:
+            zerodha_closed_positions_status = "ERROR"
+            zerodha_closed_positions_error = f"{type(exc).__name__}: {exc}"
+    else:
+        zerodha_closed_positions_error = "Zerodha API key/access token is not configured."
+
     combined = snap.get("combined", {})
     with _db() as c:
         realised = _realised_summary(c)
@@ -1820,6 +1876,9 @@ def positions(_: str = Depends(_auth)):
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
+            "zerodha_closed_positions": zerodha_closed_positions,
+            "zerodha_closed_positions_status": zerodha_closed_positions_status,
+            "zerodha_closed_positions_error": zerodha_closed_positions_error,
             "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
