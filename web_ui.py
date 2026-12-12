@@ -1050,6 +1050,47 @@ def customer_global_indices(_: dict = Depends(_customer_auth)):
 
 
 
+@app.get("/api/customer/market-overview")
+def customer_market_overview(_: dict = Depends(_customer_auth)):
+    """Customer-safe public market snapshot; contains no administrator or other-customer data."""
+    def safe_quote(item, extra=()):
+        if not isinstance(item, dict):
+            return None
+        fields = ("last_price", "change", "change_pct", "timestamp", "as_of", "source",
+                  "feed_latency", "frequency", "error", "note", "expiry", "trading_symbol") + tuple(extra)
+        return {k: item.get(k) for k in fields if item.get(k) is not None}
+
+    try:
+        indices_payload = global_indices(_=None)
+    except Exception as exc:
+        indices_payload = {"indices": [], "indicators": {}, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    try:
+        macro_payload = macro_quotes(_=None)
+    except Exception as exc:
+        macro_payload = {"gift_nifty": {"error": f"{type(exc).__name__}: {str(exc)[:160]}"},
+                         "crude_oil": None, "usd_inr": None}
+    try:
+        global_macro_payload = global_macro_quotes(_=None)
+    except Exception as exc:
+        global_macro_payload = {"us10y": {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}}
+
+    safe_indices = []
+    for item in indices_payload.get("indices", []):
+        safe_indices.append({k: item.get(k) for k in (
+            "name", "country", "segment", "last_price", "change", "change_pct",
+            "timestamp", "source", "latency", "status") if item.get(k) is not None})
+    return {
+        "updated_at": datetime.now(IST).isoformat(),
+        "gift_nifty": safe_quote(macro_payload.get("gift_nifty")),
+        "crude_oil": safe_quote(macro_payload.get("crude_oil")),
+        "usd_inr": safe_quote(macro_payload.get("usd_inr")),
+        "us10y": safe_quote(global_macro_payload.get("us10y")),
+        "indices": safe_indices,
+        "index_error": indices_payload.get("error"),
+    }
+
+
+
 # ---------------------------------------------------------------------------
 # Customer workspace: isolated broker read-only connections + paper ledger.
 # Credentials are encrypted at rest and are scoped to the authenticated customer.
