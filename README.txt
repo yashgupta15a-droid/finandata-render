@@ -1,35 +1,31 @@
-# Finandata Global Indices review build
+Finandata customer overview update
 
-This review package adds a ninth administrator tab, **Global Indices**, to the supplied Finandata source.
+Changes
+1. Replaces the NIFTY close-price line with an OHLC candlestick chart in the customer Overview and Market Charts pages.
+   - Green candles: close >= open
+   - Red candles: close < open
+   - Wicks show candle high/low
+   - Uses the selected 1m / 5m / 15m interval returned by the existing market endpoint.
+   - If the feed does not return OHLC fields, the chart clearly reports that OHLC candle data is unavailable; it does not fabricate candles.
+2. USD/INR quote fallback:
+   - Uses Upstox USDINR futures quote when a valid quote is available.
+   - If Upstox is unavailable, the customer market-overview endpoint uses the existing Yahoo Finance USDINR=X snapshot helper.
+   - Source and frequency/delay information are passed through to the customer card.
 
-## Changes
-- Adds `/api/global-indices` in `web_ui.py`.
-- Downloads Upstox's compressed Global Instruments JSON master and caches it for six hours.
-- Requests quotes using Upstox Full Market Quotes V3.
-- Displays the provider's per-instrument refresh interval (20/120/900 seconds) rather than claiming every quote is tick-by-tick real-time.
-- Displays global index quotes, Brent, WTI and USD/INR from Upstox where present.
-- Reuses the existing `/api/global-macro-quotes` endpoint for US 10-Year yield. That endpoint currently tries Yahoo Finance `^TNX` first and falls back to FRED `DGS10` daily data; FRED is not intraday.
-- Adds a Global Indices page and refreshes it every 20 seconds while open.
+Files in this package
+- web_ui.py: replace the deployed backend web_ui.py
+- static/customer.html: replace the deployed static/customer.html
 
-## Files
-- `web_ui.py` — updated backend file.
-- `static/index.html` — updated admin dashboard file.
+Apply safely
+1. Back up both current files.
+2. Replace only web_ui.py and static/customer.html with the files in this package.
+3. Run: python -m py_compile web_ui.py
+4. Commit and deploy through Render.
+5. Sign in as a customer and verify the Overview chart at 1m, 5m and 15m. Verify USD/INR source label and quote.
 
-## Apply locally (after backup)
-From `~/Desktop/finandata-render`:
+No broker credentials, customer data access, trading logic, order routes, or order execution code was changed.
 
-```bash
-cp web_ui.py web_ui.py.before_global_indices
-cp static/index.html static/index.html.before_global_indices
-cp /path/to/review/web_ui.py ./web_ui.py
-cp /path/to/review/static/index.html ./static/index.html
-python -m py_compile web_ui.py
-```
-
-Do not deploy this build until local review and live API tests pass. It does not change trading/order routes, broker credentials, authentication, database schema, or execution logic.
-
-## Important limitations
-- Upstox instrument latency is the provider's refresh interval, not a guarantee of instantaneous exchange ticks.
-- Brent and WTI appear only if present in the downloaded Upstox Global Instruments master and the quote endpoint returns a price.
-- US 10-Year yield is not listed in Upstox Global Instruments. The existing endpoint uses Yahoo Finance `^TNX` first, with FRED `DGS10` daily fallback. The dashboard should label the actual source/frequency.
-- Verify Upstox's licensing terms before showing data to customers or redistributing it.
+Notes
+- Yahoo Finance quotes may be delayed and are not guaranteed tick-by-tick. The dashboard displays the provider source/frequency.
+- Chart uses only OHLC data supplied by the existing authenticated market endpoint.
+- JavaScript syntax and Python compilation checks passed. A live Render/browser test was not performed.

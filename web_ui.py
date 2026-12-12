@@ -1079,11 +1079,19 @@ def customer_market_overview(_: dict = Depends(_customer_auth)):
         safe_indices.append({k: item.get(k) for k in (
             "name", "country", "segment", "last_price", "change", "change_pct",
             "timestamp", "source", "latency", "status") if item.get(k) is not None})
+    # Prefer the Upstox USDINR futures quote when it is valid. If that feed
+    # is missing/unavailable, use the read-only Yahoo Finance USD/INR spot
+    # snapshot already fetched by global_macro_quotes(). The source and
+    # provider delay/frequency remain visible to the customer.
+    upstox_usdinr = macro_payload.get("usd_inr")
+    yahoo_usdinr = global_macro_payload.get("usd_inr")
+    selected_usdinr = upstox_usdinr if isinstance(upstox_usdinr, dict) and upstox_usdinr.get("last_price") is not None else yahoo_usdinr
+
     return {
         "updated_at": datetime.now(IST).isoformat(),
         "gift_nifty": safe_quote(macro_payload.get("gift_nifty")),
         "crude_oil": safe_quote(macro_payload.get("crude_oil")),
-        "usd_inr": safe_quote(macro_payload.get("usd_inr")),
+        "usd_inr": safe_quote(selected_usdinr),
         "us10y": safe_quote(global_macro_payload.get("us10y")),
         "indices": safe_indices,
         "index_error": indices_payload.get("error"),
