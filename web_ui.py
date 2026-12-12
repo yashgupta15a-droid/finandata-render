@@ -1270,98 +1270,437 @@ def customer_equity_universe(q: str = "", limit: int = 150, _: dict = Depends(_c
 
 @app.get("/api/customer/equity/stock/{symbol}")
 def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
-    symbol=str(symbol or "").upper().strip()
-    if not re.fullmatch(r"[A-Z0-9&._-]{1,30}",symbol): raise HTTPException(status_code=400,detail="Invalid NSE symbol.")
-    key=symbol
-    now=time.time()
-    with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE["stock"].get(key)
-        if cached and now-cached[0]<900: return cached[1]
-    universe={x["symbol"]:x for x in _equity_universe()}
-    if symbol not in universe: raise HTTPException(status_code=404,detail="Symbol was not found in the available NSE equity directory.")
-    try:
-        chart=_equity_chart(symbol,"1y")
-        candles=chart["candles"]; tech=_equity_indicators(candles)
-        fundamentals=_equity_fundamentals(symbol, chart.get("last_price") or candles[-1]["close"])
-        meta=chart.get("meta") or {}
-        previous=chart.get("previous_close")
-        price=float(chart.get("last_price") or candles[-1]["close"])
-        payload={"symbol":symbol,"name":universe[symbol]["name"],"sector":fundamentals.get("sector") or universe[symbol].get("sector"),
-          "industry":fundamentals.get("industry"),"last_price":price,
-          "change_pct":((price/float(previous)-1)*100 if previous else tech.get("return_1d")),
-          "currency":meta.get("currency") or "INR","exchange":meta.get("fullExchangeName") or "NSE",
-          "candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,
-          "source":chart["source"],"as_of":candles[-1]["time"],"data_note":"Price history: "+str(chart.get("source") or "market data")+". Fundamentals: "+str(fundamentals.get("source") or "provider unavailable")+". Financial figures use consolidated reported statements where supplied; unavailable fields are not estimated."}
-        with _EQUITY_LOCK:
-            _EQUITY_CACHE["stock"][key]=(now,payload)
-            # Keep only the 12 most recently viewed stock payloads.
-            while len(_EQUITY_CACHE["stock"]) > 12:
-                oldest = min(_EQUITY_CACHE["stock"], key=lambda k: _EQUITY_CACHE["stock"][k][0])
-                _EQUITY_CACHE["stock"].pop(oldest, None)
-        return payload
-    except HTTPException: raise
-    except Exception as exc: raise HTTPException(status_code=502,detail=f"Could not load {symbol} market history: {str(exc)[:240]}")
+    raise HTTPException(status_code=503, detail="Customer-facing Equity Research is paused until Finandata connects a market-data licence that permits customer display. Upstox private research is available only in the owner terminal.")
 
 @app.get("/api/customer/equity/scan")
 def customer_equity_scan(period: str="next_day", sector: str="all", refresh: bool=False, _: dict = Depends(_customer_auth)):
-    period=str(period or "next_day").lower()
-    if period not in ("next_day","next_week","next_month"): raise HTTPException(status_code=400,detail="Choose next day, next week or next month.")
-    sector=str(sector or "all").strip()
-    cache_key=period+"|"+sector.lower()
-    now=time.time()
-    with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE["scan"].get(cache_key)
-        if cached and now-cached[0]<600 and not refresh: return cached[1]
-    universe={x["symbol"]:x for x in _equity_universe()}
-    candidates=[s for s in _EQUITY_SEED if s in universe]
-    if not candidates: candidates=list(universe)[:40]
-    # Screen a diversified, liquid coverage set from NSE symbols. Unlike the
-    # previous Yahoo screener dependency, each stock is independently fetched.
-    candidates=candidates[:10]
-    results=[]; errors=[]
-    def fetch_one(sym):
-        try:
-            ch=_equity_chart(sym,"6mo")
-            tech=_equity_indicators(ch["candles"])
-            info=universe[sym]
-            return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),
-              "last_price":ch["last_price"],"change_pct":tech.get("return_1d"),
-              "week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),
-              "three_month_pct":tech.get("return_3m"),"six_month_pct":tech.get("return_6m"),
-              "rsi":tech.get("rsi14"),"relative_volume":tech.get("relative_volume20"),
-              "trend":tech.get("trend"),"as_of":ch["candles"][-1]["time"],"source":ch["source"]}
-        except Exception as exc:
-            return {"symbol":sym,"error":str(exc)[:160]}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for row in pool.map(fetch_one,candidates):
-            if row.get("error"): errors.append(row)
-            else: results.append(row)
-    if sector.lower() not in ("all",""):
-        results=[r for r in results if str(r.get("sector") or "Unclassified").lower()==sector.lower()]
-    if not results:
-        detail=(errors[0]["error"] if errors else "No matching stocks were returned.")
-        raise HTTPException(status_code=503,detail=f"Equity market history is unavailable for this scan. Provider detail: {detail}")
-    metric={"next_day":"change_pct","next_week":"week_pct","next_month":"month_pct"}[period]
-    def score(r):
-        ret=float(r.get(metric) or 0); rsi=float(r.get("rsi") or 50); rv=float(r.get("relative_volume") or 0)
-        trend=1 if r.get("trend")=="Bullish" else (-1 if r.get("trend")=="Bearish" else 0)
-        momentum=max(-10,min(10,ret))*3
-        rsi_score=2 if 50<=rsi<=68 else (0.5 if 40<=rsi<50 else -2 if rsi>75 or rsi<35 else 0)
-        volume_score=max(-1,min(2,(rv-1)*1.5))
-        return round(momentum+rsi_score+volume_score+trend*1.5,2)
-    for r in results: r["score"]=score(r)
-    results.sort(key=lambda x:x["score"],reverse=True)
-    payload={"period":period,"sector":sector,"rows":results[:10],"scanned":len(results),"failed":len(errors),
-      "as_of":datetime.now(IST).isoformat(),"source":"Yahoo Finance daily OHLCV · independent per-symbol requests",
-      "coverage_note":f"Scanned {len(results)} of {len(candidates)} liquid NSE coverage symbols in this refresh. NSE search directory may contain more shares; this is not an exhaustive scan of every NSE listing. Ranking uses historical momentum/technicals, not a prediction.",
-      "provider_note":"Yahoo Finance quotes may be delayed. Stocks with missing candles are excluded rather than assigned estimated values."}
-    with _EQUITY_LOCK:
-        _EQUITY_CACHE["scan"][cache_key]=(now,payload)
-        while len(_EQUITY_CACHE["scan"]) > 6:
-            oldest = min(_EQUITY_CACHE["scan"], key=lambda k: _EQUITY_CACHE["scan"][k][0])
-            _EQUITY_CACHE["scan"].pop(oldest, None)
-    return payload
+    raise HTTPException(status_code=503, detail="Customer-facing Equity Research is paused until Finandata connects a market-data licence that permits customer display. Upstox private research is available only in the owner terminal.")
 
+
+# ---------------------------------------------------------------------------
+# Owner-only NIFTY 500 scanner (Upstox private-use data; read-only).
+# Results are persisted in SQLite and each request processes at most 10 names.
+# This scanner has no order, broker-position, or copy-trading integration.
+# ---------------------------------------------------------------------------
+_PRIVATE_SCANNER_LOCK = threading.Lock()
+_PRIVATE_SCANNER_ACTIVE = {"job_id": None}
+_PRIVATE_SCANNER_UNIVERSE_CACHE = {"loaded_at": 0.0, "rows": []}
+_PRIVATE_SCANNER_INSTRUMENT_CACHE = {"loaded_at": 0.0, "items": {}}
+_PRIVATE_SCANNER_CACHE_LOCK = threading.RLock()
+_PRIVATE_SCANNER_BATCH_SIZE = 10
+
+
+def _private_scanner_tables():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS private_scanner_state(
+            mode TEXT PRIMARY KEY, next_offset INTEGER NOT NULL DEFAULT 0,
+            universe_count INTEGER NOT NULL DEFAULT 0, scanned_total INTEGER NOT NULL DEFAULT 0,
+            last_batch_at TEXT, last_symbols TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS private_scanner_results(
+            mode TEXT NOT NULL, symbol TEXT NOT NULL, score REAL, direction TEXT,
+            as_of TEXT, scanned_at TEXT NOT NULL, payload_json TEXT NOT NULL,
+            PRIMARY KEY(mode,symbol))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS private_scanner_jobs(
+            job_id TEXT PRIMARY KEY, mode TEXT NOT NULL, status TEXT NOT NULL,
+            started_at TEXT NOT NULL, finished_at TEXT, processed INTEGER NOT NULL DEFAULT 0,
+            failed INTEGER NOT NULL DEFAULT 0, error TEXT)""")
+
+
+def _private_scanner_universe(force=False):
+    now = time.time()
+    with _PRIVATE_SCANNER_CACHE_LOCK:
+        cached = _PRIVATE_SCANNER_UNIVERSE_CACHE["rows"]
+        if cached and not force and now - _PRIVATE_SCANNER_UNIVERSE_CACHE["loaded_at"] < 86400:
+            return list(cached)
+    urls = (
+        "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+        "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+    )
+    errors = []
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36",
+                "Accept": "text/csv,*/*", "Referer": "https://www.niftyindices.com/"})
+            with urllib.request.urlopen(req, timeout=15) as response:
+                raw = response.read().decode("utf-8-sig", "replace")
+            reader = csv.DictReader(raw.splitlines())
+            rows = []
+            for item in reader:
+                norm = {str(k or "").strip().lower(): str(v or "").strip() for k, v in item.items()}
+                symbol = (norm.get("symbol") or norm.get("ticker") or "").upper()
+                if not symbol or not re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol):
+                    continue
+                rows.append({
+                    "symbol": symbol,
+                    "name": norm.get("company name") or norm.get("company") or symbol,
+                    "industry": norm.get("industry") or norm.get("basic industry") or "",
+                    "series": norm.get("series") or "EQ",
+                    "isin": norm.get("isin code") or norm.get("isin") or "",
+                })
+            unique = {x["symbol"]: x for x in rows}
+            rows = sorted(unique.values(), key=lambda x: x["symbol"])
+            if len(rows) < 450:
+                raise RuntimeError(f"NIFTY 500 constituent file returned only {len(rows)} valid symbols")
+            with _PRIVATE_SCANNER_CACHE_LOCK:
+                _PRIVATE_SCANNER_UNIVERSE_CACHE.update({"loaded_at": now, "rows": rows})
+            return list(rows)
+        except Exception as exc:
+            errors.append(f"{url}: {type(exc).__name__}: {str(exc)[:150]}")
+    with _PRIVATE_SCANNER_CACHE_LOCK:
+        cached = _PRIVATE_SCANNER_UNIVERSE_CACHE["rows"]
+    if cached:
+        return list(cached)
+    raise RuntimeError("Could not load the official NIFTY 500 constituent list. " + " | ".join(errors))
+
+
+def _private_scanner_instruments(universe, force=False):
+    now = time.time()
+    with _PRIVATE_SCANNER_CACHE_LOCK:
+        cached = _PRIVATE_SCANNER_INSTRUMENT_CACHE["items"]
+        if cached and not force and now - _PRIVATE_SCANNER_INSTRUMENT_CACHE["loaded_at"] < 21600:
+            return dict(cached)
+    import codecs
+    wanted = {str(x["symbol"]).upper() for x in universe}
+    url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    req = urllib.request.Request(url, headers={"User-Agent": "Finandata private NIFTY500 scanner"})
+    decoder = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8")()
+    buffer = ""
+    started = False
+    finished = False
+    mapped = {}
+    with urllib.request.urlopen(req, timeout=20) as response:
+        with gzip.GzipFile(fileobj=response, mode="rb") as gz:
+            while not finished:
+                chunk = gz.read(65536)
+                buffer += utf8.decode(chunk, final=not chunk)
+                if not started:
+                    buffer = buffer.lstrip()
+                    if not buffer:
+                        if not chunk: break
+                        continue
+                    if buffer[0] != "[":
+                        raise RuntimeError("Unexpected Upstox NSE instrument-master format")
+                    buffer = buffer[1:]
+                    started = True
+                while True:
+                    buffer = buffer.lstrip()
+                    if buffer.startswith(","):
+                        buffer = buffer[1:]
+                        continue
+                    if buffer.startswith("]"):
+                        finished = True
+                        break
+                    if not buffer:
+                        break
+                    try:
+                        row, consumed = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        break
+                    buffer = buffer[consumed:]
+                    if not isinstance(row, dict):
+                        continue
+                    symbol = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
+                    segment = str(row.get("segment") or "").upper()
+                    instrument_type = str(row.get("instrument_type") or "").upper()
+                    if symbol in wanted and row.get("instrument_key") and (segment == "NSE_EQ" or instrument_type in ("EQ", "EQUITY")):
+                        mapped[symbol] = {
+                            "instrument_key": row.get("instrument_key"),
+                            "isin": row.get("isin") or row.get("ISIN"),
+                            "trading_symbol": symbol,
+                        }
+                if not chunk and not finished:
+                    buffer += utf8.decode(b"", final=True)
+                    if buffer.strip() in ("", "]"):
+                        finished = True
+                    else:
+                        raise RuntimeError("Truncated Upstox NSE instrument master")
+    with _PRIVATE_SCANNER_CACHE_LOCK:
+        _PRIVATE_SCANNER_INSTRUMENT_CACHE.update({"loaded_at": now, "items": mapped})
+    return dict(mapped)
+
+
+def _private_scanner_parse_candles(raw):
+    rows = []
+    for item in raw or []:
+        try:
+            stamp = item[0]
+            if isinstance(stamp, (int, float)):
+                dt = datetime.fromtimestamp(float(stamp) / 1000, IST)
+            else:
+                dt = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=IST)
+                else:
+                    dt = dt.astimezone(IST)
+            rows.append({"time": dt.isoformat(), "date": dt.date().isoformat(),
+                "open": float(item[1]), "high": float(item[2]), "low": float(item[3]),
+                "close": float(item[4]), "volume": float(item[5] or 0)})
+        except (IndexError, TypeError, ValueError, OverflowError):
+            continue
+    rows.sort(key=lambda x: x["time"])
+    return rows
+
+
+def _private_scanner_fetch_candles(instrument_key, mode):
+    import main as market_service
+    encoded = urllib.parse.quote(str(instrument_key), safe="")
+    end = datetime.now(IST).date()
+    if mode == "positional":
+        start = end - timedelta(days=370)
+        path = f"/v3/historical-candle/{encoded}/days/1/{end.isoformat()}/{start.isoformat()}"
+        payload = market_service.up_get(path)
+        rows = _private_scanner_parse_candles((payload or {}).get("candles", []))
+        if len(rows) < 60:
+            raise RuntimeError(f"Only {len(rows)} daily candles returned; at least 60 are needed")
+        return rows, "Upstox historical daily candles"
+    path = f"/v3/historical-candle/intraday/{encoded}/minutes/5"
+    payload = market_service.up_get(path)
+    rows = _private_scanner_parse_candles((payload or {}).get("candles", []))
+    source = "Upstox intraday 5-minute candles"
+    if len(rows) < 10:
+        # Outside market hours / on holidays, use the most recent available
+        # five-minute bars, clearly labelling them as historical fallback.
+        start = end - timedelta(days=7)
+        path = f"/v3/historical-candle/{encoded}/minutes/5/{end.isoformat()}/{start.isoformat()}"
+        payload = market_service.up_get(path)
+        rows = _private_scanner_parse_candles((payload or {}).get("candles", []))
+        source = "Upstox historical 5-minute fallback"
+    if len(rows) < 10:
+        raise RuntimeError(f"Only {len(rows)} five-minute candles returned")
+    return rows[-100:], source
+
+
+def _private_scanner_intraday_signal(candles):
+    closes = [x["close"] for x in candles]
+    highs = [x["high"] for x in candles]
+    lows = [x["low"] for x in candles]
+    volumes = [x["volume"] for x in candles]
+    last = closes[-1]
+    ema9 = _equity_ema(closes, 9)
+    ema20 = _equity_ema(closes, 20)
+    ema50 = _equity_ema(closes, 50)
+    rsi = _equity_rsi(closes, 14)
+    typical = [(x["high"] + x["low"] + x["close"]) / 3 for x in candles]
+    total_volume = sum(volumes)
+    vwap = (sum(p * v for p, v in zip(typical, volumes)) / total_volume) if total_volume > 0 else None
+    prior_volumes = volumes[-21:-1]
+    avg_prior_volume = sum(prior_volumes) / len(prior_volumes) if prior_volumes else None
+    rel_volume = (volumes[-1] / avg_prior_volume) if avg_prior_volume and avg_prior_volume > 0 else None
+    ind = _equity_indicators(candles)
+    macd_hist = ind.get("macd_histogram")
+    prior_high = max(highs[-13:-1]) if len(highs) >= 13 else None
+    prior_low = min(lows[-13:-1]) if len(lows) >= 13 else None
+    score = 0.0
+    reasons = []
+    if vwap is not None:
+        score += 2 if last > vwap else -2
+        reasons.append("Above VWAP" if last > vwap else "Below VWAP")
+    if ema9 is not None and ema20 is not None:
+        score += 1.5 if ema9 > ema20 else -1.5
+        reasons.append("EMA 9 above 20" if ema9 > ema20 else "EMA 9 below 20")
+    if ema20 is not None and ema50 is not None:
+        score += 1 if ema20 > ema50 else -1
+    if rsi is not None:
+        score += 1 if 55 <= rsi <= 70 else (-1 if rsi < 45 else (-0.5 if rsi > 78 else 0))
+    if macd_hist is not None:
+        score += 1 if macd_hist > 0 else -1
+        reasons.append("MACD positive" if macd_hist > 0 else "MACD negative")
+    if rel_volume is not None and rel_volume >= 1.5:
+        score += 1 if last >= (vwap or last) else -1
+        reasons.append("5m volume expansion")
+    if prior_high is not None and last > prior_high:
+        score += 1.5
+        reasons.append("12-bar high breakout")
+    elif prior_low is not None and last < prior_low:
+        score -= 1.5
+        reasons.append("12-bar low breakdown")
+    direction = "Bullish" if score >= 2.5 else ("Bearish" if score <= -2.5 else "Neutral")
+    return {
+        "last_price": last,
+        "change_pct": ((last / candles[0]["open"] - 1) * 100) if candles[0]["open"] else None,
+        "rsi": rsi, "ema9": ema9, "ema20": ema20, "ema50": ema50,
+        "macd_hist": macd_hist, "vwap": vwap, "relative_volume": rel_volume,
+        "score": round(score, 2), "direction": direction,
+        "signal": " · ".join(reasons) if reasons else "Insufficient indicator alignment",
+        "as_of": candles[-1]["time"], "bars": len(candles),
+    }
+
+
+def _private_scanner_positional_signal(candles):
+    tech = _equity_indicators(candles)
+    last = candles[-1]["close"]
+    score = 0.0
+    reasons = []
+    if tech.get("trend") == "Bullish": score += 2.5; reasons.append("EMA 20/50 bullish trend")
+    elif tech.get("trend") == "Bearish": score -= 2.5; reasons.append("EMA 20/50 bearish trend")
+    for key, weight in (("return_1m", 0.18), ("return_3m", 0.10)):
+        value = tech.get(key)
+        if value is not None:
+            score += max(-3, min(3, float(value) * weight))
+    rsi = tech.get("rsi14")
+    if rsi is not None:
+        score += 1 if 52 <= rsi <= 68 else (-1 if rsi < 42 else (-0.75 if rsi > 78 else 0))
+    rv = tech.get("relative_volume20")
+    if rv is not None and rv >= 1.3:
+        score += 0.75 if tech.get("return_1d", 0) >= 0 else -0.75
+        reasons.append("Relative volume expansion")
+    highs = [x["high"] for x in candles]
+    lows = [x["low"] for x in candles]
+    if len(highs) >= 21 and last > max(highs[-21:-1]):
+        score += 1.5; reasons.append("20-day high breakout")
+    elif len(lows) >= 21 and last < min(lows[-21:-1]):
+        score -= 1.5; reasons.append("20-day low breakdown")
+    direction = "Bullish" if score >= 2 else ("Bearish" if score <= -2 else "Neutral")
+    return {
+        "last_price": last, "change_pct": tech.get("return_1d"),
+        "return_1w": tech.get("return_1w"), "return_1m": tech.get("return_1m"),
+        "return_3m": tech.get("return_3m"), "rsi": rsi,
+        "ema9": tech.get("ema9"), "ema20": tech.get("ema20"), "ema50": tech.get("ema50"),
+        "macd_hist": tech.get("macd_histogram"), "vwap": tech.get("vwap20"),
+        "relative_volume": rv, "score": round(score, 2), "direction": direction,
+        "signal": " · ".join(reasons) if reasons else "Mixed trend / no strong breakout",
+        "as_of": candles[-1]["time"], "bars": len(candles),
+    }
+
+
+def _private_scanner_update_job(job_id, status, processed=None, failed=None, error=None, finished=False):
+    with _db() as c:
+        fields = ["status=?"]
+        values = [status]
+        if processed is not None: fields.append("processed=?"); values.append(int(processed))
+        if failed is not None: fields.append("failed=?"); values.append(int(failed))
+        if error is not None: fields.append("error=?"); values.append(str(error)[:1000])
+        if finished: fields.append("finished_at=?"); values.append(datetime.now(IST).isoformat())
+        values.append(job_id)
+        c.execute("UPDATE private_scanner_jobs SET " + ",".join(fields) + " WHERE job_id=?", values)
+
+
+def _private_scanner_worker(job_id, mode):
+    try:
+        _private_scanner_update_job(job_id, "running")
+        universe = _private_scanner_universe()
+        instruments = _private_scanner_instruments(universe)
+        _private_scanner_tables()
+        with _db() as c:
+            state = c.execute("SELECT * FROM private_scanner_state WHERE mode=?", (mode,)).fetchone()
+        offset = int(state["next_offset"] if state else 0)
+        if offset >= len(universe): offset = 0
+        batch = universe[offset:offset + _PRIVATE_SCANNER_BATCH_SIZE]
+        if not batch:
+            offset = 0
+            batch = universe[:_PRIVATE_SCANNER_BATCH_SIZE]
+        def fetch_one(info):
+            symbol = info["symbol"]
+            instrument = instruments.get(symbol)
+            if not instrument:
+                return {"symbol": symbol, "error": "No NSE_EQ instrument key found in Upstox master"}
+            try:
+                candles, provider = _private_scanner_fetch_candles(instrument["instrument_key"], mode)
+                signal = _private_scanner_intraday_signal(candles) if mode == "intraday" else _private_scanner_positional_signal(candles)
+                signal.update({"symbol": symbol, "name": info.get("name") or symbol,
+                    "industry": info.get("industry") or "", "sector": info.get("industry") or "Unclassified",
+                    "source": provider, "mode": mode})
+                return signal
+            except Exception as exc:
+                return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fetched = list(pool.map(fetch_one, batch))
+        good = [x for x in fetched if not x.get("error")]
+        failed = [x for x in fetched if x.get("error")]
+        now_iso = datetime.now(IST).isoformat()
+        with _db() as c:
+            for row in good:
+                c.execute("""INSERT INTO private_scanner_results(mode,symbol,score,direction,as_of,scanned_at,payload_json)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(mode,symbol) DO UPDATE SET
+                    score=excluded.score,direction=excluded.direction,as_of=excluded.as_of,
+                    scanned_at=excluded.scanned_at,payload_json=excluded.payload_json""",
+                    (mode, row["symbol"], row.get("score"), row.get("direction"), row.get("as_of"), now_iso, json.dumps(row, separators=(",", ":"))))
+            next_offset = (offset + len(batch)) % len(universe)
+            c.execute("""INSERT INTO private_scanner_state(mode,next_offset,universe_count,scanned_total,last_batch_at,last_symbols)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(mode) DO UPDATE SET
+                next_offset=excluded.next_offset,universe_count=excluded.universe_count,
+                scanned_total=private_scanner_state.scanned_total+excluded.scanned_total,
+                last_batch_at=excluded.last_batch_at,last_symbols=excluded.last_symbols""",
+                (mode, next_offset, len(universe), len(good), now_iso, ", ".join(x["symbol"] for x in batch)))
+        _private_scanner_update_job(job_id, "completed", processed=len(good), failed=len(failed),
+            error="; ".join(f"{x['symbol']}: {x['error']}" for x in failed) if failed else None, finished=True)
+    except Exception as exc:
+        _private_scanner_update_job(job_id, "failed", error=f"{type(exc).__name__}: {str(exc)[:700]}", finished=True)
+    finally:
+        _PRIVATE_SCANNER_ACTIVE["job_id"] = None
+        try: _PRIVATE_SCANNER_LOCK.release()
+        except RuntimeError: pass
+
+
+@app.get("/api/private-scanner/status")
+def private_scanner_status(_: str = Depends(_auth)):
+    _private_scanner_tables()
+    with _db() as c:
+        states = {r["mode"]: dict(r) for r in c.execute("SELECT * FROM private_scanner_state").fetchall()}
+        jobs = [dict(r) for r in c.execute("SELECT * FROM private_scanner_jobs ORDER BY started_at DESC LIMIT 5").fetchall()]
+        counts = {r["mode"]: int(r["n"]) for r in c.execute("SELECT mode,COUNT(*) AS n FROM private_scanner_results GROUP BY mode").fetchall()}
+    return {"universe": "NIFTY 500", "batch_size": _PRIVATE_SCANNER_BATCH_SIZE,
+        "states": states, "unique_results": counts, "jobs": jobs,
+        "active_job": _PRIVATE_SCANNER_ACTIVE.get("job_id"),
+        "data_scope": "Private owner research only; Upstox data is not available to portal customers."}
+
+
+@app.get("/api/private-scanner/results")
+def private_scanner_results(mode: str = "positional", direction: str = "all", limit: int = 100, _: str = Depends(_auth)):
+    if mode not in ("intraday", "positional"):
+        raise HTTPException(status_code=400, detail="Mode must be intraday or positional.")
+    if direction not in ("all", "bullish", "bearish", "neutral"):
+        raise HTTPException(status_code=400, detail="Invalid direction filter.")
+    _private_scanner_tables()
+    limit = max(1, min(int(limit or 100), 500))
+    sql = "SELECT payload_json FROM private_scanner_results WHERE mode=?"
+    args = [mode]
+    if direction != "all": sql += " AND direction=?"; args.append(direction.title())
+    sql += " ORDER BY score " + ("ASC" if direction == "bearish" else "DESC") + ", scanned_at DESC LIMIT ?"
+    args.append(limit)
+    with _db() as c:
+        rows = [json.loads(r["payload_json"]) for r in c.execute(sql, args).fetchall()]
+        state = c.execute("SELECT * FROM private_scanner_state WHERE mode=?", (mode,)).fetchone()
+    return {"mode": mode, "direction": direction, "rows": rows,
+        "unique_scanned": len(rows), "state": dict(state) if state else None,
+        "source": "Upstox private-use market data", "as_of": datetime.now(IST).isoformat()}
+
+
+@app.post("/api/private-scanner/run")
+def private_scanner_run(body: dict, _: str = Depends(_auth)):
+    mode = str(body.get("mode") or "positional").lower()
+    if mode not in ("intraday", "positional"):
+        raise HTTPException(status_code=400, detail="Mode must be intraday or positional.")
+    _private_scanner_tables()
+    if not _PRIVATE_SCANNER_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A private scanner batch is already running. Wait for it to finish.")
+    job_id = secrets.token_hex(12)
+    started = datetime.now(IST).isoformat()
+    try:
+        with _db() as c:
+            c.execute("INSERT INTO private_scanner_jobs(job_id,mode,status,started_at) VALUES(?,?,?,?)",
+                (job_id, mode, "queued", started))
+        _PRIVATE_SCANNER_ACTIVE["job_id"] = job_id
+        thread = threading.Thread(target=_private_scanner_worker, args=(job_id, mode),
+            name=f"private-scanner-{mode}", daemon=True)
+        thread.start()
+    except Exception:
+        _PRIVATE_SCANNER_ACTIVE["job_id"] = None
+        _PRIVATE_SCANNER_LOCK.release()
+        raise
+    return {"ok": True, "job_id": job_id, "mode": mode,
+        "message": "Scanner batch queued. It will process at most 10 NIFTY 500 stocks and save results as it completes."}
+
+
+@app.get("/api/private-scanner/jobs/{job_id}")
+def private_scanner_job(job_id: str, _: str = Depends(_auth)):
+    _private_scanner_tables()
+    with _db() as c:
+        row = c.execute("SELECT * FROM private_scanner_jobs WHERE job_id=?", (job_id,)).fetchone()
+    if not row: raise HTTPException(status_code=404, detail="Scanner job not found.")
+    return dict(row)
 
 
 # Customer-only market-data endpoints. These are deliberately read-only and
@@ -2358,6 +2697,12 @@ def index(request: Request):
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                  "Pragma": "no-cache", "Expires": "0"},
     )
+
+
+@app.get("/private-scanner")
+def private_scanner_page(_: str = Depends(_auth)):
+    """Owner-only research page. Upstox data is never served to portal customers."""
+    return FileResponse(STATIC_DIR / "private_scanner.html", headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
 
 def _ensure_news_epoch_schema():

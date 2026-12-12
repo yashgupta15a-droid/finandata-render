@@ -604,6 +604,13 @@ function equityShowTab(tab){
 }
 async function equityInit(){
  if(equityStarted)return;equityStarted=true;
+ $('equityScanStatus').className='equity-status';
+ $('equityScanStatus').textContent='Customer-facing Equity Research is awaiting a licensed market-data feed. Upstox private-use data is available only in the owner terminal.';
+ $('equityProviderStatus').textContent='Awaiting licence';
+ $('equityScanned').textContent='—';
+ $('equityRows').innerHTML='<tr><td colspan="10" class="empty">Customer scanner paused until licensed market data is connected.</td></tr>';
+ $('equityRefresh').disabled=true;
+ return;
  document.querySelectorAll('#equityPeriods button').forEach(b=>b.onclick=()=>{equityPeriod=b.dataset.period;document.querySelectorAll('#equityPeriods button').forEach(x=>x.classList.toggle('active',x===b));equityScan()});
  $('equityRefresh').onclick=()=>equityScan(true);$('equitySector').onchange=()=>equityScan();
  $('equitySearchBtn').onclick=async()=>{let q=$('equitySearch').value.trim();if(!q)return;let d=await api('/api/customer/equity/universe?q='+encodeURIComponent(q)+'&limit=10');if(d.stocks?.length)equityLoadStock(d.stocks[0].symbol);else $('equityScanStatus').textContent='No NSE symbol matched that search.'};
