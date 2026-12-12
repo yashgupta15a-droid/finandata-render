@@ -590,10 +590,28 @@ def customer_ticker(_: dict = Depends(_customer_auth)):
     payload = index_ticker(_=None)
     safe = {"updated_at": payload.get("updated_at"), "quotes": {}}
     for name, item in (payload.get("quotes") or {}).items():
-        safe["quotes"][name] = {
-            k: item.get(k) for k in ("last_price", "net_change", "percent_change", "volume", "average_price", "oi", "timestamp", "error")
-            if k in item
+        item = item if isinstance(item, dict) else {}
+        # index_ticker() normalises Upstox quotes to change/change_pct, while
+        # the customer dashboard reads net_change/percent_change. Map the
+        # values explicitly so the public customer API does not drop them.
+        net_change = item.get("net_change")
+        if net_change is None:
+            net_change = item.get("change")
+        percent_change = item.get("percent_change")
+        if percent_change is None:
+            percent_change = item.get("change_pct")
+        safe_item = {
+            "last_price": item.get("last_price"),
+            "net_change": net_change,
+            "percent_change": percent_change,
+            "previous_close": item.get("previous_close"),
+            "volume": item.get("volume"),
+            "average_price": item.get("average_price"),
+            "oi": item.get("oi"),
+            "timestamp": item.get("timestamp"),
+            "error": item.get("error"),
         }
+        safe["quotes"][name] = {k: v for k, v in safe_item.items() if v is not None}
     return safe
 
 
