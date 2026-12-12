@@ -621,6 +621,375 @@ def customer_chain(symbol: str = "NIFTY", expiry: str = "",
             "as_of": datetime.now(IST).isoformat(), "rows": data}
 
 
+# Customer Strategy Lab: isolated, research-only option analytics.
+# This endpoint uses the shared market-data feed, never owner or customer broker
+# positions, and never invokes any broker order API.
+CUSTOMER_STRATEGY_IV_TABLE = "customer_strategy_iv_snapshots"
+CUSTOMER_STRATEGY_STRUCTURES = {
+    "IRON_CONDOR", "SHORT_STRANGLE", "LONG_STRANGLE", "SHORT_STRADDLE", "LONG_STRADDLE",
+    "IRON_BUTTERFLY", "CALL_CREDIT_SPREAD", "PUT_CREDIT_SPREAD",
+    "CALL_DEBIT_SPREAD", "PUT_DEBIT_SPREAD", "LONG_CALL", "LONG_PUT",
+    "SHORT_CALL", "SHORT_PUT", "CALL_BUTTERFLY", "PUT_BUTTERFLY",
+}
+
+
+def _customer_strategy_iv_table():
+    with _db() as c:
+        c.execute(f"""CREATE TABLE IF NOT EXISTS {CUSTOMER_STRATEGY_IV_TABLE}(
+            symbol TEXT NOT NULL, expiry TEXT NOT NULL, strike REAL NOT NULL,
+            option_type TEXT NOT NULL, iv REAL NOT NULL, captured_at TEXT NOT NULL,
+            trading_date TEXT NOT NULL,
+            PRIMARY KEY(symbol,expiry,strike,option_type,trading_date)
+        )""")
+
+
+def _customer_strategy_valid_iv(value):
+    try:
+        iv = float(value)
+        if iv > 3:
+            iv /= 100.0
+        return iv if 0.01 <= iv <= 5.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _customer_strategy_market_open(now):
+    # Exchange holiday calendars are not embedded here. This is the regular NSE
+    # weekday session window; provider timestamps remain the source of truth.
+    return now.weekday() < 5 and (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) <= (15, 30)
+
+
+def _customer_strategy_saved_iv(symbol, expiry, strike, side, before_date=None):
+    with _db() as c:
+        if before_date:
+            row = c.execute(f"SELECT iv,trading_date,captured_at FROM {CUSTOMER_STRATEGY_IV_TABLE} WHERE symbol=? AND expiry=? AND option_type=? AND ABS(strike-?)<0.001 AND trading_date<? ORDER BY trading_date DESC LIMIT 1",
+                            (symbol, expiry, side, float(strike), before_date)).fetchone()
+        else:
+            row = c.execute(f"SELECT iv,trading_date,captured_at FROM {CUSTOMER_STRATEGY_IV_TABLE} WHERE symbol=? AND expiry=? AND option_type=? AND ABS(strike-?)<0.001 ORDER BY trading_date DESC LIMIT 1",
+                            (symbol, expiry, side, float(strike))).fetchone()
+    return dict(row) if row else None
+
+
+def _customer_strategy_bs_delta(spot, strike, years, iv, side, rate=0.06):
+    if years <= 0 or iv <= 0 or spot <= 0 or strike <= 0:
+        if side == "CE": return 1.0 if spot > strike else 0.0
+        return -1.0 if spot < strike else 0.0
+    import math as _m
+    root = iv * _m.sqrt(years)
+    d1 = (_m.log(spot / strike) + (rate + 0.5 * iv * iv) * years) / root
+    cdf = lambda z: 0.5 * (1.0 + _m.erf(z / _m.sqrt(2.0)))
+    return cdf(d1) if side == "CE" else cdf(d1) - 1.0
+
+
+def _customer_strategy_premium(opt, action):
+    bid, ask, ltp = (float(opt.get(k) or 0) for k in ("bid", "ask", "ltp"))
+    if bid > 0 and ask > 0 and ask >= bid:
+        return (bid if action == "SELL" else ask), "bid" if action == "SELL" else "ask"
+    if ltp > 0:
+        return ltp, "last traded price"
+    if bid > 0 and ask > 0:
+        return (bid + ask) / 2.0, "bid/ask midpoint"
+    raise ValueError(f"No usable last price or bid/ask for {opt.get('strike')} {opt.get('type')}.")
+
+
+def _customer_strategy_curve(legs, spot, points=161):
+    strikes = [float(x["strike"]) for x in legs]
+    span = max(float(spot) * 0.18, (max(strikes)-min(strikes))*2.5, 500.0)
+    lo, hi = max(0.0, float(spot)-span), float(spot)+span
+    curve=[]
+    for i in range(points):
+        terminal=lo+(hi-lo)*i/(points-1)
+        pnl=0.0
+        for leg in legs:
+            intrinsic=max(terminal-leg["strike"],0.0) if leg["type"]=="CE" else max(leg["strike"]-terminal,0.0)
+            pnl += ((intrinsic-leg["price"]) if leg["action"]=="BUY" else (leg["price"]-intrinsic))*leg["quantity"]
+        curve.append({"underlying":round(terminal,2),"pnl":round(pnl,2)})
+    return curve
+
+
+def _customer_strategy_breakevens(curve):
+    roots=[]
+    for a,b in zip(curve,curve[1:]):
+        x1,y1=float(a["underlying"]),float(a["pnl"]); x2,y2=float(b["underlying"]),float(b["pnl"])
+        if y1 == 0: roots.append(x1)
+        elif y1*y2 < 0: roots.append(x1+(0-y1)*(x2-x1)/(y2-y1))
+    if curve and float(curve[-1]["pnl"])==0: roots.append(float(curve[-1]["underlying"]))
+    out=[]
+    for x in roots:
+        if not out or abs(x-out[-1])>0.01: out.append(round(x,2))
+    return out
+
+
+def _customer_strategy_time_model(legs, spot, expiry, iv_source_note):
+    expiry_date=date.fromisoformat(str(expiry)[:10])
+    days_left=max((expiry_date-datetime.now(IST).date()).days,0)
+    rate=float(os.getenv("STRATEGY_RISK_FREE_RATE","0.06"))
+    # The daily timeline is intentionally daily through expiry, including
+    # longer-dated contracts. Guard pathological inputs to bound response size.
+    if days_left > 2000:
+        raise ValueError("Selected expiry is beyond the 2,000-day research horizon.")
+    elapsed=list(range(0,days_left+1))
+    shocks=[-8,-6,-4,-2,0,2,4,6,8]
+    heat_days=sorted(set([0,days_left]+[round(i*days_left/12) for i in range(13)]))
+    heat=[]
+    timeline=[]
+    def calc_pnl(terminal, remaining):
+        years=max(remaining,0)/365.0
+        value=0.0
+        for leg in legs:
+            theo=_bs_option_value(terminal,leg["strike"],years,leg["iv"],leg["type"],rate)
+            value += ((theo-leg["price"]) if leg["action"]=="BUY" else (leg["price"]-theo))*leg["quantity"]
+        return round(value,2)
+    for elapsed_day in elapsed:
+        rem=max(days_left-elapsed_day,0)
+        timeline.append({"days_elapsed":elapsed_day,"days_remaining":rem,"pnl":calc_pnl(float(spot),rem)})
+    for shock in shocks:
+        cells=[]
+        terminal=float(spot)*(1+shock/100.0)
+        for elapsed_day in heat_days:
+            rem=max(days_left-elapsed_day,0)
+            cells.append(calc_pnl(terminal,rem))
+        heat.append({"spot_move_pct":shock,"values":cells})
+    return {"days_left":days_left,"timeline":timeline,"heatmap":{"days_elapsed":heat_days,"spot_moves_pct":shocks,"rows":heat},
+            "iv_assumption":iv_source_note,
+            "model_note":"Indicative Black–Scholes mark-to-model. Each leg's selected IV is held constant through the horizon; rates are held constant, dividends, volatility skew changes, bid/ask changes, brokerage, taxes, slippage and margin are excluded. It is not a forecast or guaranteed P&L."}
+
+
+def _customer_strategy_preview(body):
+    symbol=str(body.get("symbol") or "NIFTY").upper().strip()
+    expiry=str(body.get("expiry") or "")
+    structure=str(body.get("structure") or "IRON_CONDOR").upper().strip()
+    if symbol not in ("NIFTY","BANKNIFTY"): raise ValueError("Choose NIFTY or BANKNIFTY.")
+    if structure not in CUSTOMER_STRATEGY_STRUCTURES: raise ValueError("Unsupported strategy structure.")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",expiry): raise ValueError("Choose a valid expiry.")
+    lots=int(body.get("lots") or 1)
+    if not 1 <= lots <= min(int(getattr(option_desk,"MAX_LOTS",20)),20): raise ValueError("Lots must be between 1 and 20.")
+    dmin=float(body.get("delta_min",0.10)); dmax=float(body.get("delta_max",0.25))
+    if not (0.01 <= dmin < dmax <= 0.80): raise ValueError("Delta band must satisfy 0.01 ≤ minimum < maximum ≤ 0.80.")
+    width=float(body.get("wing_width") or 100)
+    if not 25 <= width <= 5000: raise ValueError("Wing width must be between 25 and 5,000 index points.")
+    sym,_key,contracts,rows=option_desk._chain(symbol,expiry)
+    spots=[float(r.get("underlying_spot_price")) for r in rows if r.get("underlying_spot_price")]
+    if not spots: raise ValueError("Underlying spot is unavailable from the option chain.")
+    spot=spots[0]
+    now=datetime.now(IST); market_open=_customer_strategy_market_open(now)
+    _customer_strategy_iv_table()
+    # Persist current session IVs. When the market is closed, do not overwrite
+    # the last trading-session cache with a newly fetched after-hours timestamp.
+    if market_open:
+        with _db() as c:
+            for row in rows:
+                strike=float(row.get("strike_price") or 0)
+                if strike<=0: continue
+                for side in ("CE","PE"):
+                    opt=option_desk._opt(row,side) or {}
+                    iv=_customer_strategy_valid_iv(opt.get("iv"))
+                    if iv:
+                        c.execute(f"INSERT OR REPLACE INTO {CUSTOMER_STRATEGY_IV_TABLE}(symbol,expiry,strike,option_type,iv,captured_at,trading_date) VALUES(?,?,?,?,?,?,?)",
+                                  (symbol,expiry,strike,side,iv,now.isoformat(),now.date().isoformat()))
+    rate=float(os.getenv("STRATEGY_RISK_FREE_RATE","0.06"))
+    expiry_date=date.fromisoformat(expiry)
+    dte=max((expiry_date-now.date()).days,0)
+    cache_before=now.date().isoformat() if not market_open else None
+    raw_options={"CE":[],"PE":[]}
+    for row in rows:
+        strike=float(row.get("strike_price") or 0)
+        if strike<=0: continue
+        for side in ("CE","PE"):
+            opt=option_desk._opt(row,side) or {}
+            iv=_customer_strategy_valid_iv(opt.get("iv"))
+            iv_source="Live option-chain IV" if market_open and iv else ("Broker last available IV snapshot" if iv else None)
+            saved=_customer_strategy_saved_iv(symbol,expiry,strike,side,cache_before)
+            if not market_open and saved:
+                iv=float(saved["iv"]); iv_source=f"Last trading-session cache · {saved['trading_date']}"
+            elif not iv and saved:
+                iv=float(saved["iv"]); iv_source=f"Saved session IV · {saved['trading_date']}"
+            if not iv:
+                # For a missing exact strike IV, use the nearest cached same-side
+                # contract from this expiry. This is labelled as an approximation.
+                with _db() as c:
+                    q=c.execute(f"SELECT strike,iv,trading_date FROM {CUSTOMER_STRATEGY_IV_TABLE} WHERE symbol=? AND expiry=? AND option_type=? AND trading_date<? ORDER BY ABS(strike-?),trading_date DESC LIMIT 1",
+                                (symbol,expiry,side,now.date().isoformat(),strike)).fetchone()
+                if q:
+                    iv=float(q["iv"]); iv_source=f"Nearest-strike last-session IV · {q['trading_date']}"
+            if not iv:
+                continue
+            try:
+                delta=float(opt.get("delta")) if opt.get("delta") is not None else _customer_strategy_bs_delta(spot,strike,max(dte,0)/365.0,iv,side,rate)
+            except (TypeError,ValueError):
+                delta=_customer_strategy_bs_delta(spot,strike,max(dte,0)/365.0,iv,side,rate)
+            try:
+                lot,_meta=option_desk._lot_and_meta(contracts,expiry,strike,side)
+            except Exception:
+                continue
+            try:
+                # Quotes are indicative only. When the market is closed, the
+                # provider may return its last available LTP/bid/ask snapshot.
+                buy_price,buy_src=_customer_strategy_premium(opt,"BUY")
+                sell_price,sell_src=_customer_strategy_premium(opt,"SELL")
+            except ValueError:
+                continue
+            volume=float(opt.get("volume") or 0); oi=float(opt.get("oi") or 0)
+            bid=float(opt.get("bid") or 0); ask=float(opt.get("ask") or 0); ltp=float(opt.get("ltp") or 0)
+            spread_ok=not (bid>0 and ask>0) or ((ask-bid)/max(ask,0.01) <= float(getattr(option_desk,"SPREAD_LIMIT",0.25)))
+            liquid=(oi>0 and (volume>0 or not market_open) and spread_ok and (ltp>0 or (bid>0 and ask>0)))
+            if not liquid:
+                continue
+            raw_options[side].append({"strike":strike,"type":side,"iv":iv,"iv_source":iv_source or "Unavailable",
+                "delta":delta,"gamma":opt.get("gamma"),"theta":opt.get("theta"),"vega":opt.get("vega"),
+                "bid":bid,"ask":ask,"ltp":ltp,
+                "buy_price":buy_price,"sell_price":sell_price,"buy_price_source":buy_src,"sell_price_source":sell_src,
+                "volume":volume,"oi":oi,"lot_size":int(lot)})
+    if not raw_options["CE"] or not raw_options["PE"]:
+        raise ValueError("Usable option quotes, liquidity data and IV are not available for both sides. If the market is closed and no last-trading-session IV has been cached yet, run a preview during the next market session first; the saved IV will then support after-hours heat maps.")
+    target=(dmin+dmax)/2
+    calls=[x for x in raw_options["CE"] if x["strike"]>spot and dmin<=abs(x["delta"])<=dmax]
+    puts=[x for x in raw_options["PE"] if x["strike"]<spot and dmin<=abs(x["delta"])<=dmax]
+    calls.sort(key=lambda x:abs(abs(x["delta"])-target)); puts.sort(key=lambda x:abs(abs(x["delta"])-target))
+    atm_ce=min(raw_options["CE"],key=lambda x:abs(x["strike"]-spot))
+    atm_pe=min(raw_options["PE"],key=lambda x:abs(x["strike"]-spot))
+    # Use a single common ATM strike for straddles and butterflies.
+    common_strikes=set(x["strike"] for x in raw_options["CE"]) & set(x["strike"] for x in raw_options["PE"])
+    atm_strike=min(common_strikes,key=lambda x:abs(x-spot)) if common_strikes else None
+    if atm_strike is not None:
+        atm_ce=min((x for x in raw_options["CE"] if x["strike"]==atm_strike),key=lambda x:abs(x["strike"]-spot))
+        atm_pe=min((x for x in raw_options["PE"] if x["strike"]==atm_strike),key=lambda x:abs(x["strike"]-spot))
+    legs=[]
+    def add(opt,action,role,qty_lots=1):
+        if opt["lot_size"]<=0: raise ValueError("Contract lot size unavailable.")
+        price=opt["buy_price"] if action=="BUY" else opt["sell_price"]
+        price_src=opt["buy_price_source"] if action=="BUY" else opt["sell_price_source"]
+        legs.append({"strike":opt["strike"],"type":opt["type"],"action":action,"role":role,
+            "price":round(float(price),2),"quantity":opt["lot_size"]*lots*qty_lots,"lot_size":opt["lot_size"],
+            "delta":round(float(opt["delta"]),4),"iv":float(opt["iv"]),"iv_source":opt["iv_source"],
+            "theta":opt.get("theta"),"vega":opt.get("vega"),"gamma":opt.get("gamma"),"quote_source":price_src,
+            "volume":opt["volume"],"oi":opt["oi"]})
+    def nearest(side,strike,condition=lambda x:True):
+        pool=[x for x in raw_options[side] if condition(x) and ((x["bid"]>0 and x["ask"]>0) or x["ltp"]>0)]
+        if not pool: raise ValueError(f"No usable {side} contract available for required strategy leg.")
+        return min(pool,key=lambda x:abs(x["strike"]-strike))
+    def otm_pair():
+        if not calls or not puts: raise ValueError(f"No liquid OTM call/put candidates in absolute delta band {dmin:.2f}–{dmax:.2f}.")
+        return calls[0],puts[0]
+    def wings(short_call=None,short_put=None,center=None):
+        if short_call:
+            wc=nearest("CE",short_call["strike"]+width,lambda x:x["strike"]>=short_call["strike"]+width)
+        else: wc=None
+        if short_put:
+            wp=nearest("PE",short_put["strike"]-width,lambda x:x["strike"]<=short_put["strike"]-width)
+        else: wp=None
+        return wc,wp
+    if structure in ("IRON_CONDOR","SHORT_STRANGLE","LONG_STRANGLE"):
+        ce,pe=otm_pair()
+        if structure=="IRON_CONDOR":
+            wc,wp=wings(ce,pe)
+            if len({ce["lot_size"],pe["lot_size"],wc["lot_size"],wp["lot_size"]})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
+            add(wp,"BUY","Protective put wing"); add(wc,"BUY","Protective call wing"); add(pe,"SELL","Short put"); add(ce,"SELL","Short call")
+        else:
+            action="SELL" if structure=="SHORT_STRANGLE" else "BUY"
+            add(pe,action,"OTM put"); add(ce,action,"OTM call")
+    elif structure in ("SHORT_STRADDLE","LONG_STRADDLE"):
+        if atm_strike is None: raise ValueError("Common ATM call/put strike is unavailable.")
+        action="SELL" if structure=="SHORT_STRADDLE" else "BUY"
+        add(atm_pe,action,"ATM put"); add(atm_ce,action,"ATM call")
+    elif structure=="IRON_BUTTERFLY":
+        if atm_strike is None: raise ValueError("Common ATM call/put strike is unavailable.")
+        wc=nearest("CE",atm_strike+width,lambda x:x["strike"]>=atm_strike+width)
+        wp=nearest("PE",atm_strike-width,lambda x:x["strike"]<=atm_strike-width)
+        if len({atm_ce["lot_size"],atm_pe["lot_size"],wc["lot_size"],wp["lot_size"]})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
+        add(wp,"BUY","Protective put wing"); add(wc,"BUY","Protective call wing"); add(atm_pe,"SELL","ATM short put"); add(atm_ce,"SELL","ATM short call")
+    elif structure in ("CALL_CREDIT_SPREAD","PUT_CREDIT_SPREAD","CALL_DEBIT_SPREAD","PUT_DEBIT_SPREAD"):
+        side="CE" if structure.startswith("CALL") else "PE"
+        credit=structure.endswith("CREDIT_SPREAD")
+        if credit:
+            pool=calls if side=="CE" else puts
+            if not pool: raise ValueError(f"No liquid {side} short option candidate in the selected delta band.")
+            short=pool[0]
+            wing=nearest(side,short["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>=short["strike"]+width if side=="CE" else x["strike"]<=short["strike"]-width)
+            add(wing,"BUY","Protective long wing"); add(short,"SELL","Short option")
+        else:
+            long=atm_ce if side=="CE" else atm_pe
+            wing=nearest(side,long["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>=long["strike"]+width if side=="CE" else x["strike"]<=long["strike"]-width)
+            add(long,"BUY","Long option"); add(wing,"SELL","Short option")
+        if len({x["lot_size"] for x in legs})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
+    elif structure in ("LONG_CALL","LONG_PUT","SHORT_CALL","SHORT_PUT"):
+        side="CE" if structure.endswith("CALL") else "PE"
+        pool=calls if side=="CE" else puts
+        if not pool: raise ValueError(f"No OTM {side} candidate in the selected delta band.")
+        selected=pool[0]; action="BUY" if structure.startswith("LONG") else "SELL"
+        add(selected,action,"OTM single-leg option")
+    elif structure in ("CALL_BUTTERFLY","PUT_BUTTERFLY"):
+        side="CE" if structure.startswith("CALL") else "PE"
+        mid=atm_ce if side=="CE" else atm_pe
+        lower=nearest(side,mid["strike"]-width,lambda x:x["strike"]<=mid["strike"]-width)
+        upper=nearest(side,mid["strike"]+width,lambda x:x["strike"]>=mid["strike"]+width)
+        if len({lower["lot_size"],mid["lot_size"],upper["lot_size"]})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
+        add(lower,"BUY","Lower protective wing"); add(mid,"SELL","Short middle strike",2); add(upper,"BUY","Upper protective wing")
+    if not legs: raise ValueError("No strategy legs could be constructed.")
+    lot_sizes={x["lot_size"] for x in legs}
+    if len(lot_sizes)!=1: raise ValueError("Strategy legs have inconsistent contract lot sizes.")
+    lot_size=next(iter(lot_sizes))
+    net_credit_points=sum((x["price"] if x["action"]=="SELL" else -x["price"])*(x["quantity"]/lot_size/lots) for x in legs)
+    total_qty=lot_size*lots
+    curve=_customer_strategy_curve(legs,spot)
+    roots=_customer_strategy_breakevens(curve)
+    # Analytic risk labels for the structures supported above.
+    debit=max(-net_credit_points*total_qty,0.0); credit=max(net_credit_points*total_qty,0.0)
+    widths=[abs(a["strike"]-b["strike"]) for a,b in zip(sorted(legs,key=lambda x:x["strike"]),sorted(legs,key=lambda x:x["strike"])[1:])]
+    if structure in ("IRON_CONDOR","IRON_BUTTERFLY"):
+        if net_credit_points <= 0: raise ValueError("Selected iron strategy does not produce a positive net credit at the current snapshot.")
+        call_short=next((x for x in legs if x["type"]=="CE" and x["action"]=="SELL"),None)
+        call_long=next((x for x in legs if x["type"]=="CE" and x["action"]=="BUY"),None)
+        put_short=next((x for x in legs if x["type"]=="PE" and x["action"]=="SELL"),None)
+        put_long=next((x for x in legs if x["type"]=="PE" and x["action"]=="BUY"),None)
+        wing_risk=max(abs(call_long["strike"]-call_short["strike"]),abs(put_short["strike"]-put_long["strike"]))
+        max_profit=credit; max_loss=max(0.0,wing_risk-net_credit_points)*total_qty
+    elif structure.endswith("CREDIT_SPREAD"):
+        if net_credit_points <= 0: raise ValueError("Selected credit spread does not produce a positive net credit at the current snapshot.")
+        spread_width=abs(legs[0]["strike"]-legs[1]["strike"])
+        max_profit=credit; max_loss=max(0.0,spread_width-net_credit_points)*total_qty
+    elif structure.endswith("DEBIT_SPREAD"):
+        spread_width=abs(legs[0]["strike"]-legs[1]["strike"])
+        max_loss=debit; max_profit=max(0.0,spread_width*total_qty-debit)
+    elif structure in ("CALL_BUTTERFLY","PUT_BUTTERFLY"):
+        middle=next(x for x in legs if x["action"]=="SELL")
+        wings_selected=[x for x in legs if x["action"]=="BUY"]
+        butterfly_width=min(abs(x["strike"]-middle["strike"]) for x in wings_selected)
+        max_loss=debit; max_profit=max(0.0,(butterfly_width+net_credit_points)*total_qty)
+    elif structure in ("LONG_CALL","LONG_STRADDLE","LONG_STRANGLE"):
+        max_loss=debit; max_profit=None
+    elif structure=="LONG_PUT":
+        max_loss=debit; max_profit=max(0.0,(legs[0]["strike"]-debit/max(total_qty,1))*total_qty)
+    elif structure in ("SHORT_CALL","SHORT_PUT","SHORT_STRADDLE","SHORT_STRANGLE"):
+        max_profit=credit; max_loss=None if structure in ("SHORT_CALL","SHORT_STRADDLE","SHORT_STRANGLE") else max(0.0,(legs[0]["strike"]-net_credit_points)*total_qty)
+    else:
+        max_profit=round(max(x["pnl"] for x in curve),2); max_loss=abs(min(x["pnl"] for x in curve))
+    # Use each selected leg's exact or last-session IV in the time model.
+    sources=sorted(set(x["iv_source"] for x in legs))
+    iv_note="; ".join(sources)
+    time_model=_customer_strategy_time_model(legs,spot,expiry,iv_note)
+    return {"symbol":symbol,"expiry":expiry,"structure":structure,"spot":round(spot,2),"lots":lots,"lot_size":lot_size,
+        "dte":dte,"legs":legs,"net_credit_points":round(net_credit_points,4),"net_premium_cashflow":round(net_credit_points*total_qty,2),
+        "max_profit":None if max_profit is None else round(max_profit,2),"max_loss":None if max_loss is None else round(max_loss,2),
+        "breakevens":roots,"expiry_payoff":curve,"time_model":time_model,
+        "net_delta":round(sum((x["delta"] if x["action"]=="BUY" else -x["delta"])*x["quantity"] for x in legs),4),
+        "net_theta":round(sum((float(x.get("theta") or 0)*(1 if x["action"]=="BUY" else -1))*x["quantity"] for x in legs),4),
+        "net_vega":round(sum((float(x.get("vega") or 0)*(1 if x["action"]=="BUY" else -1))*x["quantity"] for x in legs),4),
+        "market_status":"OPEN SESSION WINDOW" if market_open else "MARKET CLOSED / LAST AVAILABLE SNAPSHOT",
+        "as_of":now.isoformat(),"liquidity_screen":"Open session: positive OI and volume with spread filter. Closed session: latest available OI and quote snapshots with spread filter.",
+        "iv_sources":sources,"preview_only":True,"order_execution":False,
+        "note":"Research-only scenario. No target accounts are selected, no customer broker positions are read, and no order API is called."}
+
+
+@app.post("/api/customer/strategy/preview")
+def customer_strategy_preview(body: dict, customer: dict = Depends(_customer_auth)):
+    """Customer-authenticated, read-only multi-leg quantitative strategy preview."""
+    try:
+        return _customer_strategy_preview(body)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:300])
+
+
 @app.get("/api/customer/global-indices")
 def customer_global_indices(_: dict = Depends(_customer_auth)):
     payload = global_indices(_=None)
