@@ -343,7 +343,23 @@ function signed(v,d=2){if(!hasNum(v))return '—';const x=Number(v);return (x>0?
 function tone(v){if(!hasNum(v)||Number(v)===0)return 'tone-flat';return Number(v)>0?'positive':'negative'}
 function pct(v){return hasNum(v)?signed(v,2)+'%':'—'}
 function changeText(q){if(!q||q.error)return 'Quote unavailable';const x=q.net_change,p=q.percent_change;if(!hasNum(x)&&!hasNum(p))return 'Change unavailable';return `${hasNum(x)?signed(x,2):'—'} (${pct(p)})`}
-async function api(url){let r=await fetch(url,{credentials:'same-origin',cache:'no-store'});if(r.status===401||r.status===403){location.replace('/customer/login');throw Error('Sign-in required')}let d=await r.json();if(!r.ok)throw Error(d.detail||'Request failed');return d}
+async function api(url){
+ const r=await fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json'}});
+ if(r.status===401||r.status===403){location.replace('/customer/login');throw Error('Sign-in required. Please log in again.')}
+ const contentType=(r.headers.get('content-type')||'').toLowerCase();
+ const body=await r.text();
+ let d=null;
+ if(contentType.includes('application/json')){
+  try{d=body?JSON.parse(body):{}}catch(e){throw Error(`The server returned invalid JSON for ${url} (HTTP ${r.status}). Check the Render web-service logs.`)}
+ }else{
+  const title=(body.match(/<title[^>]*>([\s\S]*?)<\/title>/i)||[])[1]||'';
+  const clean=title.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
+  const redirected=(r.redirected||/login/i.test(r.url))?' The request may have been redirected to the sign-in page.':'';
+  throw Error(`Expected JSON but received HTML/text (HTTP ${r.status}, ${contentType||'unknown content type'}). Final URL: ${r.url||url}.${clean?' Page: '+clean+'.':''}${redirected} Check that the latest web_ui.py is deployed and that the API route exists.`)
+ }
+ if(!r.ok)throw Error((d&&d.detail)||`Request failed (HTTP ${r.status})`);
+ return d;
+}
 function showPage(p){currentPage=p;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+p));document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x.dataset.page===p));$('crumb').textContent=({overview:'Overview',charts:'Market Charts',chain:'Option Chain',strategy:'Strategy Lab',positions:'Position P&L',desk:'Execution Workspace',profile:'Profile & Brokers',global:'Global Markets',equity:'Equity Research',news:'Market Intelligence'})[p];$('sidebar').classList.remove('open');if(p==='charts')loadMarket();if(p==='chain')loadExpiries();if(p==='global')loadGlobal();if(p==='equity')equityInit();if(p==='news')loadNews();if(p==='positions')loadPositions();if(p==='profile')loadProfile();if(p==='desk')odInit()}
 document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.page)));document.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.goto)));$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
 function drawChart(id,candles){
