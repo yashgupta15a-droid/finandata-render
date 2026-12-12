@@ -13,8 +13,6 @@ import time
 import urllib.request
 import urllib.parse
 import json
-import csv
-import concurrent.futures
 import math
 import os
 import re
@@ -567,342 +565,6 @@ def _customer_market_payload(payload: dict):
     return {key: payload[key] for key in allowed if key in payload}
 
 
-
-# ---------------------------------------------------------------------------
-# Customer Equity Research: public NSE universe + Yahoo Finance research data.
-# Read-only; no broker account or order endpoints are called from this module.
-# ---------------------------------------------------------------------------
-_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "scan": {}, "detail": {}}
-_EQUITY_LOCK = threading.RLock()
-_EQUITY_TTL = 6 * 60 * 60
-
-
-def _equity_http_json(url, timeout=12):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36 Finandata/10.0",
-        "Accept": "application/json,text/plain,*/*", "Referer": "https://finance.yahoo.com/"})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def _equity_universe(force=False):
-    now = time.time()
-    with _EQUITY_LOCK:
-        if _EQUITY_CACHE["universe"] and not force and now - _EQUITY_CACHE["universe_at"] < 86400:
-            return _EQUITY_CACHE["universe"]
-    sources = [
-        ("https://archives.nseindia.com/content/equities/EQUITY_L.csv", "MAIN"),
-        ("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", "MAIN"),
-        ("https://nsearchives.nseindia.com/emerge/corporates/content/SME_EQUITY_L.csv", "SME"),
-    ]
-    rows, main_loaded, sme_loaded, last_error = [], False, False, None
-    for url, board in sources:
-        if board == "MAIN" and main_loaded: continue
-        if board == "SME" and sme_loaded: continue
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0 Chrome/120 Safari/537.36", "Accept":"text/csv,*/*", "Referer":"https://www.nseindia.com/"})
-            with urllib.request.urlopen(req, timeout=15) as response:
-                raw = response.read().decode("utf-8-sig")
-            loaded = 0
-            for row in csv.DictReader(raw.splitlines()):
-                clean = {str(k or "").strip().upper(): str(v or "").strip() for k,v in row.items()}
-                symbol = clean.get("SYMBOL", "").upper()
-                series = clean.get("SERIES", "").upper()
-                company = clean.get("NAME OF COMPANY") or clean.get("COMPANY NAME") or symbol
-                if symbol and re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol) and (board == "SME" or series in ("EQ", "BE", "BZ")):
-                    rows.append({"symbol":symbol,"name":company,"series":series or "SME","exchange":"NSE","board":board})
-                    loaded += 1
-            if board == "MAIN" and loaded: main_loaded = True
-            if board == "SME" and loaded: sme_loaded = True
-        except Exception as exc:
-            last_error = type(exc).__name__
-    with _EQUITY_LOCK:
-        if rows:
-            dedup = {x["symbol"]:x for x in rows}
-            rows = sorted(dedup.values(), key=lambda x:x["symbol"])
-            _EQUITY_CACHE.update({"universe":rows,"universe_at":now})
-            return rows
-        if _EQUITY_CACHE["universe"]:
-            return _EQUITY_CACHE["universe"]
-    raise RuntimeError("NSE listed-equity universe is temporarily unavailable" + (f" ({last_error})" if last_error else ""))
-
-
-def _yahoo_symbol(symbol):
-    symbol = str(symbol or "").strip().upper()
-    if not re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol):
-        raise HTTPException(status_code=400, detail="Invalid NSE symbol.")
-    return symbol + ".NS"
-
-
-def _num_raw(obj, key):
-    value = (obj or {}).get(key)
-    if isinstance(value, dict):
-        value = value.get("raw")
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _ema_series(values, period):
-    if len(values) < period: return None
-    alpha=2.0/(period+1); out=sum(values[:period])/period
-    for value in values[period:]: out=alpha*value+(1-alpha)*out
-    return out
-
-
-def _equity_indicators(quotes):
-    closes=[float(x) for x in (quotes.get("close") or []) if isinstance(x,(int,float))]
-    highs=[float(x) for x in (quotes.get("high") or []) if isinstance(x,(int,float))]
-    lows=[float(x) for x in (quotes.get("low") or []) if isinstance(x,(int,float))]
-    volumes=[float(x) for x in (quotes.get("volume") or []) if isinstance(x,(int,float))]
-    if len(closes)<20: return {"error":"At least 20 daily candles are required for technical analysis."}
-    def sma(vals,p): return sum(vals[-p:])/p if len(vals)>=p else None
-    def rsi(vals,p=14):
-        if len(vals)<=p:return None
-        ch=[vals[i]-vals[i-1] for i in range(1,len(vals))][-p:]
-        up=sum(max(x,0) for x in ch)/p; dn=sum(max(-x,0) for x in ch)/p
-        return 100.0 if dn==0 and up else (50.0 if dn==0 else 100-100/(1+up/dn))
-    ema12=_ema_series(closes,12); ema26=_ema_series(closes,26)
-    macd_series=[]
-    for i in range(26,len(closes)+1):
-        fast=_ema_series(closes[:i],12); slow=_ema_series(closes[:i],26)
-        if fast is not None and slow is not None: macd_series.append(fast-slow)
-    macd=macd_series[-1] if macd_series else None
-    signal=_ema_series(macd_series,9) if len(macd_series)>=9 else None
-    ma20=sma(closes,20); sd=(sum((x-ma20)**2 for x in closes[-20:])/20)**0.5 if ma20 is not None else None
-    tr=[]; plus_dm=[]; minus_dm=[]
-    for i in range(1,min(len(closes),len(highs),len(lows))):
-        up_move=highs[i]-highs[i-1]; down_move=lows[i-1]-lows[i]
-        plus_dm.append(up_move if up_move>down_move and up_move>0 else 0)
-        minus_dm.append(down_move if down_move>up_move and down_move>0 else 0)
-        tr.append(max(highs[i]-lows[i],abs(highs[i]-closes[i-1]),abs(lows[i]-closes[i-1])))
-    atr=sum(tr[-14:])/14 if len(tr)>=14 else None
-    adx=None
-    if len(tr)>=28:
-        dx=[]
-        for j in range(14,len(tr)):
-            atr_j=sum(tr[j-13:j+1])/14
-            if not atr_j: continue
-            pdi=100*sum(plus_dm[j-13:j+1])/14/atr_j
-            mdi=100*sum(minus_dm[j-13:j+1])/14/atr_j
-            dx.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0)
-        if len(dx)>=14: adx=sum(dx[-14:])/14
-    avgvol=sma(volumes,20); last=closes[-1]
-    typical=[]
-    for i in range(max(0,len(closes)-20),len(closes)):
-        if i<len(highs) and i<len(lows):
-            vol=volumes[i] if i<len(volumes) else 0
-            typical.append(((highs[i]+lows[i]+closes[i])/3,vol))
-    vden=sum(v for _,v in typical); vwap20=sum(p*v for p,v in typical)/vden if vden else None
-    stoch=None
-    if len(highs)>=14 and len(lows)>=14:
-        hh=max(highs[-14:]); ll=min(lows[-14:]); stoch=(last-ll)/(hh-ll)*100 if hh>ll else 50
-    prev=closes[-2] if len(closes)>1 else None
-    ph=highs[-2] if len(highs)>1 else None; pl=lows[-2] if len(lows)>1 else None
-    pivot=(ph+pl+prev)/3 if ph is not None and pl is not None and prev is not None else None
-    return {"sma20":ma20,"sma50":sma(closes,50),"sma100":sma(closes,100),"sma200":sma(closes,200),
-            "ema9":_ema_series(closes,9),"ema20":_ema_series(closes,20),"ema50":_ema_series(closes,50),"ema200":_ema_series(closes,200),
-            "rsi14":rsi(closes),"macd":macd,"macd_signal":signal,"macd_histogram":macd-signal if macd is not None and signal is not None else None,
-            "stochastic14":stoch,"adx14":adx,"atr14":atr,
-            "bollinger_upper":ma20+2*sd if ma20 is not None else None,"bollinger_middle":ma20,
-            "bollinger_lower":ma20-2*sd if ma20 is not None else None,
-            "roc20":(last/closes[-21]-1)*100 if len(closes)>20 and closes[-21] else None,
-            "relative_volume":volumes[-1]/avgvol if volumes and avgvol else None,"average_volume20":avgvol,"vwap20":vwap20,
-            "pivot":pivot,"resistance1":2*pivot-pl if pivot is not None and pl is not None else None,
-            "support1":2*pivot-ph if pivot is not None and ph is not None else None,
-            "high_52w":max(highs[-252:]) if highs else None,"low_52w":min(lows[-252:]) if lows else None,
-            "trend":"Bullish" if _ema_series(closes,20) and _ema_series(closes,50) and last>_ema_series(closes,20)>_ema_series(closes,50) else ("Bearish" if _ema_series(closes,20) and _ema_series(closes,50) and last<_ema_series(closes,20)<_ema_series(closes,50) else "Neutral")}
-
-
-def _equity_chart(symbol, range_value="1y"):
-    yahoo = _yahoo_symbol(symbol)
-    url="https://query1.finance.yahoo.com/v8/finance/chart/"+urllib.parse.quote(yahoo,safe="")+"?range="+range_value+"&interval=1d&events=div%2Csplits"
-    payload=_equity_http_json(url, timeout=15)
-    chart=payload.get("chart") or {}
-    if chart.get("error"): raise RuntimeError("Market-history provider returned an error")
-    result=(chart.get("result") or [None])[0]
-    if not result: raise RuntimeError("No daily price history returned for this stock")
-    meta=result.get("meta") or {}; stamps=result.get("timestamp") or []
-    quote=((result.get("indicators") or {}).get("quote") or [{}])[0]
-    candles=[]
-    for i,stamp in enumerate(stamps):
-        try:
-            close=quote.get("close",[])[i]
-            if close is None: continue
-            candles.append({"date":datetime.fromtimestamp(stamp,IST).date().isoformat(),
-                "open":quote.get("open",[])[i],"high":quote.get("high",[])[i],"low":quote.get("low",[])[i],
-                "close":close,"volume":quote.get("volume",[])[i]})
-        except (IndexError,TypeError,ValueError): continue
-    if not candles: raise RuntimeError("No valid daily candles returned")
-    last=candles[-1]; prev=candles[-2] if len(candles)>1 else {}
-    return {"meta":meta,"candles":candles,"last":last,"previous":prev,
-            "indicators":_equity_indicators({k:[c.get(k) for c in candles] for k in ("open","high","low","close","volume")})}
-
-
-def _equity_fundamentals(symbol):
-    yahoo=_yahoo_symbol(symbol)
-    modules="price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,incomeStatementHistory,balanceSheetHistory,cashflowStatementHistory,incomeStatementHistoryQuarterly,balanceSheetHistoryQuarterly,cashflowStatementHistoryQuarterly"
-    url="https://query1.finance.yahoo.com/v10/finance/quoteSummary/"+urllib.parse.quote(yahoo,safe="")+"?modules="+modules
-    try:
-        data=_equity_http_json(url, timeout=12)
-        result=(((data.get("quoteSummary") or {}).get("result") or [None])[0])
-        if not result: raise RuntimeError("Fundamentals not returned by provider")
-        price=result.get("price") or {}; summary=result.get("summaryDetail") or {}; stats=result.get("defaultKeyStatistics") or {}; fin=result.get("financialData") or {}; profile=result.get("assetProfile") or {}
-        def statement_rows(module_name, list_key, fields):
-            module=result.get(module_name) or {}; source_rows=module.get(list_key) or []
-            out=[]
-            for row in source_rows[:5]:
-                entry={"as_of":(row.get("endDate") or {}).get("fmt")}
-                for field in fields: entry[field]=_num_raw(row,field)
-                out.append(entry)
-            return out
-        statements={
-            "income_annual":statement_rows("incomeStatementHistory","incomeStatementHistory",["totalRevenue","grossProfit","operatingIncome","netIncome","dilutedEPS"]),
-            "balance_annual":statement_rows("balanceSheetHistory","balanceSheetStatements",["totalAssets","totalLiab","totalStockholderEquity","cash"]),
-            "cashflow_annual":statement_rows("cashflowStatementHistory","cashflowStatements",["totalCashFromOperatingActivities","capitalExpenditures","freeCashFlow"]),
-            "income_quarterly":statement_rows("incomeStatementHistoryQuarterly","incomeStatementHistory",["totalRevenue","grossProfit","operatingIncome","netIncome","dilutedEPS"]),
-            "balance_quarterly":statement_rows("balanceSheetHistoryQuarterly","balanceSheetStatements",["totalAssets","totalLiab","totalStockholderEquity","cash"]),
-            "cashflow_quarterly":statement_rows("cashflowStatementHistoryQuarterly","cashflowStatements",["totalCashFromOperatingActivities","capitalExpenditures","freeCashFlow"]),
-        }
-        return {"financial_statements":statements,"sector":profile.get("sector"),"industry":profile.get("industry"),"website":profile.get("website"),
-            "business_summary":profile.get("longBusinessSummary"),"market_cap":_num_raw(price,"marketCap"),
-            "trailing_pe":_num_raw(summary,"trailingPE"),"forward_pe":_num_raw(summary,"forwardPE"),
-            "price_to_book":_num_raw(stats,"priceToBook"),"eps_ttm":_num_raw(stats,"trailingEps"),
-            "book_value":_num_raw(stats,"bookValue"),"dividend_yield":_num_raw(summary,"dividendYield"),
-            "beta":_num_raw(stats,"beta"),"revenue":_num_raw(fin,"totalRevenue"),"revenue_growth":_num_raw(fin,"revenueGrowth"),
-            "gross_margins":_num_raw(fin,"grossMargins"),"operating_margins":_num_raw(fin,"operatingMargins"),
-            "profit_margins":_num_raw(fin,"profitMargins"),"roe":_num_raw(fin,"returnOnEquity"),
-            "roa":_num_raw(fin,"returnOnAssets"),"debt_to_equity":_num_raw(fin,"debtToEquity"),
-            "current_ratio":_num_raw(fin,"currentRatio"),"free_cash_flow":_num_raw(fin,"freeCashflow"),
-            "earnings_growth":_num_raw(fin,"earningsGrowth"),"target_mean_price":_num_raw(fin,"targetMeanPrice"),
-            "analyst_recommendation":fin.get("recommendationKey"),"source":"Yahoo Finance company fundamentals"}
-    except Exception as exc:
-        return {"sector":None,"industry":None,"error":"Fundamental data unavailable from provider for this symbol.","source":"Yahoo Finance","provider_error":type(exc).__name__}
-
-
-@app.get("/api/customer/equity/universe")
-def customer_equity_universe(search: str = "", _: dict = Depends(_customer_auth)):
-    try:
-        rows=_equity_universe()
-        q=str(search or "").strip().upper()[:50]
-        if q: rows=[x for x in rows if q in x["symbol"] or q in x["name"].upper()]
-        return {"count":len(rows),"universe":"NSE main-board EQ/BE/BZ + SME listings","as_of":datetime.now(IST).isoformat(),
-                "source":"NSE official equity master","items":rows[:500]}
-    except Exception as exc:
-        raise HTTPException(status_code=503,detail=str(exc))
-
-
-@app.get("/api/customer/equity/scan")
-def customer_equity_scan(period: str = "next_day", sector: str = "ALL", _: dict = Depends(_customer_auth)):
-    period=str(period or "next_day").lower()
-    if period not in ("next_day","next_week","next_month"):
-        raise HTTPException(status_code=400,detail="Period must be next_day, next_week or next_month.")
-    key=(period,str(sector or "ALL").upper())
-    now=time.time()
-    with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE["scan"].get(key)
-        if cached and now-cached[0]<900:return cached[1]
-    # Yahoo Finance's India-market screeners provide a broad candidate pool.
-    # Technical horizons are computed from each candidate's actual daily candles.
-    screens=["most_actives","day_gainers","day_losers"]
-    candidates={}
-    screen_candidates={screen:[] for screen in screens}
-    errors=[]
-    for screen in screens:
-        url=f"https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?count=250&scrIds={screen}&region=IN&lang=en-IN"
-        try:
-            data=_equity_http_json(url,timeout=12)
-            result=(((data.get("finance") or {}).get("result") or [{}])[0])
-            for item in result.get("quotes",[]):
-                sym=str(item.get("symbol") or "").upper()
-                if sym.endswith(".NS"):
-                    symbol=sym[:-3]
-                    candidate={"symbol":symbol,"name":item.get("shortName") or item.get("longName") or symbol,
-                        "last_price":item.get("regularMarketPrice"),"change_pct":item.get("regularMarketChangePercent"),
-                        "market_cap":item.get("marketCap"),"volume":item.get("regularMarketVolume"),
-                        "sector":item.get("sector"),"industry":item.get("industry")}
-                    candidates[symbol]=candidate
-                    screen_candidates[screen].append(candidate)
-        except Exception as exc: errors.append(type(exc).__name__)
-    if not candidates:
-        raise HTTPException(status_code=503,detail="Equity scanner data is temporarily unavailable from the market-data provider. Please retry later.")
-    rows=[]
-    # Cap the detailed history workload while preserving a wide candidate sample.
-    def score_candidate(item):
-        try:
-            hist=_equity_chart(item["symbol"],"6mo")
-            candles=hist["candles"]; closes=[float(c["close"]) for c in candles if c.get("close") is not None]
-            if len(closes)<22: return None
-            day=(closes[-1]/closes[-2]-1)*100 if closes[-2] else None
-            week=(closes[-1]/closes[-6]-1)*100 if len(closes)>=6 and closes[-6] else None
-            month=(closes[-1]/closes[-22]-1)*100 if len(closes)>=22 and closes[-22] else None
-            perf={"next_day":day,"next_week":week,"next_month":month}
-            ind=hist["indicators"]
-            score_base=(float(perf[period] or 0)*0.55)+(float(ind.get("roc20") or 0)*0.25)+((float(ind.get("rsi14") or 50)-50)*0.10)+(min(float(ind.get("relative_volume") or 0),3)*3.33*0.10)
-            item.update({"last_price":hist["last"].get("close"),"change_pct":day,"day_change_pct":day,"week_change_pct":week,"month_change_pct":month,
-                         "rsi14":ind.get("rsi14"),"ema20":ind.get("ema20"),"ema50":ind.get("ema50"),"relative_volume":ind.get("relative_volume"),
-                         "trend":ind.get("trend"),"score":round(score_base,2),"as_of":hist["last"].get("date"),"source":"Yahoo Finance daily candles"})
-            if sector.upper() not in ("ALL","ALL SECTORS"):
-                if not item.get("sector"):
-                    profile=_equity_fundamentals(item["symbol"])
-                    item["sector"]=profile.get("sector") or "UNCLASSIFIED"
-                if str(item.get("sector") or "UNCLASSIFIED").upper()!=sector.upper(): return None
-            return item
-        except Exception: return None
-    # Interleave liquid, gaining and losing screens so the first sample is not
-    # dominated by one predefined screener's ordering.
-    candidate_sample=[]
-    seen_symbols=set()
-    for idx in range(20):
-        for screen in screens:
-            if idx < len(screen_candidates[screen]):
-                candidate=screen_candidates[screen][idx]
-                if candidate["symbol"] not in seen_symbols:
-                    candidate_sample.append(candidate); seen_symbols.add(candidate["symbol"])
-    candidate_sample=candidate_sample[:60]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-        scored=list(pool.map(score_candidate,candidate_sample))
-    rows=[item for item in scored if item]
-    field={"next_day":"day_change_pct","next_week":"week_change_pct","next_month":"month_change_pct"}[period]
-    rows.sort(key=lambda x:(x.get("score",-999),x.get(field) or -999),reverse=True)
-    result={"period":period,"sector":sector,"items":rows[:25],"candidate_count":len(candidates),"scored_count":len(rows),
-        "as_of":datetime.now(IST).isoformat(),"source":"Yahoo Finance screeners + daily OHLCV history",
-        "note":"Watchlist ranks recent realised momentum, RSI, relative volume and trend; it is not a forecast or guaranteed prediction. The NSE search universe covers main-board and SME listings, while the provider screener candidate pool is a subset of actively covered NSE shares. Sector filters apply when the provider supplies classification.",
-        "errors":errors[:3]}
-    with _EQUITY_LOCK:_EQUITY_CACHE["scan"][key]=(now,result)
-    return result
-
-
-@app.get("/api/customer/equity/stock/{symbol}")
-def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
-    symbol=str(symbol or "").upper()
-    key=symbol; now=time.time()
-    with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE["detail"].get(key)
-        if cached and now-cached[0]<900:return cached[1]
-    try:
-        universe=_equity_universe()
-        match=next((x for x in universe if x["symbol"]==symbol),None)
-        if not match: raise HTTPException(status_code=404,detail="Symbol is not in the current NSE equity master.")
-        hist=_equity_chart(symbol,"1y")
-        fundamentals=_equity_fundamentals(symbol)
-        candles=hist["candles"]
-        closes=[float(c["close"]) for c in candles if c.get("close") is not None]
-        def perf(n):return ((closes[-1]/closes[-n-1])-1)*100 if len(closes)>n and closes[-n-1] else None
-        last=hist["last"]; prev=hist["previous"]
-        result={"symbol":symbol,"name":match["name"],"series":match["series"],"price":last.get("close"),
-            "change":(float(last["close"])-float(prev["close"])) if last.get("close") is not None and prev.get("close") is not None else None,
-            "change_pct":perf(1),"week_change_pct":perf(5),"month_change_pct":perf(21),"year_change_pct":perf(200),
-            "as_of":last.get("date"),"source":"Yahoo Finance daily OHLCV","candles":candles[-180:],
-            "technicals":hist["indicators"],"fundamentals":fundamentals,
-            "market_cap":fundamentals.get("market_cap"),"data_note":"Daily history and company fundamentals may be delayed; provider omissions remain blank rather than estimated."}
-        with _EQUITY_LOCK:_EQUITY_CACHE["detail"][key]=(now,result)
-        return result
-    except HTTPException: raise
-    except Exception as exc:
-        raise HTTPException(status_code=502,detail="Unable to load this stock's market history: "+type(exc).__name__)
-
 @app.get("/api/customer/market")
 def customer_market(symbol: str = "NIFTY", interval: int = 5,
                     _: dict = Depends(_customer_auth)):
@@ -976,15 +638,50 @@ def customer_chain(symbol: str = "NIFTY", expiry: str = "",
     safe_fields = ("ltp", "last_price", "bid_price", "ask_price", "bid_qty", "ask_qty",
                    "volume", "oi", "open_interest", "iv", "implied_volatility",
                    "delta", "gamma", "theta", "vega", "change", "change_percent")
+    # Shared market-data snapshots let the research UI calculate OI change between
+    # successive chain loads without reading or exposing any customer broker data.
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS customer_option_oi_snapshots (
+            symbol TEXT NOT NULL, expiry TEXT NOT NULL, strike REAL NOT NULL,
+            option_type TEXT NOT NULL, trading_date TEXT NOT NULL,
+            oi REAL NOT NULL, captured_at TEXT NOT NULL,
+            PRIMARY KEY(symbol,expiry,strike,option_type,trading_date)
+        )""")
+    now = datetime.now(IST)
+    trading_date = now.date().isoformat()
     data = []
-    for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
-        item = {"strike": float(row.get("strike_price") or 0)}
-        for side, opt_type in (("ce", "CE"), ("pe", "PE")):
-            raw = option_desk._opt(row, opt_type) or {}
-            item[side] = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
-        data.append(item)
+    with _db() as c:
+        for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
+            strike = float(row.get("strike_price") or 0)
+            item = {"strike": strike}
+            for side, opt_type in (("ce", "CE"), ("pe", "PE")):
+                raw = option_desk._opt(row, opt_type) or {}
+                safe = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
+                current_oi = safe.get("oi", safe.get("open_interest"))
+                try:
+                    current_oi = float(current_oi) if current_oi is not None else None
+                except (TypeError, ValueError):
+                    current_oi = None
+                if current_oi is not None:
+                    previous = c.execute("SELECT oi FROM customer_option_oi_snapshots WHERE symbol=? AND expiry=? AND strike=? AND option_type=? AND trading_date=?",
+                                          (sym, expiry, strike, opt_type, trading_date)).fetchone()
+                    if previous:
+                        delta_oi = current_oi - float(previous[0])
+                        safe["oi_change"] = delta_oi
+                        safe["oi_change_pct"] = (delta_oi / float(previous[0]) * 100.0) if float(previous[0]) else None
+                    else:
+                        safe["oi_change"] = None
+                        safe["oi_change_pct"] = None
+                    c.execute("INSERT INTO customer_option_oi_snapshots(symbol,expiry,strike,option_type,trading_date,oi,captured_at) VALUES(?,?,?,?,?,?,?) "
+                              "ON CONFLICT(symbol,expiry,strike,option_type,trading_date) DO UPDATE SET oi=excluded.oi,captured_at=excluded.captured_at",
+                              (sym, expiry, strike, opt_type, trading_date, current_oi, now.isoformat()))
+                else:
+                    safe["oi_change"] = None
+                    safe["oi_change_pct"] = None
+                item[side] = safe
+            data.append(item)
     return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
-            "as_of": datetime.now(IST).isoformat(), "rows": data}
+            "as_of": now.isoformat(), "rows": data}
 
 
 # Customer Strategy Lab: isolated, research-only option analytics.
@@ -1500,7 +1197,24 @@ def _customer_broker_tables():
             status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
             realised_pnl REAL,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
+            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
+        """)
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_paper_orders(
+            paper_order_id TEXT PRIMARY KEY,
+            customer_id INTEGER NOT NULL,
+            account_key TEXT NOT NULL,
+            account_label TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            expiry TEXT NOT NULL,
+            strike REAL NOT NULL,
+            option_type TEXT NOT NULL CHECK(option_type IN ('CE','PE')),
+            action TEXT NOT NULL CHECK(action IN ('BUY','SELL')),
+            lots INTEGER NOT NULL,
+            order_type TEXT NOT NULL CHECK(order_type IN ('LIMIT','MARKET')),
+            limit_price REAL NOT NULL,
+            quote_ltp REAL,
+            status TEXT NOT NULL DEFAULT 'PAPER_ACCEPTED_NOT_FILLED',
+            created_at TEXT NOT NULL,
             FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
         )""")
 
@@ -1538,11 +1252,7 @@ def _customer_broker_http(broker: str, credentials: dict, path: str) -> dict:
     if path not in allowed.get(broker, set()):
         raise HTTPException(status_code=403, detail='This broker operation is not available in customer mode.')
     if broker == 'UPSTOX':
-        # Customer-owned standard OAuth access token. Do not use the admin
-        # account token, admin SOCKS tunnel, or Analytics Token in this path.
-        # Upstox standard read-only portfolio endpoints do not require the
-        # Analytics Token's account-API static-IP arrangement.
-        token = credentials.get('access_token', '')
+        token = credentials.get('analytics_token', '')
         host = 'https://api.upstox.com'
         headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'Api-Version': '2.0'}
     else:
@@ -1559,14 +1269,9 @@ def _customer_broker_http(broker: str, credentials: dict, path: str) -> dict:
             raise HTTPException(status_code=502, detail='Broker did not return a successful response.')
         return payload.get('data', payload)
     except HTTPError as exc:
-        # Distinguish authentication failures from permissions/IP/API-policy
-        # failures. Never forward raw provider payloads or credentials.
-        if exc.code == 401:
-            raise HTTPException(status_code=401, detail='Upstox rejected this customer access token (401). Generate a fresh standard OAuth access token and save it again.')
-        if exc.code == 403:
-            raise HTTPException(status_code=403, detail='Upstox denied this account request (403). Check the token type, account/API permissions and Upstox app approval. This does not by itself mean the token is expired.')
-        if exc.code == 429:
-            raise HTTPException(status_code=429, detail='Upstox rate limit reached. Wait briefly before refreshing positions.')
+        # Do not forward raw provider response or credentials to the browser/log.
+        if exc.code in (401, 403):
+            raise HTTPException(status_code=401, detail='Broker token is invalid or expired. Update it in Profile.')
         raise HTTPException(status_code=502, detail=f'Broker service returned HTTP {exc.code}. Try again later.')
     except (URLError, TimeoutError, ValueError):
         raise HTTPException(status_code=502, detail='Unable to retrieve broker data. Check the connection and try again.')
@@ -1589,7 +1294,6 @@ def customer_profile(customer: dict = Depends(_customer_auth)):
                               'connected_at': r['connected_at'], 'last_validated_at': r['last_validated_at'],
                               'last_error': r['last_error']} for r in rows}
     return {'customer': {'full_name': customer['full_name'], 'email': customer['email']}, 'brokers': brokers,
-            'upstox_token_note': 'Use your own standard Upstox OAuth access token for read-only positions and holdings. Standard access tokens normally expire daily; refresh and save when required.',
             'zerodha_token_note': 'Kite access tokens normally expire daily; update after broker login.'}
 
 
@@ -1599,11 +1303,9 @@ def customer_save_broker(broker: str, body: dict, customer: dict = Depends(_cust
     if broker not in ('UPSTOX','ZERODHA'):
         raise HTTPException(status_code=404, detail='Supported brokers: Upstox and Zerodha.')
     if broker == 'UPSTOX':
-        creds = {'access_token': str(body.get('access_token') or '').strip()}
-        if len(creds['access_token']) < 20:
-            if str(body.get('analytics_token') or '').strip():
-                raise HTTPException(status_code=400, detail='This customer connection expects a standard Upstox OAuth access token, not an Analytics Token. Analytics Tokens have separate static-IP requirements for account-specific APIs.')
-            raise HTTPException(status_code=400, detail='Enter your own standard Upstox OAuth access token.')
+        creds = {'analytics_token': str(body.get('analytics_token') or '').strip()}
+        if len(creds['analytics_token']) < 20:
+            raise HTTPException(status_code=400, detail='Enter your Upstox Analytics Token.')
         profile = _customer_broker_http(broker, creds, '/v2/user/profile')
         label = str(profile.get('user_name') or profile.get('user_id') or 'Upstox account')[:100]
     else:
@@ -1751,6 +1453,61 @@ def customer_order_preview(body: dict, customer: dict = Depends(_customer_auth))
     return {'preview_only':True,'symbol':str(body.get('symbol') or '')[:80], 'side':side,
             'quantity':qty,'limit_price':price,'estimated_value':qty*price,
             'message':'Preview only. No broker request was sent. Customer order execution is disabled.'}
+
+
+@app.get('/api/customer/paper-orders')
+def customer_paper_orders(customer: dict = Depends(_customer_auth)):
+    _customer_broker_tables()
+    with _db() as c:
+        rows=c.execute("""SELECT paper_order_id,account_key,account_label,symbol,expiry,strike,option_type,
+            action,lots,order_type,limit_price,quote_ltp,status,created_at
+            FROM portal_customer_paper_orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 100""",
+            (customer['customer_id'],)).fetchall()
+    return {'orders':[dict(r) for r in rows], 'updated_at':datetime.now(IST).isoformat(),
+            'note':'Customer-scoped paper ledger. PAPER_ACCEPTED_NOT_FILLED is a simulation record, not an exchange fill.'}
+
+
+@app.post('/api/customer/paper-orders')
+def customer_create_paper_order(body: dict, customer: dict = Depends(_customer_auth)):
+    # Deliberately paper-only: this endpoint never imports, invokes, or calls a broker order API.
+    if str(body.get('execution_mode') or '').lower() != 'paper':
+        raise HTTPException(status_code=403, detail='Live execution is disabled in the customer workspace.')
+    symbol=str(body.get('symbol') or '').upper().replace(' ','')
+    if symbol not in ('NIFTY','BANKNIFTY'):
+        raise HTTPException(status_code=400, detail='Supported underlyings: NIFTY and BANKNIFTY.')
+    expiry=str(body.get('expiry') or '')
+    try:
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',expiry): raise ValueError()
+        date.fromisoformat(expiry)
+        strike=float(body.get('strike')); lots=int(body.get('lots')); price=float(body.get('limit_price'))
+    except (TypeError,ValueError):
+        raise HTTPException(status_code=400, detail='Enter a valid expiry, strike, whole-number lots and price.')
+    option_type=str(body.get('option_type') or '').upper(); action=str(body.get('action') or '').upper()
+    order_type=str(body.get('order_type') or 'LIMIT').upper(); targets=body.get('targets')
+    if option_type not in ('CE','PE') or action not in ('BUY','SELL') or order_type not in ('LIMIT','MARKET'):
+        raise HTTPException(status_code=400, detail='Check option type, action and order type.')
+    if strike<=0 or lots<1 or lots>1000 or price<=0 or price>10000000:
+        raise HTTPException(status_code=400, detail='Check strike, lots and price limits.')
+    if not isinstance(targets,list) or not targets or len(set(map(str,targets)))!=len(targets):
+        raise HTTPException(status_code=400, detail='Select at least one unique target account.')
+    _customer_broker_tables()
+    with _db() as c:
+        rows=c.execute('SELECT broker,account_label FROM portal_customer_brokers WHERE customer_id=? AND active=1',
+                       (customer['customer_id'],)).fetchall()
+        allowed={r['broker']:r['account_label'] or r['broker'] for r in rows}
+        allowed['PAPER_LEDGER']='Finandata Paper Ledger'
+        unknown=[str(t).upper() for t in targets if str(t).upper() not in allowed]
+        if unknown: raise HTTPException(status_code=403, detail='One or more selected accounts are not connected to this customer.')
+        ids=[]; now=datetime.now(IST).isoformat()
+        for target in targets:
+            key=str(target).upper(); pid=secrets.token_hex(4).upper(); ids.append(pid)
+            c.execute("""INSERT INTO portal_customer_paper_orders(paper_order_id,customer_id,account_key,account_label,
+                symbol,expiry,strike,option_type,action,lots,order_type,limit_price,quote_ltp,status,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_ACCEPTED_NOT_FILLED',?)""",
+                (pid,customer['customer_id'],key,allowed[key],symbol,expiry,strike,option_type,action,lots,
+                 order_type,price,body.get('quote_ltp'),now))
+    return {'ok':True,'paper_order_ids':ids,'paper_order_id':ids[0],
+            'message':f'{len(ids)} paper order record(s) saved locally. No broker request was sent; no fill is implied.'}
 
 
 @app.get("/healthz")
@@ -2033,32 +1790,6 @@ def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
             "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
 
 
-def _fred_dgs10_latest():
-    """Fallback to the official daily FRED DGS10 series; never label it intraday."""
-    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
-    request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 macro-dashboard"})
-    with urllib.request.urlopen(request, timeout=8) as response:
-        rows = response.read().decode("utf-8-sig").strip().splitlines()
-    observations = []
-    for row in rows[1:]:
-        parts = row.split(",", 1)
-        if len(parts) == 2:
-            try:
-                observations.append((parts[0], float(parts[1])))
-            except ValueError:
-                continue
-    if not observations:
-        raise RuntimeError("No published DGS10 observation available")
-    day, value = observations[-1]
-    prior = observations[-2][1] if len(observations) > 1 else None
-    return {"last_price": value, "previous_close": prior,
-            "change": value-prior if prior is not None else None,
-            "change_pct": ((value-prior)/prior*100.0) if prior else None,
-            "as_of": day, "source": "FRED · Federal Reserve H.15 (DGS10)",
-            "frequency": "Official daily observation; not an intraday live quote", "symbol": "US 10-Year Treasury"}
-
-
-@app.get("/api/global-macro-quotes")
 def _yahoo_usdinr_latest():
     """Return the latest published USD/INR spot observation when futures data is absent.
 
@@ -2106,6 +1837,33 @@ def _yahoo_usdinr_latest():
         "note": "Showing the latest available spot price because the Upstox USDINR futures quote is unavailable."
     }
 
+
+def _fred_dgs10_latest():
+    """Fallback to the official daily FRED DGS10 series; never label it intraday."""
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
+    request = urllib.request.Request(url, headers={"User-Agent": "Finandata/9.9 macro-dashboard"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        rows = response.read().decode("utf-8-sig").strip().splitlines()
+    observations = []
+    for row in rows[1:]:
+        parts = row.split(",", 1)
+        if len(parts) == 2:
+            try:
+                observations.append((parts[0], float(parts[1])))
+            except ValueError:
+                continue
+    if not observations:
+        raise RuntimeError("No published DGS10 observation available")
+    day, value = observations[-1]
+    prior = observations[-2][1] if len(observations) > 1 else None
+    return {"last_price": value, "previous_close": prior,
+            "change": value-prior if prior is not None else None,
+            "change_pct": ((value-prior)/prior*100.0) if prior else None,
+            "as_of": day, "source": "FRED · Federal Reserve H.15 (DGS10)",
+            "frequency": "Official daily observation; not an intraday live quote", "symbol": "US 10-Year Treasury"}
+
+
+@app.get("/api/global-macro-quotes")
 def global_macro_quotes(_: str = Depends(_auth)):
     """USD/INR and US 10Y market snapshots, with explicit source/frequency labels."""
     now = time.time()
@@ -2359,9 +2117,203 @@ def index_ticker(_: str = Depends(_auth)):
     return result
 
 
+def _customer_technical_indicators(candles):
+    """Calculate read-only OHLCV indicators from chronological candles."""
+    closes = [float(x["close"]) for x in candles]
+    highs = [float(x["high"]) for x in candles]
+    lows = [float(x["low"]) for x in candles]
+    opens = [float(x["open"]) for x in candles]
+    volumes = [max(0.0, float(x.get("volume") or 0)) for x in candles]
+    n = len(closes)
+
+    def sma(values, period):
+        return sum(values[-period:]) / period if len(values) >= period else None
+
+    def ema_series(values, period):
+        out = [None] * len(values)
+        if len(values) < period:
+            return out
+        value = sum(values[:period]) / period
+        out[period - 1] = value
+        alpha = 2.0 / (period + 1.0)
+        for i in range(period, len(values)):
+            value = alpha * values[i] + (1.0 - alpha) * value
+            out[i] = value
+        return out
+
+    def last_valid(values):
+        return next((x for x in reversed(values) if x is not None), None)
+
+    def rsi_value(values, period=14):
+        if len(values) <= period:
+            return None
+        changes = [values[i] - values[i-1] for i in range(1, len(values))]
+        gains = [max(x, 0.0) for x in changes]
+        losses = [max(-x, 0.0) for x in changes]
+        avg_gain = sum(gains[:period]) / period
+        avg_loss = sum(losses[:period]) / period
+        for i in range(period, len(gains)):
+            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        if avg_loss == 0:
+            return 100.0 if avg_gain else 50.0
+        return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+    def true_ranges():
+        out=[]
+        for i in range(n):
+            prev = closes[i-1] if i else closes[i]
+            out.append(max(highs[i]-lows[i], abs(highs[i]-prev), abs(lows[i]-prev)))
+        return out
+
+    tr = true_ranges()
+    def wilder_last(values, period):
+        if len(values) < period:
+            return None
+        value = sum(values[:period]) / period
+        for x in values[period:]:
+            value = (value * (period - 1) + x) / period
+        return value
+
+    atr14 = wilder_last(tr, 14)
+    # Trend averages
+    trend = {f"sma{p}": sma(closes, p) for p in (20, 50, 100, 200)}
+    ema_values = {p: last_valid(ema_series(closes, p)) for p in (9, 20, 21, 50, 100, 200)}
+    trend.update({f"ema{p}": value for p, value in ema_values.items()})
+
+    # MACD (12, 26, 9)
+    e12, e26 = ema_series(closes, 12), ema_series(closes, 26)
+    macd_series = [((a-b) if a is not None and b is not None else None) for a,b in zip(e12,e26)]
+    valid_macd = [x for x in macd_series if x is not None]
+    macd_signal_series = ema_series(valid_macd, 9)
+    macd_line = valid_macd[-1] if valid_macd else None
+    macd_signal = last_valid(macd_signal_series)
+    macd_hist = macd_line - macd_signal if macd_line is not None and macd_signal is not None else None
+
+    # Stochastic oscillator
+    stoch_k = stoch_d = None
+    if n >= 14:
+        ks=[]
+        for i in range(max(13, n-2), n):
+            hh=max(highs[i-13:i+1]); ll=min(lows[i-13:i+1])
+            ks.append(50.0 if hh == ll else 100.0*(closes[i]-ll)/(hh-ll))
+        stoch_k = ks[-1] if ks else None
+        stoch_d = sum(ks[-3:])/len(ks[-3:]) if len(ks)>=3 else None
+
+    # CCI(20), Williams %R(14), ROC(12)
+    cci = None
+    if n >= 20:
+        typical=[(highs[i]+lows[i]+closes[i])/3 for i in range(n-20,n)]
+        mean=sum(typical)/20
+        md=sum(abs(x-mean) for x in typical)/20
+        cci=(typical[-1]-mean)/(0.015*md) if md else 0.0
+    williams = None
+    if n >= 14:
+        hh=max(highs[-14:]); ll=min(lows[-14:])
+        williams=-50.0 if hh == ll else -100.0*(hh-closes[-1])/(hh-ll)
+    roc = (closes[-1]/closes[-13]-1.0)*100.0 if n >= 13 and closes[-13] else None
+
+    # Money Flow Index(14)
+    mfi = None
+    if n >= 15 and sum(volumes[-15:]) > 0:
+        pos=neg=0.0
+        for i in range(n-14,n):
+            tp=(highs[i]+lows[i]+closes[i])/3
+            prev_tp=(highs[i-1]+lows[i-1]+closes[i-1])/3
+            flow=tp*volumes[i]
+            if tp > prev_tp: pos += flow
+            elif tp < prev_tp: neg += flow
+        mfi=100.0 if neg == 0 and pos > 0 else (50.0 if neg == 0 else 100.0-100.0/(1.0+pos/neg))
+
+    # Directional movement / ADX (14), using Wilder smoothing.
+    adx = plus_di = minus_di = None
+    if n >= 28:
+        plus_dm=[]; minus_dm=[]
+        for i in range(1,n):
+            up=highs[i]-highs[i-1]; down=lows[i-1]-lows[i]
+            plus_dm.append(up if up > down and up > 0 else 0.0)
+            minus_dm.append(down if down > up and down > 0 else 0.0)
+        sm_tr=sum(tr[1:15]); sm_plus=sum(plus_dm[:14]); sm_minus=sum(minus_dm[:14])
+        dx=[]
+        for j in range(14,len(plus_dm)):
+            if j > 14:
+                sm_tr=sm_tr-sm_tr/14+tr[j+1]
+                sm_plus=sm_plus-sm_plus/14+plus_dm[j]
+                sm_minus=sm_minus-sm_minus/14+minus_dm[j]
+            pdi=100.0*sm_plus/sm_tr if sm_tr else 0.0
+            mdi=100.0*sm_minus/sm_tr if sm_tr else 0.0
+            dx.append(100.0*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0.0)
+        if len(dx) >= 14:
+            adx=wilder_last(dx,14)
+            plus_di=100.0*sm_plus/sm_tr if sm_tr else 0.0
+            minus_di=100.0*sm_minus/sm_tr if sm_tr else 0.0
+
+    # Bollinger Bands (20, 2)
+    bb_mid=bb_upper=bb_lower=bb_percent_b=bb_width_pct=None
+    if n >= 20:
+        sample=closes[-20:]; bb_mid=sum(sample)/20
+        variance=sum((x-bb_mid)**2 for x in sample)/20
+        sd=math.sqrt(variance); bb_upper=bb_mid+2*sd; bb_lower=bb_mid-2*sd
+        bb_percent_b=(closes[-1]-bb_lower)/(bb_upper-bb_lower) if bb_upper != bb_lower else 0.5
+        bb_width_pct=(bb_upper-bb_lower)/bb_mid*100 if bb_mid else None
+
+    # On-Balance Volume and relative volume (20 bars)
+    obv_value=0.0
+    for i in range(1,n):
+        if closes[i] > closes[i-1]: obv_value += volumes[i]
+        elif closes[i] < closes[i-1]: obv_value -= volumes[i]
+    obv=obv_value if sum(volumes)>0 else None
+    avg_vol=sma(volumes[:-1],20) if len(volumes)>20 else None
+    relative_volume=volumes[-1]/avg_vol if avg_vol and avg_vol>0 else None
+
+    # Session VWAP: index feeds can report zero volume, in which case show N/A.
+    latest_session=str(candles[-1]["time"])[:10]
+    session=[x for x in candles if str(x["time"])[:10] == latest_session]
+    vwap_den=sum(float(x.get("volume") or 0) for x in session)
+    vwap=(sum(((x["high"]+x["low"]+x["close"])/3)*float(x.get("volume") or 0) for x in session)/vwap_den) if vwap_den else None
+
+    # Supertrend(10, 3), final direction and line.
+    supertrend=supertrend_direction=None
+    if n >= 10:
+        atr10=wilder_last(tr,10)
+        if atr10 is not None:
+            basic_upper=(highs[-1]+lows[-1])/2+3*atr10
+            basic_lower=(highs[-1]+lows[-1])/2-3*atr10
+            # Determine direction from the latest close relative to the previous trend band.
+            prev_atr=wilder_last(tr[:-1],10) if n>10 else atr10
+            prev_upper=(highs[-2]+lows[-2])/2+3*(prev_atr or atr10)
+            prev_lower=(highs[-2]+lows[-2])/2-3*(prev_atr or atr10)
+            if closes[-1] > prev_upper:
+                supertrend_direction="Bullish"; supertrend=basic_lower
+            elif closes[-1] < prev_lower:
+                supertrend_direction="Bearish"; supertrend=basic_upper
+            else:
+                supertrend_direction="Bullish" if closes[-1] >= (prev_lower+prev_upper)/2 else "Bearish"
+                supertrend=basic_lower if supertrend_direction=="Bullish" else basic_upper
+
+    return {
+        **trend,
+        "rsi14": rsi_value(closes,14),
+        "macd": macd_line, "macd_signal": macd_signal, "macd_histogram": macd_hist,
+        "stochastic_k": stoch_k, "stochastic_d": stoch_d,
+        "cci20": cci, "williams_r14": williams, "roc12": roc, "mfi14": mfi,
+        "adx14": adx, "plus_di14": plus_di, "minus_di14": minus_di,
+        "atr14": atr14, "atr_percent": (atr14/closes[-1]*100 if atr14 is not None and closes[-1] else None),
+        "bb_upper": bb_upper, "bb_middle": bb_mid, "bb_lower": bb_lower,
+        "bb_percent_b": bb_percent_b, "bb_width_pct": bb_width_pct,
+        "obv": obv if n >= 2 else None, "relative_volume20": relative_volume,
+        "last_volume": volumes[-1] if volumes else None,
+        "vwap": vwap, "supertrend": supertrend, "supertrend_direction": supertrend_direction,
+        "trend": ("Bullish" if ema_values.get(20) is not None and ema_values.get(50) is not None and ema_values[20] > ema_values[50]
+                  else "Bearish" if ema_values.get(20) is not None and ema_values.get(50) is not None else "Insufficient history"),
+        "bars_used": n,
+        "note": "Indicators are calculated from available OHLCV candles. Values remain unavailable until sufficient history or usable volume is returned by the provider."
+    }
+
+
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
-    """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
+    """Read-only NIFTY/BANK NIFTY chart, LTP and expanded technical indicators from Upstox."""
     symbol = symbol.upper().replace(" ", "")
     if symbol not in ("NIFTY", "BANKNIFTY"):
         raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
@@ -2370,40 +2322,42 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     try:
         import main as market_service
         key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
-        candles_raw = market_service.fetch_candles(key, interval)
-        candles_raw = list(reversed(candles_raw or []))
-        candles = []
-        for row in candles_raw[-180:]:
+        intraday_raw = market_service.fetch_candles(key, interval) or []
+        # Pull recent historical minute candles as well as today's intraday feed.
+        # This gives longer lookbacks for EMA-200/ADX without changing the chart interval.
+        history_raw = []
+        try:
+            encoded = urllib.parse.quote(key, safe="")
+            end_date = datetime.now(IST).date()
+            start_date = end_date - timedelta(days=14)
+            hist_path = (f"/v3/historical-candle/{encoded}/minutes/{interval}/"
+                         f"{end_date.isoformat()}/{start_date.isoformat()}")
+            hist_payload = market_service.up_get(hist_path)
+            history_raw = hist_payload.get("candles", []) if isinstance(hist_payload, dict) else []
+        except Exception:
+            history_raw = []
+        # Upstox returns newest-first. Merge by timestamp, preferring intraday rows.
+        merged = {}
+        for row in reversed(history_raw):
+            try: merged[str(row[0])] = row
+            except (IndexError, TypeError): continue
+        for row in reversed(intraday_raw):
+            try: merged[str(row[0])] = row
+            except (IndexError, TypeError): continue
+        candles_all=[]
+        for stamp,row in sorted(merged.items(), key=lambda item:item[0]):
             try:
-                candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
-                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+                candles_all.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                    "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
             except (IndexError, TypeError, ValueError):
                 continue
-        if not candles:
+        if not candles_all:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
-        closes = [x["close"] for x in candles]
-        highs = [x["high"] for x in candles]
-        lows = [x["low"] for x in candles]
-        volumes = [x["volume"] for x in candles]
-        def _ema(values, period):
-            if len(values) < period: return None
-            alpha = 2.0 / (period + 1)
-            value = sum(values[:period]) / period
-            for v in values[period:]: value = alpha * v + (1-alpha) * value
-            return value
-        def _rsi(values, period=14):
-            if len(values) <= period: return None
-            changes = [values[i]-values[i-1] for i in range(1,len(values))]
-            gains = [max(v,0) for v in changes[-period:]]
-            losses = [max(-v,0) for v in changes[-period:]]
-            avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
-            if avg_loss == 0: return 100.0 if avg_gain else 50.0
-            return 100 - 100/(1+avg_gain/avg_loss)
-        latest_session = str(candles[-1]["time"])[:10]
-        session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
-        vwap_den = sum(x["volume"] for x in session_candles)
-        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
+        # Keep the indicator history intact; only the visible chart is capped.
+        technicals = _customer_technical_indicators(candles_all)
+        candles = candles_all[-180:]
+        closes = [x["close"] for x in candles_all]
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
             q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
@@ -2427,11 +2381,8 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
             daily_levels = None
         return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
                 "quote_error": quote_error, "interval": interval, "candles": candles,
-                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
-                               "rsi14": _rsi(closes), "vwap": vwap,
-                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
-                "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
-                "candle_time": candles[-1]["time"]}
+                "technicals": technicals, "levels": daily_levels,
+                "as_of": datetime.now(IST).isoformat(), "candle_time": candles[-1]["time"]}
     except Exception as exc:
         return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                 "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
