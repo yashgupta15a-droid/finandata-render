@@ -6,6 +6,8 @@ broker clients, SSH tunnel, risk engine and copy-trading state are reused.
 from __future__ import annotations
 
 import hmac
+import csv
+import concurrent.futures
 import hashlib
 import secrets
 import gzip
@@ -590,6 +592,377 @@ def customer_news(limit: int = 50, sort: str = "latest", hours: int = 48,
     return {"items": safe_items, "sort": payload.get("sort"), "scope": payload.get("scope"),
             "freshness": payload.get("freshness")}
 
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Customer Equity Research — independent read-only NSE cash-equity analytics.
+# Market history is fetched from Yahoo Finance chart endpoints (not screeners).
+# The NSE equity master is used for symbol validation/search; unavailable provider
+# fields remain null and are never fabricated.
+# ---------------------------------------------------------------------------
+_EQUITY_LOCK = threading.RLock()
+_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "scan": {}, "stock": {}}
+_EQUITY_SEED = [
+ "RELIANCE","HDFCBANK","ICICIBANK","SBIN","INFY","TCS","BHARTIARTL","ITC","LT","AXISBANK",
+ "KOTAKBANK","BAJFINANCE","BAJAJFINSV","HINDUNILVR","MARUTI","SUNPHARMA","TITAN","TATAMOTORS",
+ "TATASTEEL","NTPC","POWERGRID","ONGC","COALINDIA","ADANIPORTS","ADANIENT","JSWSTEEL","HCLTECH",
+ "WIPRO","TECHM","ULTRACEMCO","ASIANPAINT","NESTLEIND","M&M","TATACONSUM","INDUSINDBK",
+ "HINDALCO","GRASIM","DRREDDY","CIPLA","DIVISLAB","APOLLOHOSP","EICHERMOT","HEROMOTOCO",
+ "BAJAJ-AUTO","TVSMOTOR","TRENT","BEL","HAL","IRFC","RECLTD","PFC","DLF","GODREJPROP",
+ "PIDILITIND","DABUR","BRITANNIA","SBILIFE","HDFCLIFE","SHRIRAMFIN","CHOLAFIN","BANKBARODA",
+ "PNB","CANBK","IDFCFIRSTB","FEDERALBNK","INDHOTEL","JINDALSTEL","VEDL","SAIL","IOC","BPCL",
+ "HINDPETRO","PETRONET","GAIL","DMART","ZOMATO","ETERNAL","PAYTM","POLICYBZR","NYKAA",
+ "IRCTC","CONCOR","INDIGO","LODHA","VOLTAS","CROMPTON","HAVELLS","POLYCAB","DIXON","MAXHEALTH"
+]
+_EQUITY_SECTORS = {
+ "RELIANCE":"Energy","ONGC":"Energy","COALINDIA":"Energy","NTPC":"Utilities","POWERGRID":"Utilities",
+ "TCS":"Technology","INFY":"Technology","HCLTECH":"Technology","WIPRO":"Technology","TECHM":"Technology",
+ "HDFCBANK":"Financial Services","ICICIBANK":"Financial Services","SBIN":"Financial Services",
+ "AXISBANK":"Financial Services","KOTAKBANK":"Financial Services","BAJFINANCE":"Financial Services",
+ "BAJAJFINSV":"Financial Services","SHRIRAMFIN":"Financial Services","CHOLAFIN":"Financial Services",
+ "HINDUNILVR":"Consumer Defensive","ITC":"Consumer Defensive","NESTLEIND":"Consumer Defensive",
+ "BRITANNIA":"Consumer Defensive","DABUR":"Consumer Defensive","TATACONSUM":"Consumer Defensive",
+ "MARUTI":"Consumer Cyclical","TATAMOTORS":"Consumer Cyclical","M&M":"Consumer Cyclical",
+ "TITAN":"Consumer Cyclical","TRENT":"Consumer Cyclical","DMART":"Consumer Defensive",
+ "SUNPHARMA":"Healthcare","DRREDDY":"Healthcare","CIPLA":"Healthcare","DIVISLAB":"Healthcare",
+ "APOLLOHOSP":"Healthcare","MAXHEALTH":"Healthcare","LT":"Industrials","BEL":"Industrials",
+ "HAL":"Industrials","ADANIPORTS":"Industrials","ULTRACEMCO":"Basic Materials","TATASTEEL":"Basic Materials",
+ "JSWSTEEL":"Basic Materials","HINDALCO":"Basic Materials","GRASIM":"Basic Materials","VEDL":"Basic Materials",
+ "ASIANPAINT":"Basic Materials","PIDILITIND":"Basic Materials","DLF":"Real Estate","GODREJPROP":"Real Estate",
+ "LODHA":"Real Estate","BHARTIARTL":"Communication Services","ZOMATO":"Consumer Cyclical",
+ "ETERNAL":"Consumer Cyclical","INDIGO":"Industrials","IRCTC":"Consumer Cyclical"
+}
+
+def _equity_fetch_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*", "Accept-Language": "en-IN,en;q=0.9",
+        "Connection": "close"})
+    last = None
+    for host_url in (url,):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8", "replace"))
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(f"Market-data request failed: {type(last).__name__}: {str(last)[:180]}")
+
+def _equity_universe(force=False):
+    now = time.time()
+    with _EQUITY_LOCK:
+        if _EQUITY_CACHE["universe"] and not force and now - _EQUITY_CACHE["universe_at"] < 86400:
+            return list(_EQUITY_CACHE["universe"])
+    urls = [
+        "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+        "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+    ]
+    rows = []
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0 Finandata/10.0","Accept":"text/csv,*/*","Referer":"https://www.nseindia.com/"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                raw = r.read().decode("utf-8-sig", "replace")
+            reader = csv.DictReader(raw.splitlines())
+            for row in reader:
+                symbol = str(row.get("SYMBOL") or row.get("Symbol") or "").strip().upper()
+                series = str(row.get(" SERIES") or row.get("SERIES") or row.get(" Series") or "EQ").strip().upper()
+                name = str(row.get(" NAME OF COMPANY") or row.get("NAME OF COMPANY") or row.get(" COMPANY NAME") or symbol).strip()
+                if symbol and re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol) and series in ("EQ","BE","BZ"):
+                    rows.append({"symbol":symbol,"name":name,"series":series,"sector":_EQUITY_SECTORS.get(symbol,"Unclassified")})
+            if rows: break
+        except Exception:
+            continue
+    if not rows:
+        # Keep the search page useful during an NSE archive outage, but disclose
+        # that this is a fallback list rather than a complete exchange master.
+        rows = [{"symbol":s,"name":s,"series":"EQ","sector":_EQUITY_SECTORS.get(s,"Unclassified")} for s in _EQUITY_SEED]
+    unique = {x["symbol"]:x for x in rows}
+    result = sorted(unique.values(), key=lambda x:x["symbol"])
+    with _EQUITY_LOCK:
+        if result:
+            _EQUITY_CACHE.update({"universe":result,"universe_at":now})
+        elif _EQUITY_CACHE["universe"]:
+            result = list(_EQUITY_CACHE["universe"])
+    return result
+
+
+def _equity_upstox_instrument(symbol):
+    now=time.time()
+    with _EQUITY_LOCK:
+        cached=_EQUITY_CACHE.get("instruments")
+        if cached and now-cached[0]<86400:
+            return cached[1].get(symbol)
+    url="https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    req=urllib.request.Request(url,headers={"User-Agent":"Finandata/10.0 equity-research"})
+    with urllib.request.urlopen(req,timeout=15) as response:
+        raw=gzip.decompress(response.read())
+    data=json.loads(raw.decode("utf-8","replace"))
+    rows=data if isinstance(data,list) else data.get("data",[])
+    mapped={}
+    for row in rows:
+        if not isinstance(row,dict): continue
+        ts=str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
+        seg=str(row.get("segment") or "").upper()
+        typ=str(row.get("instrument_type") or "").upper()
+        if ts and row.get("instrument_key") and (seg=="NSE_EQ" or typ in ("EQ","EQUITY")):
+            mapped[ts]=row
+    with _EQUITY_LOCK: _EQUITY_CACHE["instruments"]=(now,mapped)
+    return mapped.get(symbol)
+
+def _equity_upstox_chart(symbol, range_value="1y"):
+    import main as market_service
+    instrument=_equity_upstox_instrument(symbol)
+    if not instrument: raise RuntimeError("Upstox NSE equity instrument was not found")
+    key=instrument["instrument_key"]
+    end=datetime.now(IST).date()
+    start=end-timedelta(days=370 if range_value=="1y" else 190)
+    encoded=urllib.parse.quote(key,safe="")
+    path=f"/v3/historical-candle/{encoded}/days/1/{end.isoformat()}/{start.isoformat()}"
+    payload=market_service.up_get(path)
+    raw=payload.get("candles",[]) if isinstance(payload,dict) else []
+    rows=[]
+    for row in reversed(raw):
+        try:
+            stamp=row[0]
+            if isinstance(stamp,(int,float)): dt=datetime.fromtimestamp(float(stamp)/1000,IST)
+            else: dt=datetime.fromisoformat(str(stamp).replace("Z","+00:00")).astimezone(IST)
+            rows.append({"date":dt.date().isoformat(),"time":dt.isoformat(),"open":float(row[1]),
+                "high":float(row[2]),"low":float(row[3]),"close":float(row[4]),"volume":float(row[5] or 0)})
+        except (IndexError,TypeError,ValueError,OverflowError): continue
+    if len(rows)<2: raise RuntimeError("Upstox returned fewer than two daily candles")
+    return {"candles":rows,"meta":{"currency":"INR","fullExchangeName":"NSE"},
+        "last_price":rows[-1]["close"],"previous_close":rows[-2]["close"],
+        "source":"Upstox historical daily candles"}
+
+
+def _equity_chart(symbol, range_value="1y"):
+    ticker = urllib.parse.quote(str(symbol).upper()+".NS", safe="")
+    errors=[]
+    for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
+        url=f"https://{host}/v8/finance/chart/{ticker}?range={range_value}&interval=1d&events=div%2Csplits"
+        try:
+            payload=_equity_fetch_json(url, timeout=12)
+            chart=payload.get("chart") or {}
+            if chart.get("error"): raise RuntimeError(str(chart["error"])[:140])
+            result=(chart.get("result") or [None])[0]
+            if not result: raise RuntimeError("No chart result returned")
+            stamps=result.get("timestamp") or []
+            quote=((result.get("indicators") or {}).get("quote") or [{}])[0]
+            adj=((result.get("indicators") or {}).get("adjclose") or [{}])
+            closes=quote.get("close") or []
+            rows=[]
+            for i,ts in enumerate(stamps):
+                vals={k:(quote.get(k) or [None]*len(stamps))[i] for k in ("open","high","low","close","volume")}
+                if vals["close"] is None: continue
+                try:
+                    rows.append({"date":datetime.fromtimestamp(int(ts),IST).date().isoformat(),
+                        "time":datetime.fromtimestamp(int(ts),IST).isoformat(),
+                        "open":float(vals["open"] or vals["close"]),"high":float(vals["high"] or vals["close"]),
+                        "low":float(vals["low"] or vals["close"]),"close":float(vals["close"]),
+                        "volume":float(vals["volume"] or 0)})
+                except (TypeError,ValueError,OverflowError): continue
+            if len(rows)<2: raise RuntimeError("Insufficient daily candles returned")
+            meta=result.get("meta") or {}
+            return {"candles":rows,"meta":meta,"last_price":meta.get("regularMarketPrice") or rows[-1]["close"],
+                    "previous_close":meta.get("chartPreviousClose") or (rows[-2]["close"] if len(rows)>1 else None),
+                    "source":"Yahoo Finance chart · delayed/indicative"}
+        except Exception as exc: errors.append(f"{host}: {type(exc).__name__}: {str(exc)[:120]}")
+    try:
+        return _equity_upstox_chart(symbol,range_value)
+    except Exception as exc:
+        errors.append(f"Upstox fallback: {type(exc).__name__}: {str(exc)[:140]}")
+    raise RuntimeError("; ".join(errors))
+
+def _equity_rsi(values, period=14):
+    if len(values)<=period: return None
+    gains=[]; losses=[]
+    for a,b in zip(values[-period-1:-1],values[-period:]):
+        d=b-a; gains.append(max(d,0)); losses.append(max(-d,0))
+    ag=sum(gains)/period; al=sum(losses)/period
+    if al==0: return 100.0 if ag>0 else 50.0
+    return 100-(100/(1+ag/al))
+
+def _equity_ema(values, period):
+    if len(values)<period: return None
+    k=2/(period+1); value=sum(values[:period])/period
+    for x in values[period:]: value=x*k+value*(1-k)
+    return value
+
+def _equity_indicators(candles):
+    closes=[float(x["close"]) for x in candles if x.get("close") is not None]
+    highs=[float(x["high"]) for x in candles if x.get("high") is not None]
+    lows=[float(x["low"]) for x in candles if x.get("low") is not None]
+    vols=[float(x.get("volume") or 0) for x in candles]
+    n=len(closes)
+    if n<2: return {}
+    def sma(period): return sum(closes[-period:])/period if n>=period else None
+    ema={p:_equity_ema(closes,p) for p in (9,20,50,100,200)}
+    rsi=_equity_rsi(closes,14)
+    ema12=_equity_ema(closes,12); ema26=_equity_ema(closes,26)
+    # MACD signal is computed from the complete EMA12-EMA26 sequence.
+    macd_series=[]
+    if n>=35:
+        e12=sum(closes[:12])/12; e26=sum(closes[:26])/26; k12=2/13; k26=2/27
+        for i,x in enumerate(closes):
+            if i>=11: e12=x*k12+e12*(1-k12) if i>11 else e12
+            if i>=25: e26=x*k26+e26*(1-k26) if i>25 else e26
+            if i>=25: macd_series.append(e12-e26)
+    macd=macd_series[-1] if macd_series else (ema12-ema26 if ema12 is not None and ema26 is not None else None)
+    signal=_equity_ema(macd_series,9) if len(macd_series)>=9 else None
+    tr=[]
+    for i in range(1,n):
+        tr.append(max(highs[i]-lows[i],abs(highs[i]-closes[i-1]),abs(lows[i]-closes[i-1])))
+    atr=sum(tr[-14:])/14 if len(tr)>=14 else (sum(tr)/len(tr) if tr else None)
+    avgvol=sum(vols[-20:])/min(20,len(vols)) if vols else 0
+    high52=max(highs[-min(252,len(highs)):]); low52=min(lows[-min(252,len(lows)):])
+    typical=[(float(x["high"])+float(x["low"])+float(x["close"]))/3 for x in candles]
+    vol20=sum(vols[-20:]); vwap20=(sum(typical[-20+i]*vols[-20+i] for i in range(min(20,len(vols))))/vol20) if vol20>0 else None
+    return {
+      "sma20":sma(20),"sma50":sma(50),"sma100":sma(100),"sma200":sma(200),
+      "ema9":ema[9],"ema20":ema[20],"ema50":ema[50],"ema200":ema[200],
+      "rsi14":rsi,"macd":macd,"macd_signal":signal,"macd_histogram":(macd-signal if macd is not None and signal is not None else None),
+      "atr14":atr,"atr_pct":(atr/closes[-1]*100 if atr and closes[-1] else None),
+      "relative_volume20":(vols[-1]/avgvol if avgvol>0 else None),
+      "volume_sma20":avgvol,"vwap20":vwap20,"high_52w":high52,"low_52w":low52,
+      "return_1d":(closes[-1]/closes[-2]-1)*100 if n>=2 and closes[-2] else None,
+      "return_1w":(closes[-1]/closes[-6]-1)*100 if n>=6 and closes[-6] else None,
+      "return_1m":(closes[-1]/closes[-22]-1)*100 if n>=22 and closes[-22] else None,
+      "return_3m":(closes[-1]/closes[-64]-1)*100 if n>=64 and closes[-64] else None,
+      "return_6m":(closes[-1]/closes[-127]-1)*100 if n>=127 and closes[-127] else None,
+      "trend":"Bullish" if ema[20] and ema[50] and closes[-1]>ema[20]>ema[50] else "Bearish" if ema[20] and ema[50] and closes[-1]<ema[20]<ema[50] else "Mixed",
+      "bars_used":n
+    }
+
+def _equity_fundamentals(symbol):
+    modules="price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,incomeStatementHistory,balanceSheetHistory,cashflowStatementHistory"
+    url=f"https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{urllib.parse.quote(symbol+'.NS',safe='')}?type=trailingMarketCap,trailingPE,forwardPE,priceToBook,returnOnEquity,returnOnAssets,totalRevenue,revenueGrowth,earningsGrowth,profitMargins,operatingMargins,grossMargins,debtToEquity,currentRatio,freeCashFlow& 기간=1y"
+    # quoteSummary is attempted first; chart metadata remains available if it is blocked.
+    for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
+        try:
+            data=_equity_fetch_json(f"https://{host}/v10/finance/quoteSummary/{urllib.parse.quote(symbol+'.NS',safe='')}?modules={modules}",timeout=9)
+            result=((data.get("quoteSummary") or {}).get("result") or [None])[0]
+            if not result: continue
+            def val(module,key):
+                obj=((result.get(module) or {}).get(key) or {})
+                return obj.get("raw",obj.get("fmt"))
+            profile=result.get("assetProfile") or {}
+            return {
+              "sector":profile.get("sector"),"industry":profile.get("industry"),"business_summary":profile.get("longBusinessSummary"),
+              "market_cap":val("price","marketCap"),"trailing_pe":val("summaryDetail","trailingPE"),
+              "forward_pe":val("summaryDetail","forwardPE"),"price_to_book":val("defaultKeyStatistics","priceToBook"),
+              "eps":val("defaultKeyStatistics","trailingEps"),"book_value":val("defaultKeyStatistics","bookValue"),
+              "dividend_yield":val("summaryDetail","dividendYield"),"beta":val("defaultKeyStatistics","beta"),
+              "revenue":val("financialData","totalRevenue"),"revenue_growth":val("financialData","revenueGrowth"),
+              "earnings_growth":val("financialData","earningsGrowth"),"gross_margin":val("financialData","grossMargins"),
+              "operating_margin":val("financialData","operatingMargins"),"profit_margin":val("financialData","profitMargins"),
+              "roe":val("financialData","returnOnEquity"),"roa":val("financialData","returnOnAssets"),
+              "debt_to_equity":val("financialData","debtToEquity"),"current_ratio":val("financialData","currentRatio"),
+              "free_cash_flow":val("financialData","freeCashflow"),
+              "financial_statements":{k:(
+                  next((v for v in (result.get(k) or {}).values() if isinstance(v,list)),[])
+                  if isinstance(result.get(k),dict) else (result.get(k) if isinstance(result.get(k),list) else [])
+              ) for k in ("incomeStatementHistory","balanceSheetHistory","cashflowStatementHistory")},
+              "source":"Yahoo Finance quoteSummary; coverage varies by company"
+            }
+        except Exception:
+            continue
+    return {"source":"Fundamentals unavailable from provider for this symbol","note":"Price history is available separately; fundamental fields are left blank when the provider does not return them."}
+
+@app.get("/api/customer/equity/universe")
+def customer_equity_universe(q: str = "", limit: int = 150, _: dict = Depends(_customer_auth)):
+    rows=_equity_universe()
+    q=str(q or "").strip().lower()
+    if q: rows=[x for x in rows if q in x["symbol"].lower() or q in x["name"].lower()]
+    return {"count":len(rows),"source":"NSE equity master" if len(rows)>len(_EQUITY_SEED) else "Fallback symbol directory; NSE master temporarily unavailable",
+            "stocks":rows[:max(1,min(int(limit or 150),500))],"as_of":datetime.now(IST).isoformat()}
+
+@app.get("/api/customer/equity/stock/{symbol}")
+def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
+    symbol=str(symbol or "").upper().strip()
+    if not re.fullmatch(r"[A-Z0-9&._-]{1,30}",symbol): raise HTTPException(status_code=400,detail="Invalid NSE symbol.")
+    key=symbol
+    now=time.time()
+    with _EQUITY_LOCK:
+        cached=_EQUITY_CACHE["stock"].get(key)
+        if cached and now-cached[0]<900: return cached[1]
+    universe={x["symbol"]:x for x in _equity_universe()}
+    if symbol not in universe: raise HTTPException(status_code=404,detail="Symbol was not found in the available NSE equity directory.")
+    try:
+        chart=_equity_chart(symbol,"1y")
+        candles=chart["candles"]; tech=_equity_indicators(candles)
+        fundamentals=_equity_fundamentals(symbol)
+        meta=chart.get("meta") or {}
+        previous=chart.get("previous_close")
+        price=float(chart.get("last_price") or candles[-1]["close"])
+        payload={"symbol":symbol,"name":universe[symbol]["name"],"sector":fundamentals.get("sector") or universe[symbol].get("sector"),
+          "industry":fundamentals.get("industry"),"last_price":price,
+          "change_pct":((price/float(previous)-1)*100 if previous else tech.get("return_1d")),
+          "currency":meta.get("currency") or "INR","exchange":meta.get("fullExchangeName") or "NSE",
+          "candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,
+          "source":chart["source"],"as_of":candles[-1]["time"],"data_note":"Yahoo Finance data may be delayed. Financial coverage varies by symbol; unavailable fields are not estimated."}
+        with _EQUITY_LOCK: _EQUITY_CACHE["stock"][key]=(now,payload)
+        return payload
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(status_code=502,detail=f"Could not load {symbol} market history: {str(exc)[:240]}")
+
+@app.get("/api/customer/equity/scan")
+def customer_equity_scan(period: str="next_day", sector: str="all", refresh: bool=False, _: dict = Depends(_customer_auth)):
+    period=str(period or "next_day").lower()
+    if period not in ("next_day","next_week","next_month"): raise HTTPException(status_code=400,detail="Choose next day, next week or next month.")
+    sector=str(sector or "all").strip()
+    cache_key=period+"|"+sector.lower()
+    now=time.time()
+    with _EQUITY_LOCK:
+        cached=_EQUITY_CACHE["scan"].get(cache_key)
+        if cached and now-cached[0]<600 and not refresh: return cached[1]
+    universe={x["symbol"]:x for x in _equity_universe()}
+    candidates=[s for s in _EQUITY_SEED if s in universe]
+    if not candidates: candidates=list(universe)[:40]
+    # Screen a diversified, liquid coverage set from NSE symbols. Unlike the
+    # previous Yahoo screener dependency, each stock is independently fetched.
+    candidates=candidates[:48]
+    results=[]; errors=[]
+    def fetch_one(sym):
+        try:
+            ch=_equity_chart(sym,"6mo")
+            tech=_equity_indicators(ch["candles"])
+            info=universe[sym]
+            return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),
+              "last_price":ch["last_price"],"change_pct":tech.get("return_1d"),
+              "week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),
+              "three_month_pct":tech.get("return_3m"),"six_month_pct":tech.get("return_6m"),
+              "rsi":tech.get("rsi14"),"relative_volume":tech.get("relative_volume20"),
+              "trend":tech.get("trend"),"as_of":ch["candles"][-1]["time"],"source":ch["source"]}
+        except Exception as exc:
+            return {"symbol":sym,"error":str(exc)[:160]}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for row in pool.map(fetch_one,candidates):
+            if row.get("error"): errors.append(row)
+            else: results.append(row)
+    if sector.lower() not in ("all",""):
+        results=[r for r in results if str(r.get("sector") or "Unclassified").lower()==sector.lower()]
+    if not results:
+        detail=(errors[0]["error"] if errors else "No matching stocks were returned.")
+        raise HTTPException(status_code=503,detail=f"Equity market history is unavailable for this scan. Provider detail: {detail}")
+    metric={"next_day":"change_pct","next_week":"week_pct","next_month":"month_pct"}[period]
+    def score(r):
+        ret=float(r.get(metric) or 0); rsi=float(r.get("rsi") or 50); rv=float(r.get("relative_volume") or 0)
+        trend=1 if r.get("trend")=="Bullish" else (-1 if r.get("trend")=="Bearish" else 0)
+        momentum=max(-10,min(10,ret))*3
+        rsi_score=2 if 50<=rsi<=68 else (0.5 if 40<=rsi<50 else -2 if rsi>75 or rsi<35 else 0)
+        volume_score=max(-1,min(2,(rv-1)*1.5))
+        return round(momentum+rsi_score+volume_score+trend*1.5,2)
+    for r in results: r["score"]=score(r)
+    results.sort(key=lambda x:x["score"],reverse=True)
+    payload={"period":period,"sector":sector,"rows":results[:40],"scanned":len(results),"failed":len(errors),
+      "as_of":datetime.now(IST).isoformat(),"source":"Yahoo Finance daily OHLCV · independent per-symbol requests",
+      "coverage_note":f"Scanned {len(results)} of {len(candidates)} liquid NSE coverage symbols in this refresh. NSE search directory may contain more shares; this is not an exhaustive scan of every NSE listing. Ranking uses historical momentum/technicals, not a prediction.",
+      "provider_note":"Yahoo Finance quotes may be delayed. Stocks with missing candles are excluded rather than assigned estimated values."}
+    with _EQUITY_LOCK: _EQUITY_CACHE["scan"][cache_key]=(now,payload)
+    return payload
 
 
 
