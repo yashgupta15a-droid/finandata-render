@@ -1162,7 +1162,24 @@ def _customer_broker_tables():
             status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
             realised_pnl REAL,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
+            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
+        """)
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_paper_orders(
+            paper_order_id TEXT PRIMARY KEY,
+            customer_id INTEGER NOT NULL,
+            account_key TEXT NOT NULL,
+            account_label TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            expiry TEXT NOT NULL,
+            strike REAL NOT NULL,
+            option_type TEXT NOT NULL CHECK(option_type IN ('CE','PE')),
+            action TEXT NOT NULL CHECK(action IN ('BUY','SELL')),
+            lots INTEGER NOT NULL,
+            order_type TEXT NOT NULL CHECK(order_type IN ('LIMIT','MARKET')),
+            limit_price REAL NOT NULL,
+            quote_ltp REAL,
+            status TEXT NOT NULL DEFAULT 'PAPER_ACCEPTED_NOT_FILLED',
+            created_at TEXT NOT NULL,
             FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
         )""")
 
@@ -1401,6 +1418,61 @@ def customer_order_preview(body: dict, customer: dict = Depends(_customer_auth))
     return {'preview_only':True,'symbol':str(body.get('symbol') or '')[:80], 'side':side,
             'quantity':qty,'limit_price':price,'estimated_value':qty*price,
             'message':'Preview only. No broker request was sent. Customer order execution is disabled.'}
+
+
+@app.get('/api/customer/paper-orders')
+def customer_paper_orders(customer: dict = Depends(_customer_auth)):
+    _customer_broker_tables()
+    with _db() as c:
+        rows=c.execute("""SELECT paper_order_id,account_key,account_label,symbol,expiry,strike,option_type,
+            action,lots,order_type,limit_price,quote_ltp,status,created_at
+            FROM portal_customer_paper_orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 100""",
+            (customer['customer_id'],)).fetchall()
+    return {'orders':[dict(r) for r in rows], 'updated_at':datetime.now(IST).isoformat(),
+            'note':'Customer-scoped paper ledger. PAPER_ACCEPTED_NOT_FILLED is a simulation record, not an exchange fill.'}
+
+
+@app.post('/api/customer/paper-orders')
+def customer_create_paper_order(body: dict, customer: dict = Depends(_customer_auth)):
+    # Deliberately paper-only: this endpoint never imports, invokes, or calls a broker order API.
+    if str(body.get('execution_mode') or '').lower() != 'paper':
+        raise HTTPException(status_code=403, detail='Live execution is disabled in the customer workspace.')
+    symbol=str(body.get('symbol') or '').upper().replace(' ','')
+    if symbol not in ('NIFTY','BANKNIFTY'):
+        raise HTTPException(status_code=400, detail='Supported underlyings: NIFTY and BANKNIFTY.')
+    expiry=str(body.get('expiry') or '')
+    try:
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',expiry): raise ValueError()
+        date.fromisoformat(expiry)
+        strike=float(body.get('strike')); lots=int(body.get('lots')); price=float(body.get('limit_price'))
+    except (TypeError,ValueError):
+        raise HTTPException(status_code=400, detail='Enter a valid expiry, strike, whole-number lots and price.')
+    option_type=str(body.get('option_type') or '').upper(); action=str(body.get('action') or '').upper()
+    order_type=str(body.get('order_type') or 'LIMIT').upper(); targets=body.get('targets')
+    if option_type not in ('CE','PE') or action not in ('BUY','SELL') or order_type not in ('LIMIT','MARKET'):
+        raise HTTPException(status_code=400, detail='Check option type, action and order type.')
+    if strike<=0 or lots<1 or lots>1000 or price<=0 or price>10000000:
+        raise HTTPException(status_code=400, detail='Check strike, lots and price limits.')
+    if not isinstance(targets,list) or not targets or len(set(map(str,targets)))!=len(targets):
+        raise HTTPException(status_code=400, detail='Select at least one unique target account.')
+    _customer_broker_tables()
+    with _db() as c:
+        rows=c.execute('SELECT broker,account_label FROM portal_customer_brokers WHERE customer_id=? AND active=1',
+                       (customer['customer_id'],)).fetchall()
+        allowed={r['broker']:r['account_label'] or r['broker'] for r in rows}
+        allowed['PAPER_LEDGER']='Finandata Paper Ledger'
+        unknown=[str(t).upper() for t in targets if str(t).upper() not in allowed]
+        if unknown: raise HTTPException(status_code=403, detail='One or more selected accounts are not connected to this customer.')
+        ids=[]; now=datetime.now(IST).isoformat()
+        for target in targets:
+            key=str(target).upper(); pid=secrets.token_hex(4).upper(); ids.append(pid)
+            c.execute("""INSERT INTO portal_customer_paper_orders(paper_order_id,customer_id,account_key,account_label,
+                symbol,expiry,strike,option_type,action,lots,order_type,limit_price,quote_ltp,status,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_ACCEPTED_NOT_FILLED',?)""",
+                (pid,customer['customer_id'],key,allowed[key],symbol,expiry,strike,option_type,action,lots,
+                 order_type,price,body.get('quote_ltp'),now))
+    return {'ok':True,'paper_order_ids':ids,'paper_order_id':ids[0],
+            'message':f'{len(ids)} paper order record(s) saved locally. No broker request was sent; no fill is implied.'}
 
 
 @app.get("/healthz")
