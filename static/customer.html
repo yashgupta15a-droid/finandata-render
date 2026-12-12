@@ -82,6 +82,32 @@ body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),v
 @media(max-width:1050px){.overview-admin-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.macrogrid{grid-template-columns:repeat(2,minmax(0,1fr))}.customer-overview-marketgrid{grid-template-columns:1fr}}
 @media(max-width:650px){.overview-admin-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.overview-admin-stats .card{padding:12px;min-height:96px}.statvalue{font-size:19px}.macrogrid{grid-template-columns:1fr 1fr;gap:8px}.macrocard{padding:11px}.macrovalue{font-size:18px}.customer-pnl-grid{grid-template-columns:1fr}.customer-vix-grid{grid-template-columns:1fr}.customer-overview-lower{grid-template-columns:1fr}.customer-chart-card .chart{height:210px}}
 
+
+/* Readability and market-colour system */
+:root{--positive:#35d3a0;--negative:#ff777f;--neutral:#a9bad0;--surface:#0b192a}
+.num,.statvalue,.macrovalue,.overview-chart-price,.metric b,.tick strong{font-variant-numeric:tabular-nums lining-nums;letter-spacing:-.025em}
+.positive,.tone-up{color:var(--positive)!important}.negative,.tone-down{color:var(--negative)!important}.tone-flat{color:var(--neutral)!important}
+.overview-admin-stats .card{background:linear-gradient(145deg,#14263d,#0e1c2e);border-color:#2b425f;box-shadow:0 8px 24px #0002;transition:transform .16s,border-color .16s}
+.overview-admin-stats .card:hover,.macrocard:hover{transform:translateY(-2px);border-color:#48617f}
+.statvalue{font-size:25px;line-height:1.15;margin:5px 0 7px}.statnote{max-width:32ch}
+.overview-pnl-card{background:linear-gradient(145deg,#13243a,#0e1a2b)}
+.customer-pnl-grid{gap:12px}.customer-pnl-grid .metric{min-height:102px;display:flex;flex-direction:column;justify-content:center;gap:8px;background:linear-gradient(145deg,#0b1a2c,#0d2031);border-color:#2b415c}
+.customer-pnl-grid .metric b{font-size:clamp(20px,2vw,27px);line-height:1.2;overflow-wrap:anywhere}
+.customer-pnl-grid .metric small:last-child{letter-spacing:0;text-transform:none;font-size:10px;line-height:1.4}
+.macrogrid{gap:13px}.macrocard{background:linear-gradient(155deg,#14263c,#0d1a2b);border-color:#2a405c;box-shadow:0 8px 24px #0002;transition:transform .16s,border-color .16s;display:flex;flex-direction:column;min-height:178px}
+.macrohead>div{min-width:0}.macrohead b{font-size:13px;letter-spacing:.04em}.macrovalue{font-size:clamp(21px,2vw,27px);line-height:1.1;margin:17px 0 6px;overflow-wrap:anywhere}
+.macrochange{font-size:12px;line-height:1.4;min-height:18px}.macrochange.positive{color:var(--positive)}.macrochange.negative{color:var(--negative)}
+.macrocard .badge{white-space:nowrap;font-size:9px;padding:4px 7px;border-radius:20px;background:#182b40;border:1px solid #354b65;color:#a9bad0}.macrocard .badge.ok{color:var(--positive);border-color:#27634f;background:#102b27}.macrocard .badge.bad{color:var(--negative);border-color:#75404a;background:#301c27}
+.macrometa{margin-top:auto;padding-top:12px;border-top:1px solid #263a52;font-size:10px;line-height:1.55;color:#91a4bd}
+.customer-tech-card .metric{min-height:76px;display:flex;flex-direction:column;justify-content:space-between;gap:8px}.customer-tech-card .metric b{font-size:19px;line-height:1.15}
+#trendBadge{border-radius:20px;padding:5px 9px}.trend-bullish{color:var(--positive)!important;background:#102b27!important;border:1px solid #27634f}.trend-bearish{color:var(--negative)!important;background:#301c27!important;border:1px solid #75404a}.trend-neutral{color:var(--neutral)!important;background:#182b40!important;border:1px solid #354b65}
+.customer-vix-grid .metric{padding:14px;background:linear-gradient(145deg,#102238,#0b192a);border-color:#2b405a;min-height:105px;display:flex;flex-direction:column;justify-content:center;gap:8px}.customer-vix-grid .metric b{font-size:clamp(16px,1.5vw,21px);line-height:1.2;white-space:nowrap}.customer-vix-grid .metric small:last-child{font-size:10px;letter-spacing:0;color:#a8bad0}
+.customer-chart-card,.customer-tech-card{box-shadow:0 10px 28px #0002}.overview-chart-price{font-size:29px;line-height:1.15}.tick em.positive{color:var(--positive)}.tick em.negative{color:var(--negative)}
+.sectiontitle{gap:12px;align-items:center}.sectiontitle h3{margin:0}.footerhint{border-top:1px solid #263b56;padding-top:11px;margin-top:13px}
+@media(max-width:1050px){.macrogrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:650px){.macrogrid{grid-template-columns:1fr 1fr}.macrocard{min-height:165px;padding:12px}.macrovalue{font-size:19px}.macrohead b{font-size:11px}.macrocard .badge{font-size:8px}.customer-vix-grid .metric b{font-size:16px}.customer-pnl-grid .metric{min-height:88px}.overview-admin-stats .card{min-height:102px}}
+@media(max-width:390px){.macrogrid{grid-template-columns:1fr}.overview-admin-stats{grid-template-columns:1fr 1fr}.macrocard{min-height:150px}}
+
 </style></head><body><div class="shell">
 <aside class="sidebar" id="sidebar"><div class="brand"><span class="mark">F</span>FINAN<span>DATA</span></div><div class="navlabel">MARKET MONITOR</div><nav class="nav">
 <button class="active" data-page="overview"><span class="ico">▦</span>Overview</button><button data-page="charts"><span class="ico">⌁</span>Charts &amp; Technicals</button><button data-page="chain"><span class="ico">⌗</span>Option Chain</button><button data-page="global"><span class="ico">◎</span>Global Markets</button><button data-page="news"><span class="ico">◷</span>Market Intelligence</button>
@@ -179,14 +205,17 @@ body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),v
 <div class="footer">FINANDATA CUSTOMER WORKSPACE · YOUR ACCOUNT DATA ONLY · ORDER EXECUTION DISABLED</div></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let currentPage='overview';
-function n(v,d=2){if(v===null||v===undefined||v==='')return '—';let x=Number(v);return Number.isFinite(x)?x.toLocaleString('en-IN',{maximumFractionDigits:d}):String(v)}
-function pct(v){if(v===null||v===undefined)return '—';return (Number(v)>0?'+':'')+n(v,2)+'%'}
-function changeText(q){if(!q||q.error)return q?.error||'Quote unavailable';let x=Number(q.net_change||0),p=Number(q.percent_change||0);return `${x>=0?'+':''}${n(x)} (${pct(p)})`}
+function hasNum(v){return v!==null&&v!==undefined&&v!==''&&Number.isFinite(Number(v))}
+function n(v,d=2){if(!hasNum(v))return '—';return Number(v).toLocaleString('en-IN',{minimumFractionDigits:0,maximumFractionDigits:d})}
+function signed(v,d=2){if(!hasNum(v))return '—';const x=Number(v);return (x>0?'+':x<0?'−':'')+n(Math.abs(x),d)}
+function tone(v){if(!hasNum(v)||Number(v)===0)return 'tone-flat';return Number(v)>0?'positive':'negative'}
+function pct(v){return hasNum(v)?signed(v,2)+'%':'—'}
+function changeText(q){if(!q||q.error)return 'Quote unavailable';const x=q.net_change,p=q.percent_change;if(!hasNum(x)&&!hasNum(p))return 'Change unavailable';return `${hasNum(x)?signed(x,2):'—'} (${pct(p)})`}
 async function api(url){let r=await fetch(url,{credentials:'same-origin',cache:'no-store'});if(r.status===401||r.status===403){location.replace('/customer/login');throw Error('Sign-in required')}let d=await r.json();if(!r.ok)throw Error(d.detail||'Request failed');return d}
 function showPage(p){currentPage=p;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+p));document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x.dataset.page===p));$('crumb').textContent=({overview:'Overview',charts:'Market Charts',chain:'Option Chain',strategy:'Strategy Lab',positions:'Position P&L',desk:'Order Desk',profile:'Profile & Brokers',global:'Global Markets',news:'Market Intelligence'})[p];$('sidebar').classList.remove('open');if(p==='charts')loadMarket();if(p==='chain')loadExpiries();if(p==='global')loadGlobal();if(p==='news')loadNews();if(p==='positions')loadPositions();if(p==='profile')loadProfile()}
 document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.page)));document.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.goto)));$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
 function drawChart(id,candles){let svg=$(id);if(!candles?.length){svg.innerHTML='<text x="50%" y="50%" fill="#8ea1ba" text-anchor="middle">No chart data available</text>';return}let vals=candles.map(x=>Number(x.close)).filter(Number.isFinite);if(!vals.length)return;let lo=Math.min(...vals),hi=Math.max(...vals),pad=(hi-lo)*.12||1,w=id==='mainChart'?1100:900,h=id==='mainChart'?300:270;let pts=vals.map((v,i)=>`${30+i*(w-60)/Math.max(vals.length-1,1)},${h-25-(v-lo+pad*.15)/(hi-lo+pad*.3)*(h-55)}`).join(' ');let y1=h-25-(hi-lo+pad*.15)/(hi-lo+pad*.3)*(h-55),y2=h-25-(lo-lo+pad*.15)/(hi-lo+pad*.3)*(h-55);svg.innerHTML=`<line x1="30" y1="${h-25}" x2="${w-20}" y2="${h-25}" stroke="#263b56"/><line x1="30" y1="${y1}" x2="${w-20}" y2="${y1}" stroke="#263b56" stroke-dasharray="4 5"/><line x1="30" y1="${y2}" x2="${w-20}" y2="${y2}" stroke="#263b56" stroke-dasharray="4 5"/><polyline points="${pts}" fill="none" stroke="#d8b56d" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/><text x="34" y="15" fill="#8ea1ba" font-size="11">${n(hi)}</text><text x="34" y="${h-32}" fill="#8ea1ba" font-size="11">${n(lo)}</text>`}
-async function loadTicker(){try{let d=await api('/api/customer/ticker');let names=[['nifty','NIFTY 50'],['india_vix','INDIA VIX'],['banknifty','BANK NIFTY']];$('ticker').innerHTML=names.map(([k,label])=>{let q=d.quotes?.[k]||{};return `<div class="tick"><small>${label}</small><strong>${n(q.last_price)}</strong><em>${changeText(q)}</em></div>`}).join('');let a=d.quotes?.nifty||{},b=d.quotes?.india_vix||{},c=d.quotes?.banknifty||{};$('niftyValue').textContent=n(a.last_price);$('niftyChange').textContent=changeText(a);$('vixValue').textContent=n(b.last_price);$('vixChange').textContent=changeText(b);$('bankValue').textContent=n(c.last_price);$('bankChange').textContent=changeText(c);let now=new Date(),mins=now.getHours()*60+now.getMinutes();$('marketState').textContent=now.getDay()>0&&now.getDay()<6&&mins>=555&&mins<=930?'MARKET HOURS':'MARKET CLOSED';if(d.updated_at)$('overviewStamp').dataset.tickerUpdated=d.updated_at}catch(e){console.warn(e)}}
+async function loadTicker(){try{let d=await api('/api/customer/ticker');let names=[['nifty','NIFTY 50'],['india_vix','INDIA VIX'],['banknifty','BANK NIFTY']];$('ticker').innerHTML=names.map(([k,label])=>{let q=d.quotes?.[k]||{};return `<div class="tick"><small>${label}</small><strong>${n(q.last_price)}</strong><em class="${tone(q.net_change)}">${changeText(q)}</em></div>`}).join('');let a=d.quotes?.nifty||{},b=d.quotes?.india_vix||{},c=d.quotes?.banknifty||{};$('niftyValue').textContent=n(a.last_price);$('niftyChange').textContent=changeText(a);$('vixValue').textContent=n(b.last_price);$('vixChange').textContent=changeText(b);$('bankValue').textContent=n(c.last_price);$('bankChange').textContent=changeText(c);let now=new Date(),mins=now.getHours()*60+now.getMinutes();$('marketState').textContent=now.getDay()>0&&now.getDay()<6&&mins>=555&&mins<=930?'MARKET HOURS':'MARKET CLOSED';if(d.updated_at)$('overviewStamp').dataset.tickerUpdated=d.updated_at}catch(e){console.warn(e)}}
 async function loadMarket(){let symbol=$('chartSymbol').value,interval=$('chartInterval').value;try{let d=await api(`/api/customer/market?symbol=${symbol}&interval=${interval}`);$('chartTitle').textContent=symbol==='NIFTY'?'NIFTY 50':'BANK NIFTY';$('chartLtp').textContent=n(d.ltp);drawChart('mainChart',d.candles);$('chartStamp').textContent=`Last candle: ${d.candle_time||'—'} · Updated ${d.as_of||'—'}`;let t=d.technicals||{};$('cEma20').textContent=n(t.ema20);$('cEma50').textContent=n(t.ema50);$('cRsi').textContent=n(t.rsi14);$('cVwap').textContent=n(t.vwap);$('cTrend').textContent=`Trend: ${t.trend||'—'}`;if(currentPage==='overview'&&symbol==='NIFTY'){$('ema20').textContent=n(t.ema20);$('ema50').textContent=n(t.ema50);$('rsi').textContent=n(t.rsi14);$('vwap').textContent=n(t.vwap);$('trend').textContent=t.trend||'—';$('overviewStamp').textContent=`Last candle: ${d.candle_time||'—'} · ${d.as_of||''}`;drawChart('overviewChart',d.candles);let lv=d.levels||{};$('levels').textContent=Object.entries(lv).map(([k,v])=>`${k}: ${n(v)}`).join(' · ')||'Levels unavailable'}}catch(e){$('chartStamp').textContent=e.message}}
 async function loadOverview(){
  try{
@@ -196,7 +225,7 @@ async function loadOverview(){
    api('/api/customer/market-overview').catch(e=>({indices:[],error:e.message}))
   ]);
   const t=d.technicals||{};
-  $('ema20').textContent=n(t.ema20);$('ema50').textContent=n(t.ema50);$('rsi').textContent=n(t.rsi14);$('vwap').textContent=n(t.vwap);$('trend').textContent=t.trend||'—';$('trendBadge').textContent=t.trend||'—';
+  $('ema20').textContent=n(t.ema20);$('ema50').textContent=n(t.ema50);$('rsi').textContent=n(t.rsi14);$('vwap').textContent=n(t.vwap);$('trend').textContent=t.trend||'—';$('trendBadge').textContent=t.trend||'—';$('trendBadge').className='badge '+(/bull/i.test(t.trend||'')?'trend-bullish':/bear/i.test(t.trend||'')?'trend-bearish':'trend-neutral');$('trend').className=/bull/i.test(t.trend||'')?'positive':/bear/i.test(t.trend||'')?'negative':'muted';
   $('overviewLtp').textContent=n(d.ltp);
   $('overviewStamp').textContent=`Last candle: ${d.candle_time||'—'} · Updated ${d.as_of||'—'} · Interval ${d.interval||$('overviewInterval').value}m`;
   $('levels').textContent=Object.entries(d.levels||{}).map(([k,v])=>`${k}: ${n(v)}`).join(' · ')||'No confirmed pivot levels returned by the current feed.';
@@ -204,7 +233,7 @@ async function loadOverview(){
   const spot=Number(ticker.quotes?.nifty?.last_price??d.ltp),vix=Number(ticker.quotes?.india_vix?.last_price);
   if(Number.isFinite(spot)&&spot>0&&Number.isFinite(vix)&&vix>0){
    $('customerVixMeta').textContent=`NIFTY ${n(spot)} · India VIX ${n(vix)} · ${ticker.updated_at?'Quote '+ticker.updated_at:'Latest available quote'} · 1σ estimate`;
-   $('customerVixRanges').innerHTML=[['1 trading day',1],['1 trading week',5],['1 trading month',21]].map(([label,days])=>{const move=spot*(vix/100)*Math.sqrt(days/252);return `<div class="metric"><small>${label}</small><b>${n(spot-move,0)} – ${n(spot+move,0)}</b><small>±${n(move,1)} pts (${n(move/spot*100,2)}%)</small></div>`}).join('');
+   $('customerVixRanges').innerHTML=[['1 trading day',1],['1 trading week',5],['1 trading month',21]].map(([label,days])=>{const move=spot*(vix/100)*Math.sqrt(days/252);return `<div class="metric"><small>${label}</small><b>${n(spot-move,0)} <span class="muted">–</span> ${n(spot+move,0)}</b><small>Range width ±${n(move,1)} pts <span class="muted">(${n(move/spot*100,2)}%)</span></small></div>`}).join('');
   }else{$('customerVixMeta').textContent='Expected range unavailable: valid NIFTY and India VIX quotes are required.';$('customerVixRanges').innerHTML=['1 trading day','1 trading week','1 trading month'].map(x=>`<div class="metric"><small>${x}</small><b>Unavailable</b></div>`).join('')}
   renderCustomerMacro(global);
   await loadCustomerOverviewStats();
@@ -218,15 +247,19 @@ function renderCustomerMacro(d){
   ['10-YEAR YIELD','US Treasury',d.us10y,'Yahoo Finance / FRED · Snapshot or official daily observation']
  ];
  const cards=definitions.map(([name,segment,x,source])=>{
-  x=x||{};const price=x.last_price,chg=x.change,pct=x.change_pct,ok=price!==null&&price!==undefined&&price!==''&&Number.isFinite(Number(price));const up=Number(chg)>=0;
-  const value=ok?(name==='10-YEAR YIELD'?`${n(price,3)}%`:n(price)):'Unavailable';
-  const change=Number.isFinite(Number(chg))?`${up?'▲':'▼'} ${n(chg)}${name==='10-YEAR YIELD'?' pp':''}${Number.isFinite(Number(pct))?` (${up?'+':''}${n(pct,2)}%)`:''}`:'—';
+  x=x||{};const price=x.last_price,chg=x.change,p=x.change_pct;
+  const ok=hasNum(price),hasChange=hasNum(chg)||hasNum(p),up=hasNum(chg)?Number(chg)>0:(hasNum(p)?Number(p)>0:false);
+  const value=ok?(name==='10-YEAR YIELD'?`${n(price,3)}%`:n(price,2)):'Unavailable';
+  const delta=name==='10-YEAR YIELD'?`${signed(chg,3)} pp`:`${signed(chg,2)}`;
+  const change=hasChange?`${up?'▲':(hasNum(chg)&&Number(chg)<0)||(hasNum(p)&&Number(p)<0)?'▼':'•'} ${delta}${hasNum(p)?` (${pct(p)})`:''}`:'Change unavailable';
   const status=ok?'Quote received':(x.error?'Feed issue':'Unavailable');
   const extra=[x.expiry?`Expiry ${x.expiry}`:'',x.frequency||'',x.feed_latency||'',x.as_of||x.timestamp||''].filter(Boolean).join(' · ');
-  return `<div class="macrocard"><div class="macrohead"><div><div class="macrotitle">${esc(segment)}</div><b>${esc(name)}</b></div><span class="badge">${status}</span></div><div class="macrovalue">${value}</div><div class="macrochange ${Number.isFinite(Number(chg))?(up?'positive':'negative'):''}">${change}</div><div class="macrometa">${esc(x.source||source)}${extra?' · '+esc(extra):''}${x.error?' · '+esc(x.error):''}</div></div>`;
+  const safeError=x.error?'Feed details: '+String(x.error):'';
+  const detail=ok?(x.source||source):'Check market-data connection';
+  return `<div class="macrocard"><div class="macrohead"><div><div class="macrotitle">${esc(segment)}</div><b>${esc(name)}</b></div><span class="badge ${ok?'ok':'bad'}">${status}</span></div><div class="macrovalue ${hasNum(chg)?tone(chg):'tone-flat'}">${value}</div><div class="macrochange ${hasChange?tone(hasNum(chg)?chg:p):'tone-flat'}">${change}</div><div class="macrometa" ${safeError?`title="${esc(safeError)}"`:''}>${esc(detail)}${extra?' · '+esc(extra):''}${safeError?' · Details available on hover':''}</div></div>`;
  });
  $('customerMacroGrid').innerHTML=cards.join('');
-} 
+}
 async function loadCustomerOverviewStats(){
  const jobs=await Promise.allSettled([api('/api/customer/profile'),api('/api/customer/news?limit=60&sort=latest&scope=all&hours=48'),api('/api/customer/broker-positions'),api('/api/customer/paper-positions')]);
  const profile=jobs[0].status==='fulfilled'?jobs[0].value:{};const news=jobs[1].status==='fulfilled'?jobs[1].value:{};const brokers=profile.brokers||{};
@@ -236,7 +269,7 @@ async function loadCustomerOverviewStats(){
  if(jobs[2].status==='fulfilled')for(const b of (jobs[2].value.brokers||[])){for(const p of (b.positions||[])){if(p.realised!==null&&p.realised!==undefined){realised+=Number(p.realised)||0;hasReal=true}if(p.unrealised!==null&&p.unrealised!==undefined){unrealised+=Number(p.unrealised)||0;hasUnreal=true}}}
  if(jobs[3].status==='fulfilled')for(const p of (jobs[3].value.positions||[])){if(p.status==='CLOSED'&&p.realised_pnl!==null&&p.realised_pnl!==undefined){realised+=Number(p.realised_pnl)||0;hasReal=true}if(p.status==='OPEN'&&p.unrealised_pnl!==null&&p.unrealised_pnl!==undefined){unrealised+=Number(p.unrealised_pnl)||0;hasUnreal=true}}
  const r=hasReal?realised:null,u=hasUnreal?unrealised:null,total=r!==null||u!==null?(r||0)+(u||0):null;
- $('customerOverviewPnl').innerHTML=`<div class="metric"><small>Combined P&amp;L</small><b>${total===null?'Unavailable':money(total)}</b><small>${total===null?'No personal P&L data returned':'Realised + unrealised · available data'}</small></div><div class="metric"><small>Realised P&amp;L</small><b>${r===null?'Unavailable':money(r)}</b><small>${r===null?'Partial / unavailable coverage':'Your account data'}</small></div><div class="metric"><small>Unrealised P&amp;L</small><b>${u===null?'Unavailable':money(u)}</b><small>${u===null?'Partial / unavailable coverage':'Your open positions'}</small></div>`;
+ $('customerOverviewPnl').innerHTML=`<div class="metric"><small>Combined P&amp;L</small><b class="${total===null?'tone-flat':tone(total)}">${total===null?'Unavailable':money(total)}</b><small>${total===null?'No personal P&L data returned':'Realised + unrealised · available data'}</small></div><div class="metric"><small>Realised P&amp;L</small><b class="${r===null?'tone-flat':tone(r)}">${r===null?'Unavailable':money(r)}</b><small>${r===null?'Partial / unavailable coverage':'Your account data'}</small></div><div class="metric"><small>Unrealised P&amp;L</small><b class="${u===null?'tone-flat':tone(u)}">${u===null?'Unavailable':money(u)}</b><small>${u===null?'Partial / unavailable coverage':'Your open positions'}</small></div>`;
  $('customerPnlUpdated').textContent='Updated '+new Date().toLocaleString('en-IN',{timeZone:'Asia/Kolkata',hour12:false});
 }
 async function loadExpiries(){try{let d=await api('/api/customer/expiries?symbol='+$('chainSymbol').value);$('chainExpiry').innerHTML='<option value="">Choose expiry</option>'+d.expiries.map(x=>`<option value="${x}">${x}</option>`).join('')}catch(e){console.warn(e)}}
@@ -253,7 +286,7 @@ $('chartSymbol').onchange=loadMarket;$('chartInterval').onchange=loadMarket;$('l
 $('logout').onclick=async()=>{await fetch('/api/customer/logout',{method:'POST',credentials:'same-origin'});location.replace('/customer/login')};$('clock').textContent=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(new Date())+' IST';
 
 async function postApi(url,method,body){let r=await fetch(url,{method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});let d=await r.json();if(!r.ok)throw Error(d.detail||'Request failed');return d}
-function money(v){return v===null||v===undefined?'—':'₹'+n(v,2)}
+function money(v){return hasNum(v)?(Number(v)<0?'−':'')+'₹'+n(Math.abs(Number(v)),2):'Unavailable'}
 async function loadProfile(){try{let d=await api('/api/customer/profile');for(let [broker,id] of [['UPSTOX','upstoxStatus'],['ZERODHA','zerodhaStatus']]){let x=d.brokers?.[broker];$(id).textContent=x?.connected?`Connected · ${x.account_label||broker} · validated ${x.last_validated_at||'—'}`:'Not connected';} $('profileInfo').textContent=d.zerodha_token_note||''}catch(e){$('profileInfo').textContent=e.message}}
 async function saveBroker(broker,body){try{let d=await postApi('/api/customer/broker/'+broker,'PUT',body);alert(d.message);if(broker==='UPSTOX')$('upstoxToken').value='';else $('kiteAccessToken').value='';await loadProfile()}catch(e){alert(e.message)}}
 $('saveUpstox').onclick=()=>saveBroker('UPSTOX',{analytics_token:$('upstoxToken').value});$('saveZerodha').onclick=()=>saveBroker('ZERODHA',{api_key:$('kiteApiKey').value,access_token:$('kiteAccessToken').value});
