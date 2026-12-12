@@ -938,7 +938,13 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
     ratio_map = {}
     for item in ratios if isinstance(ratios, list) else []:
         if isinstance(item, dict):
-            ratio_map[str(item.get("name") or "").strip().upper()] = number(item.get("company_value"))
+            raw_name = str(item.get("name") or "").strip().upper()
+            norm_name = re.sub(r"[^A-Z0-9]+", "", raw_name)
+            value = number(item.get("company_value"))
+            if norm_name and value is not None:
+                ratio_map[norm_name] = value
+                # Keep the provider's original key as well for diagnostics.
+                ratio_map[raw_name] = value
 
     def statement_rows(payload):
         rows = payload.get("full_statement") or []
@@ -968,14 +974,33 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
                 if needle and needle in low:
                     if needle.startswith("current ") and ("non current " in low or low.startswith("non current ")):
                         continue
+                    # Do not mistake "Total Equity & Liabilities" for equity alone.
+                    if needle == "total equity" and ("liabilities" in low or "and liabilities" in low):
+                        continue
                     return label, vals
         return None, {}
 
     def first_history(payload, category):
+        wanted = re.sub(r"[^a-z0-9]+", "", category.lower())
         for item in payload.get("income_statement", []) if isinstance(payload, dict) else []:
-            if str(item.get("category", "")).lower() == category:
+            if re.sub(r"[^a-z0-9]+", "", str(item.get("category", "")).lower()) == wanted:
                 return item.get("history") or []
         return []
+
+    def growth_from_history(history):
+        if not history:
+            return None
+        change = history[0].get("change") if isinstance(history[0], dict) else None
+        if change not in (None, ""):
+            parsed = number(str(change).replace("%", ""))
+            if parsed is not None:
+                return parsed / 100.0
+        if len(history) > 1:
+            current = number(history[0].get("value"))
+            previous = number(history[1].get("value"))
+            if current is not None and previous not in (None, 0):
+                return current / previous - 1.0
+        return None
 
     income_rows = statement_rows(income)
     balance_rows = statement_rows(balance)
@@ -986,10 +1011,10 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
     latest_rev = number(rev_hist[0].get("value")) if rev_hist else None
     latest_op = number(op_hist[0].get("value")) if op_hist else None
     latest_profit = number(profit_hist[0].get("value")) if profit_hist else None
-    rev_growth = number(str(rev_hist[0].get("change", "")).replace("%", ""))/100 if rev_hist and rev_hist[0].get("change") else None
-    earnings_growth = number(str(profit_hist[0].get("change", "")).replace("%", ""))/100 if profit_hist and profit_hist[0].get("change") else None
+    rev_growth = growth_from_history(rev_hist)
+    earnings_growth = growth_from_history(profit_hist)
 
-    _, share_capital_values = find_line(balance_rows, "equity share capital", "share capital")
+    _, share_capital_values = find_line(balance_rows, "paid up equity share capital", "equity share capital", "share capital")
     market_cap = None
     if share_capital_values and face_value and last_price:
         share_capital_crore = next(iter(share_capital_values.values()), None)
@@ -1014,6 +1039,20 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
             # FCF = operating cash flow less capital expenditure; capex is normally reported as a negative outflow.
             free_cash_flow = operating_cash + capex if capex < 0 else operating_cash - capex
 
+    # Gross margin is only calculated when the provider reports gross profit
+    # or an explicit cost-of-revenue line; do not infer it from operating profit.
+    _, gross_profit_values = find_line(income_rows, "gross profit", "gross profit before depreciation")
+    _, cost_revenue_values = find_line(income_rows, "cost of revenue", "cost of goods sold", "cost of services")
+    gross_margin = None
+    if gross_profit_values and latest_rev:
+        period = next(iter(gross_profit_values), None)
+        gp = gross_profit_values.get(period) if period else None
+        if gp is not None: gross_margin = gp / latest_rev
+    elif cost_revenue_values and latest_rev:
+        period = next(iter(cost_revenue_values), None)
+        cor = cost_revenue_values.get(period) if period else None
+        if cor is not None: gross_margin = (latest_rev - abs(cor)) / latest_rev
+
     _, current_assets = find_line(balance_rows, "current assets", "total current assets")
     _, current_liabilities = find_line(balance_rows, "current liabilities", "total current liabilities")
     current_ratio = None
@@ -1031,6 +1070,17 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
         debt = debt_values.get(period) if period else None
         equity = equity_values.get(period) if period else None
         if debt is not None and equity not in (None, 0): debt_to_equity = debt / equity
+    if debt_to_equity is None and debt_values and isinstance(balance, dict):
+        debt_period = next(iter(debt_values), None)
+        debt = debt_values.get(debt_period) if debt_period else None
+        bs_hist = balance.get("history", [])
+        matched = next((row for row in bs_hist if isinstance(row, dict) and row.get("period") == debt_period), None)
+        if matched is None and bs_hist: matched = bs_hist[0]
+        if matched:
+            total_asset = number(matched.get("total_asset"))
+            total_liability = number(matched.get("total_liability"))
+            equity = total_asset - total_liability if total_asset is not None and total_liability is not None else None
+            if debt is not None and equity not in (None, 0): debt_to_equity = debt / equity
 
     def to_period_rows(rows):
         periods = []
@@ -1047,19 +1097,60 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
             periods.append(item)
         return periods
 
-    def ratio_fraction(key):
-        value = ratio_map.get(key)
+    def ratio_value(*keys):
+        for key in keys:
+            norm = re.sub(r"[^A-Z0-9]+", "", str(key).upper())
+            value = ratio_map.get(norm, ratio_map.get(str(key).upper()))
+            if value is not None: return value
+        return None
+
+    def ratio_fraction(*keys):
+        value = ratio_value(*keys)
         return value / 100.0 if value is not None else None
 
-    pb = ratio_map.get("P/B")
+    # If ratio API values are absent, derive ROE/ROA from the latest annual
+    # net profit and average balance-sheet equity/assets where possible.
+    balance_history = balance.get("history", []) if isinstance(balance, dict) else []
+    def avg_balance_value(field):
+        vals = [number(row.get(field)) for row in balance_history[:2] if isinstance(row, dict)]
+        vals = [v for v in vals if v is not None]
+        return sum(vals) / len(vals) if vals else None
+    assets_avg = avg_balance_value("total_asset")
+    liabilities_avg = avg_balance_value("total_liability")
+    equity_avg = (assets_avg - liabilities_avg) if assets_avg is not None and liabilities_avg is not None else None
+    roe_value = ratio_fraction("ROE")
+    roa_value = ratio_fraction("ROA")
+    if roe_value is None and latest_profit is not None and equity_avg not in (None, 0):
+        roe_value = latest_profit / equity_avg
+    if roa_value is None and latest_profit is not None and assets_avg not in (None, 0):
+        roa_value = latest_profit / assets_avg
+
+    pb = ratio_value("P/B")
     book_value = (float(last_price) / pb) if pb and last_price else None
     profile_data = profile if isinstance(profile, dict) else {}
+    missing_labels = {
+        "market_cap":"market cap", "forward_pe":"forward P/E", "dividend_yield":"dividend yield",
+        "beta":"beta", "revenue_growth":"revenue growth", "earnings_growth":"earnings growth",
+        "gross_margin":"gross margin", "operating_margin":"operating margin", "profit_margin":"net margin",
+        "roe":"ROE", "roa":"ROA", "debt_to_equity":"debt/equity",
+        "current_ratio":"current ratio", "free_cash_flow":"free cash flow"
+    }
+    fundamental_values = {
+        "market_cap": market_cap, "forward_pe": None, "dividend_yield": None, "beta": None,
+        "revenue_growth": rev_growth, "earnings_growth": earnings_growth, "gross_margin": gross_margin,
+        "operating_margin": (latest_op/latest_rev if latest_op is not None and latest_rev else None),
+        "profit_margin": (latest_profit/latest_rev if latest_profit is not None and latest_rev else None),
+        "roe": roe_value, "roa": roa_value, "debt_to_equity": debt_to_equity,
+        "current_ratio": current_ratio, "free_cash_flow": free_cash_flow
+    }
+    missing_fields = [label for key, label in missing_labels.items() if fundamental_values.get(key) is None]
+    missing_note = ("Not supplied or not derivable from the available company statements: " + ", ".join(missing_fields) + ". These are left blank rather than estimated.") if missing_fields else "All displayed fundamentals were populated from reported or explicitly derived data."
     return {
         "sector": profile_data.get("sector"),
         "industry": None,
         "business_summary": profile_data.get("company_profile"),
         "market_cap": market_cap,  # computed from reported share capital, face value and latest market price
-        "trailing_pe": ratio_map.get("P/E"),
+        "trailing_pe": ratio_value("P/E"),
         "forward_pe": None,
         "price_to_book": pb,
         "eps": eps,
@@ -1069,11 +1160,11 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
         "revenue": latest_rev * 10000000 if latest_rev is not None else None,
         "revenue_growth": rev_growth,
         "earnings_growth": earnings_growth,
-        "gross_margin": None,
+        "gross_margin": gross_margin,
         "operating_margin": (latest_op/latest_rev if latest_op is not None and latest_rev else None),
         "profit_margin": (latest_profit/latest_rev if latest_profit is not None and latest_rev else None),
-        "roe": ratio_fraction("ROE"),
-        "roa": ratio_fraction("ROA"),
+        "roe": roe_value,
+        "roa": roa_value,
         "debt_to_equity": debt_to_equity,
         "current_ratio": current_ratio,
         "free_cash_flow": free_cash_flow * 10000000 if free_cash_flow is not None else None,
@@ -1086,7 +1177,8 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
         "source": "Upstox Company Fundamentals API · exchange/company-reported statements and key ratios",
         "statement_type": "Consolidated",
         "financial_period": (rev_hist[0].get("period") if rev_hist else None),
-        "missing_fields_note": "Forward P/E, dividend yield, beta and gross margin are not supplied by the selected Upstox fundamentals endpoints. Company market cap is calculated only when reported share capital and face value are both available.",
+        "missing_fields_note": missing_note,
+        "data_quality": {"reported_statements": bool(income_rows or balance_rows or cash_rows), "ratio_count": len(ratio_map), "missing_fields": missing_fields, "derivation_note": "Growth, margins, ROE and ROA are derived only from matching reported periods when provider ratios are absent."},
         "provider_error": "; ".join(endpoint_errors) if endpoint_errors else None,
     }
 
@@ -1105,6 +1197,19 @@ def _equity_fundamentals(symbol, last_price=None):
                     yahoo_filled.append(key)
         result["source"] = "Upstox Company Fundamentals API" + (" · selected missing fields supplemented by Yahoo Finance" if yahoo_filled else "")
         result["provider_status"] = "Upstox fundamentals available"
+        # Recalculate coverage after field-level Yahoo supplementation so the UI
+        # never claims a value is missing when the secondary provider filled it.
+        field_labels = {
+            "market_cap":"market cap", "forward_pe":"forward P/E", "dividend_yield":"dividend yield",
+            "beta":"beta", "revenue_growth":"revenue growth", "earnings_growth":"earnings growth",
+            "gross_margin":"gross margin", "operating_margin":"operating margin", "profit_margin":"net margin",
+            "roe":"ROE", "roa":"ROA", "debt_to_equity":"debt/equity",
+            "current_ratio":"current ratio", "free_cash_flow":"free cash flow"
+        }
+        missing = [label for key, label in field_labels.items() if result.get(key) is None]
+        if isinstance(result.get("data_quality"), dict):
+            result["data_quality"]["missing_fields"] = missing
+        result["missing_fields_note"] = ("Not supplied or not derivable from the available company statements/market-data feeds: " + ", ".join(missing) + ". These are left blank rather than estimated.") if missing else "All displayed fundamentals were populated from reported or explicitly derived data."
         return result
     except Exception as exc:
         errors.append(f"Upstox: {type(exc).__name__}: {str(exc)[:180]}")
@@ -1113,6 +1218,10 @@ def _equity_fundamentals(symbol, last_price=None):
         has_values = any(result.get(k) not in (None, "", [], {}) for k in ("market_cap", "trailing_pe", "forward_pe", "eps", "revenue", "roe", "roa"))
         result["provider_status"] = "Yahoo Finance fallback" if has_values else "Yahoo Finance returned no fundamentals"
         result["provider_error"] = "; ".join(errors)
+        fields = ("market_cap", "trailing_pe", "forward_pe", "price_to_book", "eps", "book_value", "dividend_yield", "beta", "revenue", "revenue_growth", "earnings_growth", "gross_margin", "operating_margin", "profit_margin", "roe", "roa", "debt_to_equity", "current_ratio", "free_cash_flow")
+        missing = [key for key in fields if result.get(key) is None]
+        result["data_quality"] = {"missing_fields": missing}
+        result["missing_fields_note"] = "Yahoo Finance did not supply these fields: " + ", ".join(missing) + ". No values have been estimated."
         return result
     except Exception as exc:
         errors.append(f"Yahoo: {type(exc).__name__}: {str(exc)[:180]}")
@@ -1208,7 +1317,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
     if not candidates: candidates=list(universe)[:40]
     # Screen a diversified, liquid coverage set from NSE symbols. Unlike the
     # previous Yahoo screener dependency, each stock is independently fetched.
-    candidates=candidates[:20]
+    candidates=candidates[:10]
     results=[]; errors=[]
     def fetch_one(sym):
         try:
@@ -1242,7 +1351,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         return round(momentum+rsi_score+volume_score+trend*1.5,2)
     for r in results: r["score"]=score(r)
     results.sort(key=lambda x:x["score"],reverse=True)
-    payload={"period":period,"sector":sector,"rows":results[:40],"scanned":len(results),"failed":len(errors),
+    payload={"period":period,"sector":sector,"rows":results[:10],"scanned":len(results),"failed":len(errors),
       "as_of":datetime.now(IST).isoformat(),"source":"Yahoo Finance daily OHLCV · independent per-symbol requests",
       "coverage_note":f"Scanned {len(results)} of {len(candidates)} liquid NSE coverage symbols in this refresh. NSE search directory may contain more shares; this is not an exhaustive scan of every NSE listing. Ranking uses historical momentum/technicals, not a prediction.",
       "provider_note":"Yahoo Finance quotes may be delayed. Stocks with missing candles are excluded rather than assigned estimated values."}

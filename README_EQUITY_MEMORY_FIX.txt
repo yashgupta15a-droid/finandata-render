@@ -1,24 +1,42 @@
-FINANDATA EQUITY RESEARCH - RENDER 512 MB MEMORY FIX
+FINANDATA EQUITY RESEARCH - 10 STOCK / FUNDAMENTALS COVERAGE UPDATE
 
 Files in this package:
 - web_ui.py
 - static/customer.html
 
-Root cause:
-Render reported that instance wpnrs exceeded its 512 MB memory limit and was
-terminated. The Equity Research scanner was concurrently fetching 48 stocks
-with six worker threads. Its Upstox fallback also decompressed and parsed the
-entire NSE instrument master into memory and retained every instrument row.
+Scanner / memory changes:
+1. Equity Research now scans a maximum of 10 selected liquid NSE stocks per run.
+2. Scan concurrency remains limited to 2 workers.
+3. Upstox NSE instrument master is streamed incrementally; only selected symbols are retained.
+4. Per-stock detail cache remains capped at 12 entries; scan cache at 6 entries.
+5. Frontend displays the 10-stock scan scope and fundamental data coverage count.
 
-Changes:
-1. Equity scan coverage reduced from 48 to 20 liquid coverage symbols per run.
-2. Scan concurrency reduced from 6 worker threads to 2.
-3. Upstox NSE instrument master is now read incrementally from the gzip stream.
-   Only the symbols used by the Equity Research coverage set are retained.
-4. Per-stock detail cache is capped at 12 recent entries.
-5. Scan-result cache is capped at 6 entries.
-6. Retains the earlier frontend diagnostic that detects HTML/text responses
-   instead of throwing the unhelpful JSON parse error.
+Fundamentals improvements:
+1. Upstox Company Fundamentals API remains the primary source for company profile,
+   key ratios and consolidated income statement, balance sheet and cash-flow data.
+2. Yahoo Finance remains a secondary field-level fallback for values not returned
+   by Upstox (e.g. market cap, forward P/E, dividend yield and beta when available).
+3. Revenue and earnings growth are calculated from consecutive reported periods
+   when the provider's change percentage is absent.
+4. ROE and ROA are derived from reported net profit and average balance-sheet values
+   only when the Upstox key-ratio response does not supply them.
+5. Gross margin is derived only when gross profit or cost-of-revenue line items are
+   explicitly reported. It is not guessed from operating margin.
+6. Debt/equity and current ratio use reported statement line items where available.
+7. Missing fields are listed explicitly in the UI; values are never fabricated.
+8. Official NSE corporate financial-results filings are the verification reference
+   for reported company statements. Upstox and Yahoo are the automated data feeds.
+
+Important data limitations:
+- Forward P/E, dividend yield and beta are market-derived metrics, not financial
+  statement line items; they may remain unavailable if Yahoo does not supply them.
+- Gross margin may remain unavailable for service companies when gross profit or
+  cost-of-revenue is not separately reported.
+- Market cap may remain unavailable if Yahoo does not return it and the official
+  instrument/statement data does not expose a usable paid-up share count.
+- NSE publishes filings for verification; this patch does not scrape NSE's website
+  or claim that every XBRL filing is automatically ingested.
+- The scan covers 10 selected liquid symbols, not every NSE-listed company.
 
 Deployment:
 1. Extract this ZIP.
@@ -27,9 +45,6 @@ Deployment:
 4. Commit and push, then redeploy the existing Render Web Service.
 5. Do not replace main.py, Background Worker files, broker modules, or env vars.
 
-Important:
-- Scanner coverage is now 20 selected liquid NSE symbols per scan, not the full
-  NSE listing. This is a deliberate memory/safety trade-off for the 512 MB plan.
-- No live Render test or live Upstox provider test was possible here.
-- The patch does not change order placement, broker authentication, risk checks,
-  Upstox/Zerodha trading, or copy-trading logic.
+No live Render or live provider API test was possible in this build environment.
+No broker authentication, order placement, risk checks, Upstox/Zerodha trading,
+or copy-trading code was intentionally changed.
