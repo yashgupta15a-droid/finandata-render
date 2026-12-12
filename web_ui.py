@@ -135,28 +135,18 @@ def _quote_payload(market_service, instrument_key):
         return item
     raise RuntimeError("No last price returned by Upstox for this instrument.")
 
-def _normalise_market_quote(item, fallback_previous_close=None):
-    """Normalise an Upstox quote and derive change from a known prior close."""
+def _normalise_market_quote(item):
     last = float(item["last_price"])
-    ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
-    previous_close = (
-        ohlc.get("close")
-        or item.get("previous_close")
-        or item.get("prev_close")
-        or item.get("close_price")
-        or item.get("cp")
-        or fallback_previous_close
-    )
     net = item.get("net_change")
-    if net is None and previous_close not in (None, 0, "0"):
-        net = last - float(previous_close)
+    if net is None:
+        close = (item.get("ohlc") or {}).get("close")
+        net = last - float(close) if close not in (None, 0, "0") else None
     net = float(net) if net is not None else None
-    # Use the actual prior close as the percentage denominator whenever known.
-    prev = float(previous_close) if previous_close not in (None, 0, "0") else (last - net if net is not None else None)
+    prev = last - net if net is not None else None
     pct = (net / prev * 100) if net is not None and prev not in (None, 0) else None
     return {"last_price": last, "change": net, "change_pct": pct,
-            "open": ohlc.get("open"), "high": ohlc.get("high"),
-            "low": ohlc.get("low"), "previous_close": prev,
+            "open": (item.get("ohlc") or {}).get("open"), "high": (item.get("ohlc") or {}).get("high"),
+            "low": (item.get("ohlc") or {}).get("low"), "previous_close": (item.get("ohlc") or {}).get("close"),
             "timestamp": item.get("timestamp") or item.get("last_trade_time")}
 
 
@@ -600,28 +590,10 @@ def customer_ticker(_: dict = Depends(_customer_auth)):
     payload = index_ticker(_=None)
     safe = {"updated_at": payload.get("updated_at"), "quotes": {}}
     for name, item in (payload.get("quotes") or {}).items():
-        item = item if isinstance(item, dict) else {}
-        # index_ticker() normalises Upstox quotes to change/change_pct, while
-        # the customer dashboard reads net_change/percent_change. Map the
-        # values explicitly so the public customer API does not drop them.
-        net_change = item.get("net_change")
-        if net_change is None:
-            net_change = item.get("change")
-        percent_change = item.get("percent_change")
-        if percent_change is None:
-            percent_change = item.get("change_pct")
-        safe_item = {
-            "last_price": item.get("last_price"),
-            "net_change": net_change,
-            "percent_change": percent_change,
-            "previous_close": item.get("previous_close"),
-            "volume": item.get("volume"),
-            "average_price": item.get("average_price"),
-            "oi": item.get("oi"),
-            "timestamp": item.get("timestamp"),
-            "error": item.get("error"),
+        safe["quotes"][name] = {
+            k: item.get(k) for k in ("last_price", "net_change", "percent_change", "volume", "average_price", "oi", "timestamp", "error")
+            if k in item
         }
-        safe["quotes"][name] = {k: v for k, v in safe_item.items() if v is not None}
     return safe
 
 
@@ -638,50 +610,15 @@ def customer_chain(symbol: str = "NIFTY", expiry: str = "",
     safe_fields = ("ltp", "last_price", "bid_price", "ask_price", "bid_qty", "ask_qty",
                    "volume", "oi", "open_interest", "iv", "implied_volatility",
                    "delta", "gamma", "theta", "vega", "change", "change_percent")
-    # Shared market-data snapshots let the research UI calculate OI change between
-    # successive chain loads without reading or exposing any customer broker data.
-    with _db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS customer_option_oi_snapshots (
-            symbol TEXT NOT NULL, expiry TEXT NOT NULL, strike REAL NOT NULL,
-            option_type TEXT NOT NULL, trading_date TEXT NOT NULL,
-            oi REAL NOT NULL, captured_at TEXT NOT NULL,
-            PRIMARY KEY(symbol,expiry,strike,option_type,trading_date)
-        )""")
-    now = datetime.now(IST)
-    trading_date = now.date().isoformat()
     data = []
-    with _db() as c:
-        for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
-            strike = float(row.get("strike_price") or 0)
-            item = {"strike": strike}
-            for side, opt_type in (("ce", "CE"), ("pe", "PE")):
-                raw = option_desk._opt(row, opt_type) or {}
-                safe = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
-                current_oi = safe.get("oi", safe.get("open_interest"))
-                try:
-                    current_oi = float(current_oi) if current_oi is not None else None
-                except (TypeError, ValueError):
-                    current_oi = None
-                if current_oi is not None:
-                    previous = c.execute("SELECT oi FROM customer_option_oi_snapshots WHERE symbol=? AND expiry=? AND strike=? AND option_type=? AND trading_date=?",
-                                          (sym, expiry, strike, opt_type, trading_date)).fetchone()
-                    if previous:
-                        delta_oi = current_oi - float(previous[0])
-                        safe["oi_change"] = delta_oi
-                        safe["oi_change_pct"] = (delta_oi / float(previous[0]) * 100.0) if float(previous[0]) else None
-                    else:
-                        safe["oi_change"] = None
-                        safe["oi_change_pct"] = None
-                    c.execute("INSERT INTO customer_option_oi_snapshots(symbol,expiry,strike,option_type,trading_date,oi,captured_at) VALUES(?,?,?,?,?,?,?) "
-                              "ON CONFLICT(symbol,expiry,strike,option_type,trading_date) DO UPDATE SET oi=excluded.oi,captured_at=excluded.captured_at",
-                              (sym, expiry, strike, opt_type, trading_date, current_oi, now.isoformat()))
-                else:
-                    safe["oi_change"] = None
-                    safe["oi_change_pct"] = None
-                item[side] = safe
-            data.append(item)
+    for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
+        item = {"strike": float(row.get("strike_price") or 0)}
+        for side, opt_type in (("ce", "CE"), ("pe", "PE")):
+            raw = option_desk._opt(row, opt_type) or {}
+            item[side] = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
+        data.append(item)
     return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
-            "as_of": now.isoformat(), "rows": data}
+            "as_of": datetime.now(IST).isoformat(), "rows": data}
 
 
 # Customer Strategy Lab: isolated, research-only option analytics.
@@ -1197,24 +1134,7 @@ def _customer_broker_tables():
             status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
             realised_pnl REAL,
             created_at TEXT NOT NULL,
-            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
-        """)
-        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_paper_orders(
-            paper_order_id TEXT PRIMARY KEY,
-            customer_id INTEGER NOT NULL,
-            account_key TEXT NOT NULL,
-            account_label TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            expiry TEXT NOT NULL,
-            strike REAL NOT NULL,
-            option_type TEXT NOT NULL CHECK(option_type IN ('CE','PE')),
-            action TEXT NOT NULL CHECK(action IN ('BUY','SELL')),
-            lots INTEGER NOT NULL,
-            order_type TEXT NOT NULL CHECK(order_type IN ('LIMIT','MARKET')),
-            limit_price REAL NOT NULL,
-            quote_ltp REAL,
-            status TEXT NOT NULL DEFAULT 'PAPER_ACCEPTED_NOT_FILLED',
-            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
             FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
         )""")
 
@@ -1252,7 +1172,11 @@ def _customer_broker_http(broker: str, credentials: dict, path: str) -> dict:
     if path not in allowed.get(broker, set()):
         raise HTTPException(status_code=403, detail='This broker operation is not available in customer mode.')
     if broker == 'UPSTOX':
-        token = credentials.get('analytics_token', '')
+        # Customer-owned standard OAuth access token. Do not use the admin
+        # account token, admin SOCKS tunnel, or Analytics Token in this path.
+        # Upstox standard read-only portfolio endpoints do not require the
+        # Analytics Token's account-API static-IP arrangement.
+        token = credentials.get('access_token', '')
         host = 'https://api.upstox.com'
         headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'Api-Version': '2.0'}
     else:
@@ -1269,9 +1193,14 @@ def _customer_broker_http(broker: str, credentials: dict, path: str) -> dict:
             raise HTTPException(status_code=502, detail='Broker did not return a successful response.')
         return payload.get('data', payload)
     except HTTPError as exc:
-        # Do not forward raw provider response or credentials to the browser/log.
-        if exc.code in (401, 403):
-            raise HTTPException(status_code=401, detail='Broker token is invalid or expired. Update it in Profile.')
+        # Distinguish authentication failures from permissions/IP/API-policy
+        # failures. Never forward raw provider payloads or credentials.
+        if exc.code == 401:
+            raise HTTPException(status_code=401, detail='Upstox rejected this customer access token (401). Generate a fresh standard OAuth access token and save it again.')
+        if exc.code == 403:
+            raise HTTPException(status_code=403, detail='Upstox denied this account request (403). Check the token type, account/API permissions and Upstox app approval. This does not by itself mean the token is expired.')
+        if exc.code == 429:
+            raise HTTPException(status_code=429, detail='Upstox rate limit reached. Wait briefly before refreshing positions.')
         raise HTTPException(status_code=502, detail=f'Broker service returned HTTP {exc.code}. Try again later.')
     except (URLError, TimeoutError, ValueError):
         raise HTTPException(status_code=502, detail='Unable to retrieve broker data. Check the connection and try again.')
@@ -1294,6 +1223,7 @@ def customer_profile(customer: dict = Depends(_customer_auth)):
                               'connected_at': r['connected_at'], 'last_validated_at': r['last_validated_at'],
                               'last_error': r['last_error']} for r in rows}
     return {'customer': {'full_name': customer['full_name'], 'email': customer['email']}, 'brokers': brokers,
+            'upstox_token_note': 'Use your own standard Upstox OAuth access token for read-only positions and holdings. Standard access tokens normally expire daily; refresh and save when required.',
             'zerodha_token_note': 'Kite access tokens normally expire daily; update after broker login.'}
 
 
@@ -1303,9 +1233,11 @@ def customer_save_broker(broker: str, body: dict, customer: dict = Depends(_cust
     if broker not in ('UPSTOX','ZERODHA'):
         raise HTTPException(status_code=404, detail='Supported brokers: Upstox and Zerodha.')
     if broker == 'UPSTOX':
-        creds = {'analytics_token': str(body.get('analytics_token') or '').strip()}
-        if len(creds['analytics_token']) < 20:
-            raise HTTPException(status_code=400, detail='Enter your Upstox Analytics Token.')
+        creds = {'access_token': str(body.get('access_token') or '').strip()}
+        if len(creds['access_token']) < 20:
+            if str(body.get('analytics_token') or '').strip():
+                raise HTTPException(status_code=400, detail='This customer connection expects a standard Upstox OAuth access token, not an Analytics Token. Analytics Tokens have separate static-IP requirements for account-specific APIs.')
+            raise HTTPException(status_code=400, detail='Enter your own standard Upstox OAuth access token.')
         profile = _customer_broker_http(broker, creds, '/v2/user/profile')
         label = str(profile.get('user_name') or profile.get('user_id') or 'Upstox account')[:100]
     else:
@@ -1453,61 +1385,6 @@ def customer_order_preview(body: dict, customer: dict = Depends(_customer_auth))
     return {'preview_only':True,'symbol':str(body.get('symbol') or '')[:80], 'side':side,
             'quantity':qty,'limit_price':price,'estimated_value':qty*price,
             'message':'Preview only. No broker request was sent. Customer order execution is disabled.'}
-
-
-@app.get('/api/customer/paper-orders')
-def customer_paper_orders(customer: dict = Depends(_customer_auth)):
-    _customer_broker_tables()
-    with _db() as c:
-        rows=c.execute("""SELECT paper_order_id,account_key,account_label,symbol,expiry,strike,option_type,
-            action,lots,order_type,limit_price,quote_ltp,status,created_at
-            FROM portal_customer_paper_orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 100""",
-            (customer['customer_id'],)).fetchall()
-    return {'orders':[dict(r) for r in rows], 'updated_at':datetime.now(IST).isoformat(),
-            'note':'Customer-scoped paper ledger. PAPER_ACCEPTED_NOT_FILLED is a simulation record, not an exchange fill.'}
-
-
-@app.post('/api/customer/paper-orders')
-def customer_create_paper_order(body: dict, customer: dict = Depends(_customer_auth)):
-    # Deliberately paper-only: this endpoint never imports, invokes, or calls a broker order API.
-    if str(body.get('execution_mode') or '').lower() != 'paper':
-        raise HTTPException(status_code=403, detail='Live execution is disabled in the customer workspace.')
-    symbol=str(body.get('symbol') or '').upper().replace(' ','')
-    if symbol not in ('NIFTY','BANKNIFTY'):
-        raise HTTPException(status_code=400, detail='Supported underlyings: NIFTY and BANKNIFTY.')
-    expiry=str(body.get('expiry') or '')
-    try:
-        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',expiry): raise ValueError()
-        date.fromisoformat(expiry)
-        strike=float(body.get('strike')); lots=int(body.get('lots')); price=float(body.get('limit_price'))
-    except (TypeError,ValueError):
-        raise HTTPException(status_code=400, detail='Enter a valid expiry, strike, whole-number lots and price.')
-    option_type=str(body.get('option_type') or '').upper(); action=str(body.get('action') or '').upper()
-    order_type=str(body.get('order_type') or 'LIMIT').upper(); targets=body.get('targets')
-    if option_type not in ('CE','PE') or action not in ('BUY','SELL') or order_type not in ('LIMIT','MARKET'):
-        raise HTTPException(status_code=400, detail='Check option type, action and order type.')
-    if strike<=0 or lots<1 or lots>1000 or price<=0 or price>10000000:
-        raise HTTPException(status_code=400, detail='Check strike, lots and price limits.')
-    if not isinstance(targets,list) or not targets or len(set(map(str,targets)))!=len(targets):
-        raise HTTPException(status_code=400, detail='Select at least one unique target account.')
-    _customer_broker_tables()
-    with _db() as c:
-        rows=c.execute('SELECT broker,account_label FROM portal_customer_brokers WHERE customer_id=? AND active=1',
-                       (customer['customer_id'],)).fetchall()
-        allowed={r['broker']:r['account_label'] or r['broker'] for r in rows}
-        allowed['PAPER_LEDGER']='Finandata Paper Ledger'
-        unknown=[str(t).upper() for t in targets if str(t).upper() not in allowed]
-        if unknown: raise HTTPException(status_code=403, detail='One or more selected accounts are not connected to this customer.')
-        ids=[]; now=datetime.now(IST).isoformat()
-        for target in targets:
-            key=str(target).upper(); pid=secrets.token_hex(4).upper(); ids.append(pid)
-            c.execute("""INSERT INTO portal_customer_paper_orders(paper_order_id,customer_id,account_key,account_label,
-                symbol,expiry,strike,option_type,action,lots,order_type,limit_price,quote_ltp,status,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_ACCEPTED_NOT_FILLED',?)""",
-                (pid,customer['customer_id'],key,allowed[key],symbol,expiry,strike,option_type,action,lots,
-                 order_type,price,body.get('quote_ltp'),now))
-    return {'ok':True,'paper_order_ids':ids,'paper_order_id':ids[0],
-            'message':f'{len(ids)} paper order record(s) saved locally. No broker request was sent; no fill is implied.'}
 
 
 @app.get("/healthz")
@@ -1790,54 +1667,6 @@ def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
             "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
 
 
-def _yahoo_usdinr_latest():
-    """Return the latest published USD/INR spot observation when futures data is absent.
-
-    Uses Yahoo Finance's daily chart history so a quote remains available outside
-    market hours; the observation timestamp and delayed/non-live status are explicit.
-    """
-    symbol = "USDINR=X"
-    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           + urllib.parse.quote(symbol, safe="") + "?range=5d&interval=1d")
-    request = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0 Finandata/9.9", "Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=8) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    chart = payload.get("chart", {})
-    if chart.get("error"):
-        raise RuntimeError(str(chart["error"])[:160])
-    result = (chart.get("result") or [None])[0]
-    if not result:
-        raise RuntimeError("Yahoo Finance returned no USD/INR history")
-    timestamps = result.get("timestamp") or []
-    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
-    closes = quote.get("close") or []
-    observations = [(ts, float(close)) for ts, close in zip(timestamps, closes)
-                    if ts is not None and isinstance(close, (int, float))]
-    if not observations:
-        # Some Yahoo responses expose the current snapshot but omit daily candles.
-        meta = result.get("meta") or {}
-        price = meta.get("regularMarketPrice")
-        stamp = meta.get("regularMarketTime")
-        if price is None:
-            raise RuntimeError("No recent USD/INR price is available from Yahoo Finance")
-        observations = [(stamp or int(time.time()), float(price))]
-    stamp, price = observations[-1]
-    previous = observations[-2][1] if len(observations) > 1 else None
-    change = price - previous if previous is not None else None
-    change_pct = (change / previous * 100.0) if previous else None
-    return {
-        "last_price": price, "previous_close": previous, "change": change,
-        "change_pct": change_pct,
-        "as_of": datetime.fromtimestamp(stamp, IST).isoformat(),
-        "timestamp": datetime.fromtimestamp(stamp, IST).isoformat(),
-        "source": "Yahoo Finance · USD/INR spot",
-        "frequency": "Latest available daily spot quote; delayed and not a real-time futures price",
-        "symbol": "USD/INR spot (USDINR=X)",
-        "note": "Showing the latest available spot price because the Upstox USDINR futures quote is unavailable."
-    }
-
-
 def _fred_dgs10_latest():
     """Fallback to the official daily FRED DGS10 series; never label it intraday."""
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
@@ -1871,13 +1700,7 @@ def global_macro_quotes(_: str = Depends(_auth)):
         cached = _GLOBAL_MACRO_CACHE.get("payload")
         if cached and now - _GLOBAL_MACRO_CACHE.get("loaded_at", 0) < 60:
             return cached
-        result = {"updated_at": datetime.now(IST).isoformat(), "us10y": None, "usd_inr": None}
-        try:
-            result["usd_inr"] = _yahoo_usdinr_latest()
-        except Exception as exc:
-            result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}",
-                                 "source": "Yahoo Finance · USD/INR spot",
-                                 "frequency": "Latest available quote unavailable"}
+        result = {"updated_at": datetime.now(IST).isoformat(), "us10y": None}
         try:
             result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury", scale=0.1)
         except Exception as exc:
@@ -2093,21 +1916,7 @@ def index_ticker(_: str = Depends(_auth)):
         for name, key in keys.items():
             item = _extract_market_quote(data, key)
             if item and item.get("last_price") is not None:
-                # Some Upstox index quote snapshots provide LTP but omit both
-                # net_change and OHLC close. In that case use the prior
-                # trading-session close from the daily-candle endpoint.
-                normalized = _normalise_market_quote(item)
-                if normalized.get("change") is None:
-                    try:
-                        daily = market_service.fetch_daily_candles(key, lookback_days=7) or []
-                        # fetch_daily_candles returns oldest-to-newest. The
-                        # penultimate close is the previous session's close.
-                        if len(daily) >= 2:
-                            prior_close = float(daily[-2][4])
-                            normalized = _normalise_market_quote(item, fallback_previous_close=prior_close)
-                    except Exception as candle_exc:
-                        normalized["change_error"] = f"Daily close fallback unavailable: {type(candle_exc).__name__}"
-                result["quotes"][name] = {**normalized, "instrument_key": key}
+                result["quotes"][name] = {**_normalise_market_quote(item), "instrument_key": key}
             else:
                 result["quotes"][name] = {"error": "No quote returned for this index.", "instrument_key": key}
     except Exception as exc:
@@ -2117,203 +1926,9 @@ def index_ticker(_: str = Depends(_auth)):
     return result
 
 
-def _customer_technical_indicators(candles):
-    """Calculate read-only OHLCV indicators from chronological candles."""
-    closes = [float(x["close"]) for x in candles]
-    highs = [float(x["high"]) for x in candles]
-    lows = [float(x["low"]) for x in candles]
-    opens = [float(x["open"]) for x in candles]
-    volumes = [max(0.0, float(x.get("volume") or 0)) for x in candles]
-    n = len(closes)
-
-    def sma(values, period):
-        return sum(values[-period:]) / period if len(values) >= period else None
-
-    def ema_series(values, period):
-        out = [None] * len(values)
-        if len(values) < period:
-            return out
-        value = sum(values[:period]) / period
-        out[period - 1] = value
-        alpha = 2.0 / (period + 1.0)
-        for i in range(period, len(values)):
-            value = alpha * values[i] + (1.0 - alpha) * value
-            out[i] = value
-        return out
-
-    def last_valid(values):
-        return next((x for x in reversed(values) if x is not None), None)
-
-    def rsi_value(values, period=14):
-        if len(values) <= period:
-            return None
-        changes = [values[i] - values[i-1] for i in range(1, len(values))]
-        gains = [max(x, 0.0) for x in changes]
-        losses = [max(-x, 0.0) for x in changes]
-        avg_gain = sum(gains[:period]) / period
-        avg_loss = sum(losses[:period]) / period
-        for i in range(period, len(gains)):
-            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-        if avg_loss == 0:
-            return 100.0 if avg_gain else 50.0
-        return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
-
-    def true_ranges():
-        out=[]
-        for i in range(n):
-            prev = closes[i-1] if i else closes[i]
-            out.append(max(highs[i]-lows[i], abs(highs[i]-prev), abs(lows[i]-prev)))
-        return out
-
-    tr = true_ranges()
-    def wilder_last(values, period):
-        if len(values) < period:
-            return None
-        value = sum(values[:period]) / period
-        for x in values[period:]:
-            value = (value * (period - 1) + x) / period
-        return value
-
-    atr14 = wilder_last(tr, 14)
-    # Trend averages
-    trend = {f"sma{p}": sma(closes, p) for p in (20, 50, 100, 200)}
-    ema_values = {p: last_valid(ema_series(closes, p)) for p in (9, 20, 21, 50, 100, 200)}
-    trend.update({f"ema{p}": value for p, value in ema_values.items()})
-
-    # MACD (12, 26, 9)
-    e12, e26 = ema_series(closes, 12), ema_series(closes, 26)
-    macd_series = [((a-b) if a is not None and b is not None else None) for a,b in zip(e12,e26)]
-    valid_macd = [x for x in macd_series if x is not None]
-    macd_signal_series = ema_series(valid_macd, 9)
-    macd_line = valid_macd[-1] if valid_macd else None
-    macd_signal = last_valid(macd_signal_series)
-    macd_hist = macd_line - macd_signal if macd_line is not None and macd_signal is not None else None
-
-    # Stochastic oscillator
-    stoch_k = stoch_d = None
-    if n >= 14:
-        ks=[]
-        for i in range(max(13, n-2), n):
-            hh=max(highs[i-13:i+1]); ll=min(lows[i-13:i+1])
-            ks.append(50.0 if hh == ll else 100.0*(closes[i]-ll)/(hh-ll))
-        stoch_k = ks[-1] if ks else None
-        stoch_d = sum(ks[-3:])/len(ks[-3:]) if len(ks)>=3 else None
-
-    # CCI(20), Williams %R(14), ROC(12)
-    cci = None
-    if n >= 20:
-        typical=[(highs[i]+lows[i]+closes[i])/3 for i in range(n-20,n)]
-        mean=sum(typical)/20
-        md=sum(abs(x-mean) for x in typical)/20
-        cci=(typical[-1]-mean)/(0.015*md) if md else 0.0
-    williams = None
-    if n >= 14:
-        hh=max(highs[-14:]); ll=min(lows[-14:])
-        williams=-50.0 if hh == ll else -100.0*(hh-closes[-1])/(hh-ll)
-    roc = (closes[-1]/closes[-13]-1.0)*100.0 if n >= 13 and closes[-13] else None
-
-    # Money Flow Index(14)
-    mfi = None
-    if n >= 15 and sum(volumes[-15:]) > 0:
-        pos=neg=0.0
-        for i in range(n-14,n):
-            tp=(highs[i]+lows[i]+closes[i])/3
-            prev_tp=(highs[i-1]+lows[i-1]+closes[i-1])/3
-            flow=tp*volumes[i]
-            if tp > prev_tp: pos += flow
-            elif tp < prev_tp: neg += flow
-        mfi=100.0 if neg == 0 and pos > 0 else (50.0 if neg == 0 else 100.0-100.0/(1.0+pos/neg))
-
-    # Directional movement / ADX (14), using Wilder smoothing.
-    adx = plus_di = minus_di = None
-    if n >= 28:
-        plus_dm=[]; minus_dm=[]
-        for i in range(1,n):
-            up=highs[i]-highs[i-1]; down=lows[i-1]-lows[i]
-            plus_dm.append(up if up > down and up > 0 else 0.0)
-            minus_dm.append(down if down > up and down > 0 else 0.0)
-        sm_tr=sum(tr[1:15]); sm_plus=sum(plus_dm[:14]); sm_minus=sum(minus_dm[:14])
-        dx=[]
-        for j in range(14,len(plus_dm)):
-            if j > 14:
-                sm_tr=sm_tr-sm_tr/14+tr[j+1]
-                sm_plus=sm_plus-sm_plus/14+plus_dm[j]
-                sm_minus=sm_minus-sm_minus/14+minus_dm[j]
-            pdi=100.0*sm_plus/sm_tr if sm_tr else 0.0
-            mdi=100.0*sm_minus/sm_tr if sm_tr else 0.0
-            dx.append(100.0*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0.0)
-        if len(dx) >= 14:
-            adx=wilder_last(dx,14)
-            plus_di=100.0*sm_plus/sm_tr if sm_tr else 0.0
-            minus_di=100.0*sm_minus/sm_tr if sm_tr else 0.0
-
-    # Bollinger Bands (20, 2)
-    bb_mid=bb_upper=bb_lower=bb_percent_b=bb_width_pct=None
-    if n >= 20:
-        sample=closes[-20:]; bb_mid=sum(sample)/20
-        variance=sum((x-bb_mid)**2 for x in sample)/20
-        sd=math.sqrt(variance); bb_upper=bb_mid+2*sd; bb_lower=bb_mid-2*sd
-        bb_percent_b=(closes[-1]-bb_lower)/(bb_upper-bb_lower) if bb_upper != bb_lower else 0.5
-        bb_width_pct=(bb_upper-bb_lower)/bb_mid*100 if bb_mid else None
-
-    # On-Balance Volume and relative volume (20 bars)
-    obv_value=0.0
-    for i in range(1,n):
-        if closes[i] > closes[i-1]: obv_value += volumes[i]
-        elif closes[i] < closes[i-1]: obv_value -= volumes[i]
-    obv=obv_value if sum(volumes)>0 else None
-    avg_vol=sma(volumes[:-1],20) if len(volumes)>20 else None
-    relative_volume=volumes[-1]/avg_vol if avg_vol and avg_vol>0 else None
-
-    # Session VWAP: index feeds can report zero volume, in which case show N/A.
-    latest_session=str(candles[-1]["time"])[:10]
-    session=[x for x in candles if str(x["time"])[:10] == latest_session]
-    vwap_den=sum(float(x.get("volume") or 0) for x in session)
-    vwap=(sum(((x["high"]+x["low"]+x["close"])/3)*float(x.get("volume") or 0) for x in session)/vwap_den) if vwap_den else None
-
-    # Supertrend(10, 3), final direction and line.
-    supertrend=supertrend_direction=None
-    if n >= 10:
-        atr10=wilder_last(tr,10)
-        if atr10 is not None:
-            basic_upper=(highs[-1]+lows[-1])/2+3*atr10
-            basic_lower=(highs[-1]+lows[-1])/2-3*atr10
-            # Determine direction from the latest close relative to the previous trend band.
-            prev_atr=wilder_last(tr[:-1],10) if n>10 else atr10
-            prev_upper=(highs[-2]+lows[-2])/2+3*(prev_atr or atr10)
-            prev_lower=(highs[-2]+lows[-2])/2-3*(prev_atr or atr10)
-            if closes[-1] > prev_upper:
-                supertrend_direction="Bullish"; supertrend=basic_lower
-            elif closes[-1] < prev_lower:
-                supertrend_direction="Bearish"; supertrend=basic_upper
-            else:
-                supertrend_direction="Bullish" if closes[-1] >= (prev_lower+prev_upper)/2 else "Bearish"
-                supertrend=basic_lower if supertrend_direction=="Bullish" else basic_upper
-
-    return {
-        **trend,
-        "rsi14": rsi_value(closes,14),
-        "macd": macd_line, "macd_signal": macd_signal, "macd_histogram": macd_hist,
-        "stochastic_k": stoch_k, "stochastic_d": stoch_d,
-        "cci20": cci, "williams_r14": williams, "roc12": roc, "mfi14": mfi,
-        "adx14": adx, "plus_di14": plus_di, "minus_di14": minus_di,
-        "atr14": atr14, "atr_percent": (atr14/closes[-1]*100 if atr14 is not None and closes[-1] else None),
-        "bb_upper": bb_upper, "bb_middle": bb_mid, "bb_lower": bb_lower,
-        "bb_percent_b": bb_percent_b, "bb_width_pct": bb_width_pct,
-        "obv": obv if n >= 2 else None, "relative_volume20": relative_volume,
-        "last_volume": volumes[-1] if volumes else None,
-        "vwap": vwap, "supertrend": supertrend, "supertrend_direction": supertrend_direction,
-        "trend": ("Bullish" if ema_values.get(20) is not None and ema_values.get(50) is not None and ema_values[20] > ema_values[50]
-                  else "Bearish" if ema_values.get(20) is not None and ema_values.get(50) is not None else "Insufficient history"),
-        "bars_used": n,
-        "note": "Indicators are calculated from available OHLCV candles. Values remain unavailable until sufficient history or usable volume is returned by the provider."
-    }
-
-
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
-    """Read-only NIFTY/BANK NIFTY chart, LTP and expanded technical indicators from Upstox."""
+    """Read-only NIFTY/BANK NIFTY chart, LTP and technical indicators from Upstox."""
     symbol = symbol.upper().replace(" ", "")
     if symbol not in ("NIFTY", "BANKNIFTY"):
         raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
@@ -2322,42 +1937,40 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     try:
         import main as market_service
         key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
-        intraday_raw = market_service.fetch_candles(key, interval) or []
-        # Pull recent historical minute candles as well as today's intraday feed.
-        # This gives longer lookbacks for EMA-200/ADX without changing the chart interval.
-        history_raw = []
-        try:
-            encoded = urllib.parse.quote(key, safe="")
-            end_date = datetime.now(IST).date()
-            start_date = end_date - timedelta(days=14)
-            hist_path = (f"/v3/historical-candle/{encoded}/minutes/{interval}/"
-                         f"{end_date.isoformat()}/{start_date.isoformat()}")
-            hist_payload = market_service.up_get(hist_path)
-            history_raw = hist_payload.get("candles", []) if isinstance(hist_payload, dict) else []
-        except Exception:
-            history_raw = []
-        # Upstox returns newest-first. Merge by timestamp, preferring intraday rows.
-        merged = {}
-        for row in reversed(history_raw):
-            try: merged[str(row[0])] = row
-            except (IndexError, TypeError): continue
-        for row in reversed(intraday_raw):
-            try: merged[str(row[0])] = row
-            except (IndexError, TypeError): continue
-        candles_all=[]
-        for stamp,row in sorted(merged.items(), key=lambda item:item[0]):
+        candles_raw = market_service.fetch_candles(key, interval)
+        candles_raw = list(reversed(candles_raw or []))
+        candles = []
+        for row in candles_raw[-180:]:
             try:
-                candles_all.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
-                                    "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
+                candles.append({"time": str(row[0]), "open": float(row[1]), "high": float(row[2]),
+                                "low": float(row[3]), "close": float(row[4]), "volume": float(row[5] or 0)})
             except (IndexError, TypeError, ValueError):
                 continue
-        if not candles_all:
+        if not candles:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
-        # Keep the indicator history intact; only the visible chart is capped.
-        technicals = _customer_technical_indicators(candles_all)
-        candles = candles_all[-180:]
-        closes = [x["close"] for x in candles_all]
+        closes = [x["close"] for x in candles]
+        highs = [x["high"] for x in candles]
+        lows = [x["low"] for x in candles]
+        volumes = [x["volume"] for x in candles]
+        def _ema(values, period):
+            if len(values) < period: return None
+            alpha = 2.0 / (period + 1)
+            value = sum(values[:period]) / period
+            for v in values[period:]: value = alpha * v + (1-alpha) * value
+            return value
+        def _rsi(values, period=14):
+            if len(values) <= period: return None
+            changes = [values[i]-values[i-1] for i in range(1,len(values))]
+            gains = [max(v,0) for v in changes[-period:]]
+            losses = [max(-v,0) for v in changes[-period:]]
+            avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
+            if avg_loss == 0: return 100.0 if avg_gain else 50.0
+            return 100 - 100/(1+avg_gain/avg_loss)
+        latest_session = str(candles[-1]["time"])[:10]
+        session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
+        vwap_den = sum(x["volume"] for x in session_candles)
+        vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
             q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
@@ -2381,8 +1994,11 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
             daily_levels = None
         return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
                 "quote_error": quote_error, "interval": interval, "candles": candles,
-                "technicals": technicals, "levels": daily_levels,
-                "as_of": datetime.now(IST).isoformat(), "candle_time": candles[-1]["time"]}
+                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
+                               "rsi14": _rsi(closes), "vwap": vwap,
+                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
+                "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
+                "candle_time": candles[-1]["time"]}
     except Exception as exc:
         return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                 "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
