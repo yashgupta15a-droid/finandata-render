@@ -729,7 +729,9 @@ def _customer_strategy_time_model(legs, spot, expiry, iv_source_note):
     if days_left > 2000:
         raise ValueError("Selected expiry is beyond the 2,000-day research horizon.")
     elapsed=list(range(0,days_left+1))
-    shocks=[-8,-6,-4,-2,0,2,4,6,8]
+    # Dense near-spot grid for practical short-dated index-option risk inspection,
+    # with wider tail scenarios retained for context.
+    shocks=[-8,-6,-4,-3,-2,-1.5,-1,-0.75,-0.5,-0.25,0,0.25,0.5,0.75,1,1.5,2,3,4,6,8]
     heat_days=sorted(set([0,days_left]+[round(i*days_left/12) for i in range(13)]))
     heat=[]
     timeline=[]
@@ -768,6 +770,16 @@ def _customer_strategy_preview(body):
     if not (0.01 <= dmin < dmax <= 0.80): raise ValueError("Delta band must satisfy 0.01 ≤ minimum < maximum ≤ 0.80.")
     width=float(body.get("wing_width") or 100)
     if not 25 <= width <= 5000: raise ValueError("Wing width must be between 25 and 5,000 index points.")
+    manual_raw=body.get("manual_strikes") or {}
+    if not isinstance(manual_raw,dict): raise ValueError("Manual strikes must be supplied as a strike selection object.")
+    manual_strikes={}
+    for key in ("call_strike","put_strike","center_strike","call_wing","put_wing","lower_wing","upper_wing"):
+        value=manual_raw.get(key)
+        if value in (None, "", False): continue
+        try: value=float(value)
+        except (TypeError,ValueError): raise ValueError(f"Manual {key.replace('_',' ')} must be a valid strike number.")
+        if not math.isfinite(value) or value<=0: raise ValueError(f"Manual {key.replace('_',' ')} must be greater than zero.")
+        manual_strikes[key]=value
     sym,_key,contracts,rows=option_desk._chain(symbol,expiry)
     spots=[float(r.get("underlying_spot_price")) for r in rows if r.get("underlying_spot_price")]
     if not spots: raise ValueError("Underlying spot is unavailable from the option chain.")
@@ -846,14 +858,20 @@ def _customer_strategy_preview(body):
     calls=[x for x in raw_options["CE"] if x["strike"]>spot and dmin<=abs(x["delta"])<=dmax]
     puts=[x for x in raw_options["PE"] if x["strike"]<spot and dmin<=abs(x["delta"])<=dmax]
     calls.sort(key=lambda x:abs(abs(x["delta"])-target)); puts.sort(key=lambda x:abs(abs(x["delta"])-target))
-    atm_ce=min(raw_options["CE"],key=lambda x:abs(x["strike"]-spot))
-    atm_pe=min(raw_options["PE"],key=lambda x:abs(x["strike"]-spot))
-    # Use a single common ATM strike for straddles and butterflies.
+    # Use a common strike for ATM structures; customers may override it manually.
     common_strikes=set(x["strike"] for x in raw_options["CE"]) & set(x["strike"] for x in raw_options["PE"])
-    atm_strike=min(common_strikes,key=lambda x:abs(x-spot)) if common_strikes else None
+    if manual_strikes.get("center_strike") is not None:
+        atm_strike=manual_strikes["center_strike"]
+        if not any(abs(k-atm_strike)<0.001 for k in common_strikes):
+            raise ValueError(f"Manual centre strike {atm_strike:g} is not available for both CE and PE in this expiry.")
+    else:
+        atm_strike=min(common_strikes,key=lambda x:abs(x-spot)) if common_strikes else None
     if atm_strike is not None:
-        atm_ce=min((x for x in raw_options["CE"] if x["strike"]==atm_strike),key=lambda x:abs(x["strike"]-spot))
-        atm_pe=min((x for x in raw_options["PE"] if x["strike"]==atm_strike),key=lambda x:abs(x["strike"]-spot))
+        atm_ce=next(x for x in raw_options["CE"] if abs(x["strike"]-atm_strike)<0.001)
+        atm_pe=next(x for x in raw_options["PE"] if abs(x["strike"]-atm_strike)<0.001)
+    else:
+        atm_ce=min(raw_options["CE"],key=lambda x:abs(x["strike"]-spot))
+        atm_pe=min(raw_options["PE"],key=lambda x:abs(x["strike"]-spot))
     legs=[]
     def add(opt,action,role,qty_lots=1):
         if opt["lot_size"]<=0: raise ValueError("Contract lot size unavailable.")
@@ -868,16 +886,29 @@ def _customer_strategy_preview(body):
         pool=[x for x in raw_options[side] if condition(x) and ((x["bid"]>0 and x["ask"]>0) or x["ltp"]>0)]
         if not pool: raise ValueError(f"No usable {side} contract available for required strategy leg.")
         return min(pool,key=lambda x:abs(x["strike"]-strike))
+    def choose(side,key,default,condition=lambda x:True):
+        manual=manual_strikes.get(key)
+        if manual is not None:
+            pool=[x for x in raw_options[side] if abs(x["strike"]-manual)<0.001]
+            if not pool:
+                raise ValueError(f"Manual {key.replace('_',' ')} strike {manual:g} is not available with usable quotes and IV for {side} in {expiry}.")
+            if not condition(pool[0]):
+                raise ValueError(f"Manual {key.replace('_',' ')} strike {manual:g} is on the wrong side of the selected strategy leg.")
+            return pool[0]
+        if default is None:
+            raise ValueError(f"No automatic {side} candidate in the selected delta band {dmin:.2f}–{dmax:.2f}; enter a manual strike or adjust the delta range.")
+        return nearest(side,default["strike"] if isinstance(default,dict) else float(default),condition)
     def otm_pair():
-        if not calls or not puts: raise ValueError(f"No liquid OTM call/put candidates in absolute delta band {dmin:.2f}–{dmax:.2f}.")
-        return calls[0],puts[0]
+        if not calls and manual_strikes.get("call_strike") is None: raise ValueError(f"No liquid OTM call candidates in absolute delta band {dmin:.2f}–{dmax:.2f}; enter a manual call strike or adjust the delta range.")
+        if not puts and manual_strikes.get("put_strike") is None: raise ValueError(f"No liquid OTM put candidates in absolute delta band {dmin:.2f}–{dmax:.2f}; enter a manual put strike or adjust the delta range.")
+        ce=choose("CE","call_strike",calls[0] if calls else None)
+        pe=choose("PE","put_strike",puts[0] if puts else None)
+        return ce,pe
     def wings(short_call=None,short_put=None,center=None):
-        if short_call:
-            wc=nearest("CE",short_call["strike"]+width,lambda x:x["strike"]>=short_call["strike"]+width)
-        else: wc=None
-        if short_put:
-            wp=nearest("PE",short_put["strike"]-width,lambda x:x["strike"]<=short_put["strike"]-width)
-        else: wp=None
+        wc=choose("CE","call_wing",(short_call["strike"]+width) if short_call else None,
+                  (lambda x:x["strike"]>short_call["strike"]) if short_call else (lambda x:True)) if short_call else None
+        wp=choose("PE","put_wing",(short_put["strike"]-width) if short_put else None,
+                  (lambda x:x["strike"]<short_put["strike"]) if short_put else (lambda x:True)) if short_put else None
         return wc,wp
     if structure in ("IRON_CONDOR","SHORT_STRANGLE","LONG_STRANGLE"):
         ce,pe=otm_pair()
@@ -894,8 +925,8 @@ def _customer_strategy_preview(body):
         add(atm_pe,action,"ATM put"); add(atm_ce,action,"ATM call")
     elif structure=="IRON_BUTTERFLY":
         if atm_strike is None: raise ValueError("Common ATM call/put strike is unavailable.")
-        wc=nearest("CE",atm_strike+width,lambda x:x["strike"]>=atm_strike+width)
-        wp=nearest("PE",atm_strike-width,lambda x:x["strike"]<=atm_strike-width)
+        wc=choose("CE","call_wing",atm_strike+width,lambda x:x["strike"]>atm_strike)
+        wp=choose("PE","put_wing",atm_strike-width,lambda x:x["strike"]<atm_strike)
         if len({atm_ce["lot_size"],atm_pe["lot_size"],wc["lot_size"],wp["lot_size"]})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
         add(wp,"BUY","Protective put wing"); add(wc,"BUY","Protective call wing"); add(atm_pe,"SELL","ATM short put"); add(atm_ce,"SELL","ATM short call")
     elif structure in ("CALL_CREDIT_SPREAD","PUT_CREDIT_SPREAD","CALL_DEBIT_SPREAD","PUT_DEBIT_SPREAD"):
@@ -903,26 +934,32 @@ def _customer_strategy_preview(body):
         credit=structure.endswith("CREDIT_SPREAD")
         if credit:
             pool=calls if side=="CE" else puts
-            if not pool: raise ValueError(f"No liquid {side} short option candidate in the selected delta band.")
-            short=pool[0]
-            wing=nearest(side,short["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>=short["strike"]+width if side=="CE" else x["strike"]<=short["strike"]-width)
+            key="call_strike" if side=="CE" else "put_strike"
+            if not pool and manual_strikes.get(key) is None: raise ValueError(f"No liquid {side} short option candidate in the selected delta band; enter a manual strike or adjust the delta range.")
+            short=choose(side,key,pool[0] if pool else None)
+            wing_key="call_wing" if side=="CE" else "put_wing"
+            wing=choose(side,wing_key,short["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>short["strike"] if side=="CE" else x["strike"]<short["strike"])
             add(wing,"BUY","Protective long wing"); add(short,"SELL","Short option")
         else:
-            long=atm_ce if side=="CE" else atm_pe
-            wing=nearest(side,long["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>=long["strike"]+width if side=="CE" else x["strike"]<=long["strike"]-width)
+            key="call_strike" if side=="CE" else "put_strike"
+            long=choose(side,key,atm_ce if side=="CE" else atm_pe)
+            wing_key="call_wing" if side=="CE" else "put_wing"
+            wing=choose(side,wing_key,long["strike"]+(width if side=="CE" else -width),lambda x:x["strike"]>long["strike"] if side=="CE" else x["strike"]<long["strike"])
             add(long,"BUY","Long option"); add(wing,"SELL","Short option")
         if len({x["lot_size"] for x in legs})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
     elif structure in ("LONG_CALL","LONG_PUT","SHORT_CALL","SHORT_PUT"):
         side="CE" if structure.endswith("CALL") else "PE"
         pool=calls if side=="CE" else puts
-        if not pool: raise ValueError(f"No OTM {side} candidate in the selected delta band.")
-        selected=pool[0]; action="BUY" if structure.startswith("LONG") else "SELL"
-        add(selected,action,"OTM single-leg option")
+        key="call_strike" if side=="CE" else "put_strike"
+        if not pool and manual_strikes.get(key) is None: raise ValueError(f"No OTM {side} candidate in the selected delta band; enter a manual strike or adjust the delta range.")
+        selected=choose(side,key,pool[0] if pool else None)
+        action="BUY" if structure.startswith("LONG") else "SELL"
+        add(selected,action,"Selected single-leg option")
     elif structure in ("CALL_BUTTERFLY","PUT_BUTTERFLY"):
         side="CE" if structure.startswith("CALL") else "PE"
         mid=atm_ce if side=="CE" else atm_pe
-        lower=nearest(side,mid["strike"]-width,lambda x:x["strike"]<=mid["strike"]-width)
-        upper=nearest(side,mid["strike"]+width,lambda x:x["strike"]>=mid["strike"]+width)
+        lower=choose(side,"lower_wing",mid["strike"]-width,lambda x:x["strike"]<mid["strike"])
+        upper=choose(side,"upper_wing",mid["strike"]+width,lambda x:x["strike"]>mid["strike"])
         if len({lower["lot_size"],mid["lot_size"],upper["lot_size"]})!=1: raise ValueError("Selected contracts have inconsistent lot sizes.")
         add(lower,"BUY","Lower protective wing"); add(mid,"SELL","Short middle strike",2); add(upper,"BUY","Upper protective wing")
     if not legs: raise ValueError("No strategy legs could be constructed.")
@@ -977,7 +1014,7 @@ def _customer_strategy_preview(body):
         "net_vega":round(sum((float(x.get("vega") or 0)*(1 if x["action"]=="BUY" else -1))*x["quantity"] for x in legs),4),
         "market_status":"OPEN SESSION WINDOW" if market_open else "MARKET CLOSED / LAST AVAILABLE SNAPSHOT",
         "as_of":now.isoformat(),"liquidity_screen":"Open session: positive OI and volume with spread filter. Closed session: latest available OI and quote snapshots with spread filter.",
-        "iv_sources":sources,"preview_only":True,"order_execution":False,
+        "iv_sources":sources,"manual_strikes":manual_strikes,"preview_only":True,"order_execution":False,
         "note":"Research-only scenario. No target accounts are selected, no customer broker positions are read, and no order API is called."}
 
 

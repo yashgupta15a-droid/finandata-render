@@ -86,3 +86,9 @@ Commit and deploy the changes through your existing Render workflow. The package
 ## Market-data permission
 
 The customer page consumes the server's shared option-chain feed. Before making this feed available to customers, confirm that your broker/data-provider agreement permits redistribution or obtain a customer-facing market-data licence.
+
+
+## Manual strike selection and closer heat map (12 Dec 2026)
+- Optional manual CE, PE, centre, call-wing, put-wing, lower-wing and upper-wing strike overrides. Blank fields retain automatic delta-based selection.
+- Manual strikes must exist in the selected expiry option chain with usable quote and IV data; invalid or wrong-side wing selections are rejected.
+- Profit heat map now includes 0.25%, 0.50%, 0.75%, 1.00%, 1.50% and 2.00% spot moves in both directions, plus wider stress scenarios. Each row shows the implied underlying level.\n
