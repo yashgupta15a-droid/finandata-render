@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from urllib.error import HTTPError, URLError
 
 import copy_trading
 import option_desk
@@ -635,6 +636,283 @@ def customer_global_indices(_: dict = Depends(_customer_auth)):
     return {"updated_at": payload.get("updated_at"), "indices": safe_rows,
             "indicators": indicators, "quoted_count": payload.get("quoted_count"),
             "instrument_count": payload.get("instrument_count")}
+
+
+
+# ---------------------------------------------------------------------------
+# Customer workspace: isolated broker read-only connections + paper ledger.
+# Credentials are encrypted at rest and are scoped to the authenticated customer.
+# This module intentionally contains no broker order/write API calls.
+# ---------------------------------------------------------------------------
+
+def _customer_broker_tables():
+    _customer_tables()
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_brokers(
+            customer_id INTEGER NOT NULL,
+            broker TEXT NOT NULL CHECK(broker IN ('UPSTOX','ZERODHA')),
+            credentials_ciphertext TEXT NOT NULL,
+            account_label TEXT,
+            connected_at TEXT NOT NULL,
+            last_validated_at TEXT,
+            last_error TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(customer_id,broker),
+            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_paper_positions(
+            position_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            exchange TEXT NOT NULL DEFAULT 'NFO',
+            instrument_type TEXT NOT NULL DEFAULT 'OPTION',
+            side TEXT NOT NULL CHECK(side IN ('LONG','SHORT')),
+            quantity REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            mark_price REAL NOT NULL,
+            expiry TEXT,
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
+            realised_pnl REAL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
+        )""")
+
+
+def _customer_fernet():
+    key = os.getenv('CUSTOMER_BROKER_ENCRYPTION_KEY', '').strip()
+    if not key:
+        raise HTTPException(status_code=503, detail='Broker connections are not configured yet. Please contact support.')
+    try:
+        from cryptography.fernet import Fernet
+        return Fernet(key.encode('ascii'))
+    except Exception:
+        raise HTTPException(status_code=503, detail='Broker credential encryption is unavailable. Please contact support.')
+
+
+def _customer_encrypt_credentials(data: dict) -> str:
+    return _customer_fernet().encrypt(json.dumps(data, separators=(',', ':')).encode()).decode()
+
+
+def _customer_decrypt_credentials(ciphertext: str) -> dict:
+    try:
+        return json.loads(_customer_fernet().decrypt(ciphertext.encode()).decode())
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail='Saved broker credentials cannot be decrypted. Contact support.')
+
+
+def _customer_broker_http(broker: str, credentials: dict, path: str) -> dict:
+    # Strict GET-only allowlist. Never accept a URL or method from the browser.
+    allowed = {
+        'UPSTOX': {'/v2/user/profile', '/v2/portfolio/short-term-positions', '/v2/portfolio/long-term-holdings'},
+        'ZERODHA': {'/user/profile', '/portfolio/positions', '/portfolio/holdings'},
+    }
+    if path not in allowed.get(broker, set()):
+        raise HTTPException(status_code=403, detail='This broker operation is not available in customer mode.')
+    if broker == 'UPSTOX':
+        token = credentials.get('analytics_token', '')
+        host = 'https://api.upstox.com'
+        headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'Api-Version': '2.0'}
+    else:
+        api_key, token = credentials.get('api_key', ''), credentials.get('access_token', '')
+        host = 'https://api.kite.trade'
+        headers = {'Authorization': f'token {api_key}:{token}', 'X-Kite-Version': '3', 'Accept': 'application/json'}
+    if not token:
+        raise HTTPException(status_code=400, detail='Broker credentials are incomplete.')
+    req = urllib.request.Request(host + path, headers=headers, method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
+        if broker == 'UPSTOX' and payload.get('status') not in (None, 'success'):
+            raise HTTPException(status_code=502, detail='Broker did not return a successful response.')
+        return payload.get('data', payload)
+    except HTTPError as exc:
+        # Do not forward raw provider response or credentials to the browser/log.
+        if exc.code in (401, 403):
+            raise HTTPException(status_code=401, detail='Broker token is invalid or expired. Update it in Profile.')
+        raise HTTPException(status_code=502, detail=f'Broker service returned HTTP {exc.code}. Try again later.')
+    except (URLError, TimeoutError, ValueError):
+        raise HTTPException(status_code=502, detail='Unable to retrieve broker data. Check the connection and try again.')
+
+
+def _customer_broker_row(customer_id: int, broker: str):
+    _customer_broker_tables()
+    with _db() as c:
+        return c.execute('SELECT * FROM portal_customer_brokers WHERE customer_id=? AND broker=? AND active=1',
+                         (customer_id, broker)).fetchone()
+
+
+@app.get('/api/customer/profile')
+def customer_profile(customer: dict = Depends(_customer_auth)):
+    _customer_broker_tables()
+    with _db() as c:
+        rows = c.execute('SELECT broker,account_label,connected_at,last_validated_at,last_error,active FROM portal_customer_brokers WHERE customer_id=?',
+                         (customer['customer_id'],)).fetchall()
+    brokers = {r['broker']: {'connected': bool(r['active']), 'account_label': r['account_label'],
+                              'connected_at': r['connected_at'], 'last_validated_at': r['last_validated_at'],
+                              'last_error': r['last_error']} for r in rows}
+    return {'customer': {'full_name': customer['full_name'], 'email': customer['email']}, 'brokers': brokers,
+            'zerodha_token_note': 'Kite access tokens normally expire daily; update after broker login.'}
+
+
+@app.put('/api/customer/broker/{broker}')
+def customer_save_broker(broker: str, body: dict, customer: dict = Depends(_customer_auth)):
+    broker = broker.upper()
+    if broker not in ('UPSTOX','ZERODHA'):
+        raise HTTPException(status_code=404, detail='Supported brokers: Upstox and Zerodha.')
+    if broker == 'UPSTOX':
+        creds = {'analytics_token': str(body.get('analytics_token') or '').strip()}
+        if len(creds['analytics_token']) < 20:
+            raise HTTPException(status_code=400, detail='Enter your Upstox Analytics Token.')
+        profile = _customer_broker_http(broker, creds, '/v2/user/profile')
+        label = str(profile.get('user_name') or profile.get('user_id') or 'Upstox account')[:100]
+    else:
+        creds = {'api_key': str(body.get('api_key') or '').strip(),
+                 'access_token': str(body.get('access_token') or '').strip()}
+        if not creds['api_key'] or len(creds['access_token']) < 20:
+            raise HTTPException(status_code=400, detail='Enter your Zerodha API Key and current Access Token.')
+        profile = _customer_broker_http(broker, creds, '/user/profile')
+        label = str(profile.get('user_name') or profile.get('user_id') or 'Zerodha account')[:100]
+    now = datetime.now(IST).isoformat()
+    encrypted = _customer_encrypt_credentials(creds)
+    _customer_broker_tables()
+    with _db() as c:
+        c.execute("""INSERT INTO portal_customer_brokers(customer_id,broker,credentials_ciphertext,account_label,connected_at,last_validated_at,last_error,active)
+                     VALUES(?,?,?,?,?,?,NULL,1)
+                     ON CONFLICT(customer_id,broker) DO UPDATE SET credentials_ciphertext=excluded.credentials_ciphertext,
+                     account_label=excluded.account_label,connected_at=excluded.connected_at,last_validated_at=excluded.last_validated_at,
+                     last_error=NULL,active=1""",
+                  (customer['customer_id'], broker, encrypted, label, now, now))
+    return {'ok': True, 'broker': broker, 'account_label': label, 'connected': True,
+            'message': 'Broker connection validated and saved securely.'}
+
+
+@app.delete('/api/customer/broker/{broker}')
+def customer_disconnect_broker(broker: str, customer: dict = Depends(_customer_auth)):
+    broker = broker.upper()
+    if broker not in ('UPSTOX','ZERODHA'):
+        raise HTTPException(status_code=404, detail='Supported brokers: Upstox and Zerodha.')
+    _customer_broker_tables()
+    with _db() as c:
+        c.execute('DELETE FROM portal_customer_brokers WHERE customer_id=? AND broker=?',
+                  (customer['customer_id'], broker))
+    return {'ok': True, 'broker': broker, 'connected': False}
+
+
+@app.get('/api/customer/broker-positions')
+def customer_broker_positions(customer: dict = Depends(_customer_auth)):
+    result = {'brokers': [], 'updated_at': datetime.now(IST).isoformat()}
+    for broker in ('UPSTOX','ZERODHA'):
+        row = _customer_broker_row(customer['customer_id'], broker)
+        if not row:
+            result['brokers'].append({'broker': broker, 'status': 'NOT_CONNECTED', 'positions': []})
+            continue
+        creds = _customer_decrypt_credentials(row['credentials_ciphertext'])
+        try:
+            raw = _customer_broker_http(broker, creds,
+                '/v2/portfolio/short-term-positions' if broker == 'UPSTOX' else '/portfolio/positions')
+            if broker == 'UPSTOX':
+                positions = raw if isinstance(raw, list) else []
+                items = [{'symbol': p.get('trading_symbol'), 'exchange': p.get('exchange'),
+                          'quantity': p.get('quantity'), 'average_price': p.get('average_price'),
+                          'ltp': p.get('last_price'), 'unrealised': p.get('unrealised'),
+                          'realised': p.get('realised'), 'pnl': p.get('pnl'), 'product': p.get('product')}
+                         for p in positions]
+            else:
+                net = raw.get('net', []) if isinstance(raw, dict) else []
+                items = [{'symbol': p.get('tradingsymbol'), 'exchange': p.get('exchange'),
+                          'quantity': p.get('quantity'), 'average_price': p.get('average_price'),
+                          'ltp': p.get('last_price'), 'unrealised': p.get('unrealised'),
+                          'realised': p.get('realised'), 'pnl': p.get('pnl'), 'product': p.get('product')}
+                         for p in net]
+            result['brokers'].append({'broker': broker, 'status': 'OK', 'account_label': row['account_label'], 'positions': items})
+            with _db() as c:
+                c.execute('UPDATE portal_customer_brokers SET last_validated_at=?,last_error=NULL WHERE customer_id=? AND broker=?',
+                          (datetime.now(IST).isoformat(), customer['customer_id'], broker))
+        except HTTPException as exc:
+            result['brokers'].append({'broker': broker, 'status': 'ERROR', 'positions': [], 'error': exc.detail})
+            with _db() as c:
+                c.execute('UPDATE portal_customer_brokers SET last_error=? WHERE customer_id=? AND broker=?',
+                          (str(exc.detail)[:200], customer['customer_id'], broker))
+    return result
+
+
+@app.get('/api/customer/paper-positions')
+def customer_paper_positions(customer: dict = Depends(_customer_auth)):
+    _customer_broker_tables()
+    with _db() as c:
+        rows = c.execute('SELECT * FROM portal_customer_paper_positions WHERE customer_id=? ORDER BY status,created_at DESC',
+                         (customer['customer_id'],)).fetchall()
+    items=[]
+    for r in rows:
+        d=dict(r)
+        d['unrealised_pnl'] = ((float(d['mark_price'])-float(d['entry_price'])) * float(d['quantity']) * (1 if d['side']=='LONG' else -1)) if d['status']=='OPEN' else 0.0
+        items.append(d)
+    return {'positions': items}
+
+
+@app.post('/api/customer/paper-positions')
+def customer_add_paper_position(body: dict, customer: dict = Depends(_customer_auth)):
+    symbol=str(body.get('symbol') or '').strip().upper()
+    side=str(body.get('side') or 'LONG').upper()
+    try:
+        qty=float(body.get('quantity')); entry=float(body.get('entry_price')); mark=float(body.get('mark_price', entry))
+    except (TypeError,ValueError):
+        raise HTTPException(status_code=400, detail='Enter valid quantity and prices.')
+    if not symbol or len(symbol)>80 or side not in ('LONG','SHORT') or qty<=0 or entry<=0 or mark<0 or qty>10000000:
+        raise HTTPException(status_code=400, detail='Check symbol, side, quantity and prices.')
+    now=datetime.now(IST).isoformat(); _customer_broker_tables()
+    with _db() as c:
+        cur=c.execute("""INSERT INTO portal_customer_paper_positions(customer_id,symbol,exchange,instrument_type,side,quantity,entry_price,mark_price,expiry,status,created_at,updated_at)
+                         VALUES(?,?,?,?,?,?,?,?,?,'OPEN',?,?)""",
+                      (customer['customer_id'],symbol,str(body.get('exchange') or 'NFO')[:10],str(body.get('instrument_type') or 'OPTION')[:20],side,qty,entry,mark,str(body.get('expiry') or '')[:20],now,now))
+        pid=cur.lastrowid
+    return {'ok':True,'position_id':pid}
+
+
+@app.put('/api/customer/paper-positions/{position_id}/mark')
+def customer_mark_paper_position(position_id: int, body: dict, customer: dict = Depends(_customer_auth)):
+    try: mark=float(body.get('mark_price'))
+    except (TypeError,ValueError): raise HTTPException(status_code=400,detail='Enter a valid mark price.')
+    if mark<0: raise HTTPException(status_code=400,detail='Mark price cannot be negative.')
+    _customer_broker_tables()
+    with _db() as c:
+        cur=c.execute("UPDATE portal_customer_paper_positions SET mark_price=?,updated_at=? WHERE position_id=? AND customer_id=? AND status='OPEN'",
+                      (mark,datetime.now(IST).isoformat(),position_id,customer['customer_id']))
+        if cur.rowcount!=1: raise HTTPException(status_code=404,detail='Open paper position not found.')
+    return {'ok':True}
+
+
+@app.post('/api/customer/paper-positions/{position_id}/close')
+def customer_close_paper_position(position_id: int, body: dict, customer: dict = Depends(_customer_auth)):
+    try: close=float(body.get('close_price'))
+    except (TypeError,ValueError): raise HTTPException(status_code=400,detail='Enter a valid close price.')
+    if close<0: raise HTTPException(status_code=400,detail='Close price cannot be negative.')
+    _customer_broker_tables()
+    with _db() as c:
+        row=c.execute("SELECT * FROM portal_customer_paper_positions WHERE position_id=? AND customer_id=? AND status='OPEN'",
+                      (position_id,customer['customer_id'])).fetchone()
+        if not row: raise HTTPException(status_code=404,detail='Open paper position not found.')
+        pnl=(close-float(row['entry_price']))*float(row['quantity'])*(1 if row['side']=='LONG' else -1)
+        c.execute("UPDATE portal_customer_paper_positions SET status='CLOSED',mark_price=?,realised_pnl=?,updated_at=? WHERE position_id=? AND customer_id=?",
+                  (close,pnl,datetime.now(IST).isoformat(),position_id,customer['customer_id']))
+    return {'ok':True,'realised_pnl':pnl}
+
+
+@app.post('/api/customer/order-preview')
+def customer_order_preview(body: dict, customer: dict = Depends(_customer_auth)):
+    # A display-only calculator. It does not call any broker or order endpoint.
+    try:
+        qty=float(body.get('quantity')); price=float(body.get('limit_price'))
+    except (TypeError,ValueError): raise HTTPException(status_code=400,detail='Enter a valid quantity and limit price.')
+    side=str(body.get('side') or 'BUY').upper()
+    if side not in ('BUY','SELL') or qty<=0 or price<=0 or qty>10000000:
+        raise HTTPException(status_code=400,detail='Check order side, quantity and price.')
+    return {'preview_only':True,'symbol':str(body.get('symbol') or '')[:80], 'side':side,
+            'quantity':qty,'limit_price':price,'estimated_value':qty*price,
+            'message':'Preview only. No broker request was sent. Customer order execution is disabled.'}
 
 
 @app.get("/healthz")
