@@ -670,8 +670,12 @@ def _equity_universe(force=False):
                 symbol = str(row.get("SYMBOL") or row.get("Symbol") or "").strip().upper()
                 series = str(row.get(" SERIES") or row.get("SERIES") or row.get(" Series") or "EQ").strip().upper()
                 name = str(row.get(" NAME OF COMPANY") or row.get("NAME OF COMPANY") or row.get(" COMPANY NAME") or symbol).strip()
+                isin = str(row.get(" ISIN NUMBER") or row.get("ISIN NUMBER") or row.get(" ISIN") or "").strip().upper()
+                face_value = row.get(" FACE VALUE") or row.get("FACE VALUE") or row.get(" PAID UP VALUE") or row.get("PAID UP VALUE")
+                try: face_value = float(str(face_value).replace(",", "").strip()) if face_value not in (None, "") else None
+                except (TypeError, ValueError): face_value = None
                 if symbol and re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol) and series in ("EQ","BE","BZ"):
-                    rows.append({"symbol":symbol,"name":name,"series":series,"sector":_EQUITY_SECTORS.get(symbol,"Unclassified")})
+                    rows.append({"symbol":symbol,"name":name,"series":series,"isin":isin or None,"face_value":face_value,"sector":_EQUITY_SECTORS.get(symbol,"Unclassified")})
             if rows: break
         except Exception:
             continue
@@ -836,11 +840,234 @@ def _equity_indicators(candles):
       "bars_used":n
     }
 
-def _equity_fundamentals(symbol):
+def _equity_upstox_fundamentals(symbol, last_price=None):
+    """Read-only company fundamentals from Upstox's official ISIN-based API."""
+    instrument = _equity_upstox_instrument(symbol)
+    universe_row = next((x for x in _equity_universe() if x.get("symbol") == symbol), {})
+    isin = str((instrument or {}).get("isin") or (instrument or {}).get("ISIN") or universe_row.get("isin") or "").strip().upper()
+    if not isin:
+        raise RuntimeError("ISIN not present in Upstox instrument master or NSE equity directory")
+    face_value = (instrument or {}).get("face_value") or universe_row.get("face_value")
+    import main as market_service
+
+    endpoint_errors = []
+    def get(endpoint, query=""):
+        path = f"/v2/fundamentals/{urllib.parse.quote(isin, safe='')}/{endpoint}"
+        if query:
+            path += "?" + query
+        try:
+            return market_service.up_get(path)
+        except Exception as exc:
+            endpoint_errors.append(f"{endpoint}: {type(exc).__name__}: {str(exc)[:130]}")
+            return {} if endpoint != "key-ratios" else []
+
+    # These endpoints are read-only company-data APIs; no order or portfolio API is used.
+    profile = get("profile") or {}
+    ratios = get("key-ratios") or []
+    income = get("income-statement", "type=consolidated&time_period=yearly&fs=true") or {}
+    balance = get("balance-sheet", "type=consolidated&fs=true") or {}
+    cashflow = get("cash-flow", "type=consolidated&fs=true") or {}
+    if not any((profile, ratios, income, balance, cashflow)):
+        raise RuntimeError("All Upstox fundamentals endpoints returned no data" + ("; " + "; ".join(endpoint_errors) if endpoint_errors else ""))
+
+    def number(value):
+        if value is None: return None
+        try:
+            if isinstance(value, str):
+                value = value.replace(",", "").replace("%", "").strip()
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    ratio_map = {}
+    for item in ratios if isinstance(ratios, list) else []:
+        if isinstance(item, dict):
+            ratio_map[str(item.get("name") or "").strip().upper()] = number(item.get("company_value"))
+
+    def statement_rows(payload):
+        rows = payload.get("full_statement") or []
+        out = []
+        for row in rows:
+            if not isinstance(row, dict): continue
+            label = str(row.get("particular") or "").strip()
+            hist = row.get("history") or []
+            if not label or not isinstance(hist, list): continue
+            vals = {}
+            for h in hist:
+                if isinstance(h, dict) and h.get("period"):
+                    vals[str(h["period"])] = number(h.get("value"))
+            out.append((label, vals))
+        return out
+
+    def find_line(rows, *needles):
+        normalized = [(label, vals, re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()) for label, vals in rows]
+        wanted = [re.sub(r"[^a-z0-9]+", " ", n.lower()).strip() for n in needles]
+        # Prefer exact line-item labels to avoid matching "non-current assets" as "current assets".
+        for needle in wanted:
+            for label, vals, low in normalized:
+                if low == needle:
+                    return label, vals
+        for needle in wanted:
+            for label, vals, low in normalized:
+                if needle and needle in low:
+                    if needle.startswith("current ") and ("non current " in low or low.startswith("non current ")):
+                        continue
+                    return label, vals
+        return None, {}
+
+    def first_history(payload, category):
+        for item in payload.get("income_statement", []) if isinstance(payload, dict) else []:
+            if str(item.get("category", "")).lower() == category:
+                return item.get("history") or []
+        return []
+
+    income_rows = statement_rows(income)
+    balance_rows = statement_rows(balance)
+    cash_rows = statement_rows(cashflow)
+    rev_hist = first_history(income, "revenue")
+    op_hist = first_history(income, "operating_profit")
+    profit_hist = first_history(income, "net_profit")
+    latest_rev = number(rev_hist[0].get("value")) if rev_hist else None
+    latest_op = number(op_hist[0].get("value")) if op_hist else None
+    latest_profit = number(profit_hist[0].get("value")) if profit_hist else None
+    rev_growth = number(str(rev_hist[0].get("change", "")).replace("%", ""))/100 if rev_hist and rev_hist[0].get("change") else None
+    earnings_growth = number(str(profit_hist[0].get("change", "")).replace("%", ""))/100 if profit_hist and profit_hist[0].get("change") else None
+
+    _, share_capital_values = find_line(balance_rows, "equity share capital", "share capital")
+    market_cap = None
+    if share_capital_values and face_value and last_price:
+        share_capital_crore = next(iter(share_capital_values.values()), None)
+        if share_capital_crore is not None:
+            # Share capital (INR crore) / face value gives shares in crore.
+            market_cap = (share_capital_crore / float(face_value)) * float(last_price) * 10000000
+
+    eps_label, eps_values = find_line(income_rows, "eps basic", "earnings per share basic", "basic earnings per share")
+    eps = next(iter(eps_values.values()), None) if eps_values else None
+    if eps is None:
+        eps_label, eps_values = find_line(income_rows, "eps diluted", "earnings per share diluted", "diluted earnings per share")
+        eps = next(iter(eps_values.values()), None) if eps_values else None
+
+    _, cash_values = find_line(cash_rows, "cash flow from operations", "net cash from operating activities", "cash generated from operations")
+    _, capex_values = find_line(cash_rows, "capital expenditure", "purchase of property plant and equipment", "purchase of fixed assets", "payments for property plant and equipment", "purchase of property plant equipment")
+    free_cash_flow = None
+    if cash_values and capex_values:
+        period = next(iter(cash_values), None)
+        operating_cash = cash_values.get(period) if period else None
+        capex = capex_values.get(period) if period else None
+        if operating_cash is not None and capex is not None:
+            # FCF = operating cash flow less capital expenditure; capex is normally reported as a negative outflow.
+            free_cash_flow = operating_cash + capex if capex < 0 else operating_cash - capex
+
+    _, current_assets = find_line(balance_rows, "current assets", "total current assets")
+    _, current_liabilities = find_line(balance_rows, "current liabilities", "total current liabilities")
+    current_ratio = None
+    if current_assets and current_liabilities:
+        period = next(iter(current_assets), None)
+        ca = current_assets.get(period) if period else None
+        cl = current_liabilities.get(period) if period else None
+        if ca is not None and cl not in (None, 0): current_ratio = ca / cl
+
+    _, debt_values = find_line(balance_rows, "total borrowings", "borrowings", "total debt")
+    _, equity_values = find_line(balance_rows, "total equity", "equity attributable to owners", "shareholders funds")
+    debt_to_equity = None
+    if debt_values and equity_values:
+        period = next(iter(debt_values), None)
+        debt = debt_values.get(period) if period else None
+        equity = equity_values.get(period) if period else None
+        if debt is not None and equity not in (None, 0): debt_to_equity = debt / equity
+
+    def to_period_rows(rows):
+        periods = []
+        all_periods = []
+        for _, vals in rows:
+            for period in vals:
+                if period not in all_periods: all_periods.append(period)
+        for period in all_periods:
+            item = {"period": period}
+            for label, vals in rows:
+                if period in vals:
+                    # Keep the reported unit explicit; Upstox statements are in INR crore.
+                    item[label] = {"raw": vals[period], "fmt": (f"{vals[period]:,.2f} Cr" if vals[period] is not None else "—")}
+            periods.append(item)
+        return periods
+
+    def ratio_fraction(key):
+        value = ratio_map.get(key)
+        return value / 100.0 if value is not None else None
+
+    pb = ratio_map.get("P/B")
+    book_value = (float(last_price) / pb) if pb and last_price else None
+    profile_data = profile if isinstance(profile, dict) else {}
+    return {
+        "sector": profile_data.get("sector"),
+        "industry": None,
+        "business_summary": profile_data.get("company_profile"),
+        "market_cap": market_cap,  # computed from reported share capital, face value and latest market price
+        "trailing_pe": ratio_map.get("P/E"),
+        "forward_pe": None,
+        "price_to_book": pb,
+        "eps": eps,
+        "book_value": book_value,
+        "dividend_yield": None,
+        "beta": None,
+        "revenue": latest_rev * 10000000 if latest_rev is not None else None,
+        "revenue_growth": rev_growth,
+        "earnings_growth": earnings_growth,
+        "gross_margin": None,
+        "operating_margin": (latest_op/latest_rev if latest_op is not None and latest_rev else None),
+        "profit_margin": (latest_profit/latest_rev if latest_profit is not None and latest_rev else None),
+        "roe": ratio_fraction("ROE"),
+        "roa": ratio_fraction("ROA"),
+        "debt_to_equity": debt_to_equity,
+        "current_ratio": current_ratio,
+        "free_cash_flow": free_cash_flow * 10000000 if free_cash_flow is not None else None,
+        "financial_statements": {
+            "incomeStatementHistory": to_period_rows(income_rows),
+            "balanceSheetHistory": to_period_rows(balance_rows),
+            "cashflowStatementHistory": to_period_rows(cash_rows),
+        },
+        "provider": "Upstox Company Fundamentals API",
+        "source": "Upstox Company Fundamentals API · exchange/company-reported statements and key ratios",
+        "statement_type": "Consolidated",
+        "financial_period": (rev_hist[0].get("period") if rev_hist else None),
+        "missing_fields_note": "Forward P/E, dividend yield, beta and gross margin are not supplied by the selected Upstox fundamentals endpoints. Company market cap is calculated only when reported share capital and face value are both available.",
+        "provider_error": "; ".join(endpoint_errors) if endpoint_errors else None,
+    }
+
+
+def _equity_fundamentals(symbol, last_price=None):
+    errors = []
+    try:
+        result = _equity_upstox_fundamentals(symbol, last_price)
+        # Yahoo is a secondary fill-only source for fields not exposed by Upstox.
+        yahoo = _equity_yahoo_fundamentals(symbol)
+        yahoo_filled = []
+        for key, value in yahoo.items():
+            if key not in result or result.get(key) in (None, "", [], {}):
+                if key not in ("source", "provider", "provider_status", "provider_error") and value not in (None, "", [], {}):
+                    result[key] = value
+                    yahoo_filled.append(key)
+        result["source"] = "Upstox Company Fundamentals API" + (" · selected missing fields supplemented by Yahoo Finance" if yahoo_filled else "")
+        result["provider_status"] = "Upstox fundamentals available"
+        return result
+    except Exception as exc:
+        errors.append(f"Upstox: {type(exc).__name__}: {str(exc)[:180]}")
+    try:
+        result = _equity_yahoo_fundamentals(symbol)
+        has_values = any(result.get(k) not in (None, "", [], {}) for k in ("market_cap", "trailing_pe", "forward_pe", "eps", "revenue", "roe", "roa"))
+        result["provider_status"] = "Yahoo Finance fallback" if has_values else "Yahoo Finance returned no fundamentals"
+        result["provider_error"] = "; ".join(errors)
+        return result
+    except Exception as exc:
+        errors.append(f"Yahoo: {type(exc).__name__}: {str(exc)[:180]}")
+    return {"source": "No fundamentals provider returned data", "provider_status": "Unavailable",
+            "provider_error": "; ".join(errors),
+            "note": "Price history is available separately. Fundamentals were not estimated."}
+
+
+def _equity_yahoo_fundamentals(symbol):
     modules="price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,incomeStatementHistory,balanceSheetHistory,cashflowStatementHistory"
-    url=f"https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{urllib.parse.quote(symbol+'.NS',safe='')}?type=trailingMarketCap,trailingPE,forwardPE,priceToBook,returnOnEquity,returnOnAssets,totalRevenue,revenueGrowth,earningsGrowth,profitMargins,operatingMargins,grossMargins,debtToEquity,currentRatio,freeCashFlow& 기간=1y"
-    # quoteSummary is attempted first; chart metadata remains available if it is blocked.
-    for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
             data=_equity_fetch_json(f"https://{host}/v10/finance/quoteSummary/{urllib.parse.quote(symbol+'.NS',safe='')}?modules={modules}",timeout=9)
             result=((data.get("quoteSummary") or {}).get("result") or [None])[0]
@@ -861,15 +1088,12 @@ def _equity_fundamentals(symbol):
               "roe":val("financialData","returnOnEquity"),"roa":val("financialData","returnOnAssets"),
               "debt_to_equity":val("financialData","debtToEquity"),"current_ratio":val("financialData","currentRatio"),
               "free_cash_flow":val("financialData","freeCashflow"),
-              "financial_statements":{k:(
-                  next((v for v in (result.get(k) or {}).values() if isinstance(v,list)),[])
-                  if isinstance(result.get(k),dict) else (result.get(k) if isinstance(result.get(k),list) else [])
-              ) for k in ("incomeStatementHistory","balanceSheetHistory","cashflowStatementHistory")},
-              "source":"Yahoo Finance quoteSummary; coverage varies by company"
+              "financial_statements":{k:(next((v for v in (result.get(k) or {}).values() if isinstance(v,list)),[]) if isinstance(result.get(k),dict) else (result.get(k) if isinstance(result.get(k),list) else [])) for k in ("incomeStatementHistory","balanceSheetHistory","cashflowStatementHistory")},
+              "provider":"Yahoo Finance", "source":"Yahoo Finance quoteSummary; coverage varies by company"
             }
         except Exception:
             continue
-    return {"source":"Fundamentals unavailable from provider for this symbol","note":"Price history is available separately; fundamental fields are left blank when the provider does not return them."}
+    return {"provider": "Yahoo Finance", "source": "Yahoo Finance quoteSummary returned no usable fundamentals"}
 
 @app.get("/api/customer/equity/universe")
 def customer_equity_universe(q: str = "", limit: int = 150, _: dict = Depends(_customer_auth)):
@@ -893,7 +1117,7 @@ def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
     try:
         chart=_equity_chart(symbol,"1y")
         candles=chart["candles"]; tech=_equity_indicators(candles)
-        fundamentals=_equity_fundamentals(symbol)
+        fundamentals=_equity_fundamentals(symbol, chart.get("last_price") or candles[-1]["close"])
         meta=chart.get("meta") or {}
         previous=chart.get("previous_close")
         price=float(chart.get("last_price") or candles[-1]["close"])
@@ -902,7 +1126,7 @@ def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
           "change_pct":((price/float(previous)-1)*100 if previous else tech.get("return_1d")),
           "currency":meta.get("currency") or "INR","exchange":meta.get("fullExchangeName") or "NSE",
           "candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,
-          "source":chart["source"],"as_of":candles[-1]["time"],"data_note":"Yahoo Finance data may be delayed. Financial coverage varies by symbol; unavailable fields are not estimated."}
+          "source":chart["source"],"as_of":candles[-1]["time"],"data_note":"Price history: "+str(chart.get("source") or "market data")+". Fundamentals: "+str(fundamentals.get("source") or "provider unavailable")+". Financial figures use consolidated reported statements where supplied; unavailable fields are not estimated."}
         with _EQUITY_LOCK: _EQUITY_CACHE["stock"][key]=(now,payload)
         return payload
     except HTTPException: raise

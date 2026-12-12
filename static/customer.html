@@ -552,7 +552,7 @@ function equityChart(candles){
 }
 function equityRenderFundamentals(f){
  const fields=[['Market cap',f.market_cap],['Trailing P/E',f.trailing_pe],['Forward P/E',f.forward_pe],['Price / book',f.price_to_book],['EPS',f.eps],['Book value',f.book_value],['Dividend yield',hasNum(f.dividend_yield)?(Number(f.dividend_yield)*100).toFixed(2)+'%':null],['Beta',f.beta],['Revenue',f.revenue],['Revenue growth',hasNum(f.revenue_growth)?(Number(f.revenue_growth)*100).toFixed(2)+'%':null],['Earnings growth',hasNum(f.earnings_growth)?(Number(f.earnings_growth)*100).toFixed(2)+'%':null],['Gross margin',hasNum(f.gross_margin)?(Number(f.gross_margin)*100).toFixed(2)+'%':null],['Operating margin',hasNum(f.operating_margin)?(Number(f.operating_margin)*100).toFixed(2)+'%':null],['Net margin',hasNum(f.profit_margin)?(Number(f.profit_margin)*100).toFixed(2)+'%':null],['ROE',hasNum(f.roe)?(Number(f.roe)*100).toFixed(2)+'%':null],['ROA',hasNum(f.roa)?(Number(f.roa)*100).toFixed(2)+'%':null],['Debt / equity',f.debt_to_equity],['Current ratio',f.current_ratio],['Free cash flow',f.free_cash_flow]];
- $('equityDetailData').innerHTML=`<div class="equity-section-label">VALUATION & SIZE</div><div class="equity-data-grid">${fields.slice(0,8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div><div class="equity-section-label">PROFITABILITY & FINANCIAL HEALTH</div><div class="equity-data-grid">${fields.slice(8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div>${f.business_summary?`<div class="equity-section-label">BUSINESS PROFILE</div><p class="equity-mini">${esc(f.business_summary)}</p>`:''}<div class="equity-mini" style="margin-top:10px">${esc(f.source||'Fundamental data provider')}</div>`;
+ $('equityDetailData').innerHTML=`<div class="equity-section-label">VALUATION & SIZE</div><div class="equity-data-grid">${fields.slice(0,8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div><div class="equity-section-label">PROFITABILITY & FINANCIAL HEALTH</div><div class="equity-data-grid">${fields.slice(8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div>${f.business_summary?`<div class="equity-section-label">BUSINESS PROFILE</div><p class="equity-mini">${esc(f.business_summary)}</p>`:''}<div class="equity-mini" style="margin-top:10px">Provider: ${esc(f.provider||f.provider_status||'Not identified')} · ${esc(f.source||'Fundamental data provider')}${f.financial_period?' · Latest financial period: '+esc(f.financial_period):''}</div>${f.missing_fields_note?`<div class="equity-mini" style="margin-top:6px">${esc(f.missing_fields_note)}</div>`:''}${f.provider_error?`<div class="equity-status error" style="margin-top:8px">Fallback diagnostics: ${esc(f.provider_error)}</div>`:''}`;
 }
 function eqFundVal(label,v){if(!hasNum(v))return 'Unavailable';if(['Market cap','Revenue','Free cash flow'].includes(label))return eqMoney(v);return n(v,2)}
 function equityRenderTechnicals(t){
@@ -564,8 +564,8 @@ function equityRenderStatements(f){
  let html='';
  for(let [key,label] of Object.entries(labels)){let arr=fs[key]||[];html+=`<div class="equity-section-label">${label.toUpperCase()}</div>`;
   if(!arr.length){html+='<div class="equity-mini">Not supplied by the data provider for this company.</div>';continue}
-  let first=arr[0]||{};let entries=Object.entries(first).filter(([k,v])=>v&&typeof v==='object'&&('raw'in v||'fmt'in v)).slice(0,20);
-  html+=`<div class="equity-data-grid">${entries.map(([k,v])=>eqItem(k.replace(/([A-Z])/g,' $1'),v.raw??v.fmt??'—')).join('')}</div>`;
+  let first=arr[0]||{};let entries=Object.entries(first).filter(([k,v])=>v&&typeof v==='object'&&('raw'in v||'fmt'in v)).slice(0,24);
+  html+=`${first.period?`<div class="equity-mini">Reported period: ${esc(first.period)} · INR crore</div>`:''}<div class="equity-data-grid">${entries.map(([k,v])=>eqItem(k.replace(/([A-Z])/g,' $1'),v.fmt??v.raw??'—')).join('')}</div>`;
  }
  $('equityDetailData').innerHTML=html;
 }
