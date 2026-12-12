@@ -47,6 +47,27 @@ body{background:radial-gradient(ellipse at 75% -10%,rgba(38,68,101,.22),transpar
 @media(max-width:900px){.strategy-layout,.strategy-two{grid-template-columns:1fr}}
 @media(max-width:600px){.strategy-form-grid{grid-template-columns:1fr}.strategy-form-grid .wide{grid-column:auto}.strategy-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.strategy-chart svg{height:220px}.strategy-heatmap td{min-width:43px}}
 
+
+/* Customer overview aligned with the Finandata administrator terminal */
+:root{--bg:#08111f;--panel:#101c2d;--panel2:#142238;--line:#24344b;--muted:#8fa2bb;--text:#e8eef7;--gold:#d8b56d;--green:#32c48d;--red:#f06c75;--blue:#75a9f8;--shadow:0 14px 38px #0005}
+body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),var(--bg);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}
+.sidebar{background:#091321;border-right-color:var(--line)}
+.topbar{min-height:72px;background:#0a1524d9;backdrop-filter:blur(12px);border-bottom-color:var(--line)}
+.ticker{background:rgba(10,21,36,.96);border-bottom-color:var(--line)}
+.content{max-width:1600px;padding:28px 30px 50px}
+.heading h1{font-size:25px;letter-spacing:-.5px}
+.heading p{font-size:12px;line-height:1.5}
+.card{background:linear-gradient(180deg,#122137,#0f1b2b);border-color:var(--line);box-shadow:var(--shadow)}
+.card h3{font-size:11px;letter-spacing:.8px;color:#b9c9dc}
+.stat{background:#0d1929;border-color:var(--line)}
+.chart{background:linear-gradient(180deg,#0b192a,#0a1727);border:1px solid #263b56;border-radius:10px;padding:5px}
+.btn{font-weight:600}.pill{letter-spacing:.6px}
+.overview-eyebrow{font-size:10px;color:var(--gold);letter-spacing:1.6px;text-transform:uppercase;margin-bottom:4px}
+.overview-metric{font-size:22px;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+.overview-stat-card{position:relative;overflow:hidden;min-height:105px}
+.overview-stat-card:after{content:"";position:absolute;right:-28px;top:-35px;width:95px;height:95px;border:1px solid rgba(216,181,109,.10);border-radius:50%}
+@media(max-width:720px){.content{padding:16px 12px 30px}.heading h1{font-size:21px}}
+
 </style></head><body><div class="shell">
 <aside class="sidebar" id="sidebar"><div class="brand"><span class="mark">F</span>FINAN<span>DATA</span></div><div class="navlabel">MARKET MONITOR</div><nav class="nav">
 <button class="active" data-page="overview"><span class="ico">▦</span>Overview</button><button data-page="charts"><span class="ico">⌁</span>Charts &amp; Technicals</button><button data-page="chain"><span class="ico">⌗</span>Option Chain</button><button data-page="global"><span class="ico">◎</span>Global Markets</button><button data-page="news"><span class="ico">◷</span>Market Intelligence</button>
@@ -56,8 +77,8 @@ body{background:radial-gradient(ellipse at 75% -10%,rgba(38,68,101,.22),transpar
 <main class="main"><header class="topbar"><div class="row"><button class="btn mobilemenu" id="menuBtn">☰</button><span class="crumb">Finandata / <b id="crumb">Overview</b></span></div><div class="topright"><span class="pill">● RESEARCH ACCESS</span><span class="data-live"><i></i> DATA FEED</span><span id="clock">--:-- IST</span><span id="customerName">Customer</span><button class="btn" id="logout">Sign out</button></div></header>
 <div class="ticker" id="ticker"><div class="tick"><small>NIFTY 50</small><strong>—</strong><em>Loading quote</em></div><div class="tick"><small>INDIA VIX</small><strong>—</strong><em>Loading quote</em></div><div class="tick"><small>BANK NIFTY</small><strong>—</strong><em>Loading quote</em></div></div>
 <div class="content">
-<section class="page active" id="page-overview"><div class="heading"><div><h1>Market Overview</h1><p>Indian market snapshot, technical trends and research intelligence.</p></div><button class="btn" onclick="refreshAll()">↻ Refresh data</button></div>
-<div class="grid"><div class="card span-3"><h3>NIFTY 50</h3><div class="metric" id="niftyValue">—</div><div class="sub" id="niftyChange">Waiting for quote</div></div><div class="card span-3"><h3>INDIA VIX</h3><div class="metric" id="vixValue">—</div><div class="sub" id="vixChange">Volatility indicator</div></div><div class="card span-3"><h3>BANK NIFTY</h3><div class="metric" id="bankValue">—</div><div class="sub" id="bankChange">Waiting for quote</div></div><div class="card span-3"><h3>MARKET STATUS</h3><div class="metric gold" style="font-size:19px" id="marketState">—</div><div class="sub">Exchange session · IST</div></div>
+<section class="page active" id="page-overview"><div class="heading"><div><div class="overview-eyebrow">Trading workspace · Customer research</div><h1>Market overview</h1><p>Indian market snapshot, technical trends and research intelligence.</p></div><button class="btn" onclick="refreshAll()">↻ Refresh</button></div>
+<div class="grid"><div class="card span-3 overview-stat-card"><h3>NIFTY 50</h3><div class="overview-metric" id="niftyValue">—</div><div class="sub" id="niftyChange">Waiting for quote</div></div><div class="card span-3 overview-stat-card"><h3>INDIA VIX</h3><div class="overview-metric" id="vixValue">—</div><div class="sub" id="vixChange">Volatility indicator</div></div><div class="card span-3 overview-stat-card"><h3>BANK NIFTY</h3><div class="overview-metric" id="bankValue">—</div><div class="sub" id="bankChange">Waiting for quote</div></div><div class="card span-3 overview-stat-card"><h3>MARKET STATUS</h3><div class="overview-metric gold" style="font-size:19px" id="marketState">—</div><div class="sub">Exchange session · IST</div></div>
 <div class="card span-8"><div class="row"><h3>NIFTY INTRADAY CHART</h3><div class="controls"><select class="select" id="overviewInterval"><option value="5">5 min</option><option value="1">1 min</option><option value="15">15 min</option></select></div></div><svg id="overviewChart" class="chart" viewBox="0 0 900 270" preserveAspectRatio="none"></svg><div class="sub" id="overviewStamp">Chart data loading…</div></div>
 <div class="card span-4"><h3>NIFTY TECHNICAL SNAPSHOT</h3><div class="statgrid" style="grid-template-columns:repeat(2,1fr)"><div class="stat"><label>EMA 20</label><b id="ema20">—</b></div><div class="stat"><label>EMA 50</label><b id="ema50">—</b></div><div class="stat"><label>RSI 14</label><b id="rsi">—</b></div><div class="stat"><label>VWAP</label><b id="vwap">—</b></div></div><div class="sub" style="margin-top:14px">Trend: <b id="trend" class="gold">—</b></div><h3 style="margin-top:20px">PIVOT LEVELS</h3><div id="levels" class="sub">—</div></div>
 <div class="card span-12"><div class="row"><h3>Latest Market Intelligence</h3><button class="btn" data-goto="news">View all news →</button></div><div id="overviewNews"><div class="empty">Loading headlines…</div></div></div></div></section>
@@ -74,7 +95,7 @@ body{background:radial-gradient(ellipse at 75% -10%,rgba(38,68,101,.22),transpar
   <div class="strategy-form-grid">
    <label>Underlying<select class="select" id="slUnderlying"><option value="NIFTY">NIFTY 50</option><option value="BANKNIFTY">BANK NIFTY</option></select></label>
    <label>Expiry<select class="select" id="slExpiry"><option value="">Loading expiries…</option></select></label>
-   <label>Lots<input class="select" id="slLots" type="number" min="1" max="20" value="1"></label>
+   <label>Lots<input class="select" id="slLots" type="number" min="1" step="1" value="1"><small class="sub">No 20-lot cap · research model only</small></label>
    <label>Minimum absolute delta<input class="select" id="slDeltaMin" type="number" min="0.01" max="0.79" step="0.01" value="0.10"></label>
    <label>Maximum absolute delta<input class="select" id="slDeltaMax" type="number" min="0.02" max="0.80" step="0.01" value="0.25"></label>
    <label>Wing width (points)<input class="select" id="slWingWidth" type="number" min="25" step="25" value="100"></label>

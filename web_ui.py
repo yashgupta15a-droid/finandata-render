@@ -764,8 +764,13 @@ def _customer_strategy_preview(body):
     if symbol not in ("NIFTY","BANKNIFTY"): raise ValueError("Choose NIFTY or BANKNIFTY.")
     if structure not in CUSTOMER_STRATEGY_STRUCTURES: raise ValueError("Unsupported strategy structure.")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",expiry): raise ValueError("Choose a valid expiry.")
-    lots=int(body.get("lots") or 1)
-    if not 1 <= lots <= min(int(getattr(option_desk,"MAX_LOTS",20)),20): raise ValueError("Lots must be between 1 and 20.")
+    raw_lots=body.get("lots") or 1
+    try:
+        lots=int(raw_lots)
+        if float(raw_lots) != lots: raise ValueError
+    except (TypeError,ValueError,OverflowError):
+        raise ValueError("Lots must be a whole number.")
+    if lots < 1: raise ValueError("Lots must be at least 1.")
     dmin=float(body.get("delta_min",0.10)); dmax=float(body.get("delta_max",0.25))
     if not (0.01 <= dmin < dmax <= 0.80): raise ValueError("Delta band must satisfy 0.01 ≤ minimum < maximum ≤ 0.80.")
     width=float(body.get("wing_width") or 100)

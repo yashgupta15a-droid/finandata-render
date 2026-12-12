@@ -92,3 +92,7 @@ The customer page consumes the server's shared option-chain feed. Before making 
 - Optional manual CE, PE, centre, call-wing, put-wing, lower-wing and upper-wing strike overrides. Blank fields retain automatic delta-based selection.
 - Manual strikes must exist in the selected expiry option chain with usable quote and IV data; invalid or wrong-side wing selections are rejected.
 - Profit heat map now includes 0.25%, 0.50%, 0.75%, 1.00%, 1.50% and 2.00% spot moves in both directions, plus wider stress scenarios. Each row shows the implied underlying level.\n
+
+## Customer overview styling and Strategy Lab lot quantity (12 Dec 2026)
+- Customer Overview visual styling aligned more closely with the administrator terminal: matching dark navy/gold palette, card treatment, typography, spacing and market-snapshot hierarchy. Customer-specific read-only navigation and data remain unchanged.
+- Strategy Lab lot quantity no longer has the hard-coded 20-lot ceiling in either the browser input or preview endpoint. It accepts positive whole-number lot quantities. This is a research-only calculation and does not enable order execution or change broker/risk limits elsewhere.
