@@ -638,15 +638,50 @@ def customer_chain(symbol: str = "NIFTY", expiry: str = "",
     safe_fields = ("ltp", "last_price", "bid_price", "ask_price", "bid_qty", "ask_qty",
                    "volume", "oi", "open_interest", "iv", "implied_volatility",
                    "delta", "gamma", "theta", "vega", "change", "change_percent")
+    # Shared market-data snapshots let the research UI calculate OI change between
+    # successive chain loads without reading or exposing any customer broker data.
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS customer_option_oi_snapshots (
+            symbol TEXT NOT NULL, expiry TEXT NOT NULL, strike REAL NOT NULL,
+            option_type TEXT NOT NULL, trading_date TEXT NOT NULL,
+            oi REAL NOT NULL, captured_at TEXT NOT NULL,
+            PRIMARY KEY(symbol,expiry,strike,option_type,trading_date)
+        )""")
+    now = datetime.now(IST)
+    trading_date = now.date().isoformat()
     data = []
-    for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
-        item = {"strike": float(row.get("strike_price") or 0)}
-        for side, opt_type in (("ce", "CE"), ("pe", "PE")):
-            raw = option_desk._opt(row, opt_type) or {}
-            item[side] = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
-        data.append(item)
+    with _db() as c:
+        for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
+            strike = float(row.get("strike_price") or 0)
+            item = {"strike": strike}
+            for side, opt_type in (("ce", "CE"), ("pe", "PE")):
+                raw = option_desk._opt(row, opt_type) or {}
+                safe = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
+                current_oi = safe.get("oi", safe.get("open_interest"))
+                try:
+                    current_oi = float(current_oi) if current_oi is not None else None
+                except (TypeError, ValueError):
+                    current_oi = None
+                if current_oi is not None:
+                    previous = c.execute("SELECT oi FROM customer_option_oi_snapshots WHERE symbol=? AND expiry=? AND strike=? AND option_type=? AND trading_date=?",
+                                          (sym, expiry, strike, opt_type, trading_date)).fetchone()
+                    if previous:
+                        delta_oi = current_oi - float(previous[0])
+                        safe["oi_change"] = delta_oi
+                        safe["oi_change_pct"] = (delta_oi / float(previous[0]) * 100.0) if float(previous[0]) else None
+                    else:
+                        safe["oi_change"] = None
+                        safe["oi_change_pct"] = None
+                    c.execute("INSERT INTO customer_option_oi_snapshots(symbol,expiry,strike,option_type,trading_date,oi,captured_at) VALUES(?,?,?,?,?,?,?) "
+                              "ON CONFLICT(symbol,expiry,strike,option_type,trading_date) DO UPDATE SET oi=excluded.oi,captured_at=excluded.captured_at",
+                              (sym, expiry, strike, opt_type, trading_date, current_oi, now.isoformat()))
+                else:
+                    safe["oi_change"] = None
+                    safe["oi_change_pct"] = None
+                item[side] = safe
+            data.append(item)
     return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
-            "as_of": datetime.now(IST).isoformat(), "rows": data}
+            "as_of": now.isoformat(), "rows": data}
 
 
 # Customer Strategy Lab: isolated, research-only option analytics.
