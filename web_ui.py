@@ -568,11 +568,73 @@ def customer_expiries(symbol: str = "NIFTY", _: dict = Depends(_customer_auth)):
 
 
 @app.get("/api/customer/news")
-def customer_news(limit: int = 50, sort: str = "latest", _: dict = Depends(_customer_auth)):
-    payload = news(limit=limit, sort=sort, _=None)
-    return {"items": payload["items"], "sort": payload["sort"]}
+def customer_news(limit: int = 50, sort: str = "latest", hours: int = 48,
+                  scope: str = "all", _: dict = Depends(_customer_auth)):
+    payload = news(limit=limit, sort=sort, hours=hours, scope=scope, _=None)
+    safe_items = []
+    for item in payload.get("items", []):
+        safe_items.append({k: item.get(k) for k in (
+            "published", "title", "category", "source", "summary", "sentiment_label",
+            "market_impact", "impact_direction", "importance", "impact_reason", "link") if k in item})
+    return {"items": safe_items, "sort": payload.get("sort"), "scope": payload.get("scope"),
+            "freshness": payload.get("freshness")}
 
 
+
+
+# Customer-only market-data endpoints. These are deliberately read-only and
+# return explicit allowlists; they never expose owner account/broker state.
+@app.get("/api/customer/ticker")
+def customer_ticker(_: dict = Depends(_customer_auth)):
+    payload = index_ticker(_=None)
+    safe = {"updated_at": payload.get("updated_at"), "quotes": {}}
+    for name, item in (payload.get("quotes") or {}).items():
+        safe["quotes"][name] = {
+            k: item.get(k) for k in ("last_price", "net_change", "percent_change", "volume", "average_price", "oi", "timestamp", "error")
+            if k in item
+        }
+    return safe
+
+
+@app.get("/api/customer/chain")
+def customer_chain(symbol: str = "NIFTY", expiry: str = "",
+                   _: dict = Depends(_customer_auth)):
+    symbol = str(symbol or "NIFTY").upper().replace(" ", "")
+    if symbol not in ("NIFTY", "BANKNIFTY"):
+        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry or ""):
+        raise HTTPException(status_code=400, detail="Choose a valid expiry date first.")
+    sym, _key, _contracts, rows = option_desk._chain(symbol, expiry)
+    spot_values = [float(r.get("underlying_spot_price")) for r in rows if r.get("underlying_spot_price")]
+    safe_fields = ("ltp", "last_price", "bid_price", "ask_price", "bid_qty", "ask_qty",
+                   "volume", "oi", "open_interest", "iv", "implied_volatility",
+                   "delta", "gamma", "theta", "vega", "change", "change_percent")
+    data = []
+    for row in sorted(rows, key=lambda x: float(x.get("strike_price") or 0)):
+        item = {"strike": float(row.get("strike_price") or 0)}
+        for side, opt_type in (("ce", "CE"), ("pe", "PE")):
+            raw = option_desk._opt(row, opt_type) or {}
+            item[side] = {k: raw[k] for k in safe_fields if k in raw and isinstance(raw[k], (str, int, float, type(None), bool))}
+        data.append(item)
+    return {"symbol": sym, "expiry": expiry, "spot": spot_values[0] if spot_values else None,
+            "as_of": datetime.now(IST).isoformat(), "rows": data}
+
+
+@app.get("/api/customer/global-indices")
+def customer_global_indices(_: dict = Depends(_customer_auth)):
+    payload = global_indices(_=None)
+    safe_rows = []
+    for item in payload.get("indices", []):
+        safe_rows.append({k: item.get(k) for k in (
+            "name", "country", "segment", "last_price", "net_change", "percent_change",
+            "latency", "status", "source", "start_time", "end_time") if k in item})
+    indicators = {}
+    for name, item in (payload.get("indicators") or {}).items():
+        indicators[name] = {k: item.get(k) for k in (
+            "name", "last_price", "net_change", "percent_change", "latency", "status", "source") if k in item}
+    return {"updated_at": payload.get("updated_at"), "indices": safe_rows,
+            "indicators": indicators, "quoted_count": payload.get("quoted_count"),
+            "instrument_count": payload.get("instrument_count")}
 
 
 @app.get("/healthz")
