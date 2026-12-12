@@ -238,15 +238,15 @@ body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),v
 
 <section class="page" id="page-equity">
  <div class="equity-hero">
-  <div class="equity-intro"><div class="equity-kicker">NSE CASH EQUITY · QUANTITATIVE RESEARCH</div><h2>Equity Research Desk</h2><p>Discover stocks using price momentum, trend, relative volume and technical strength. Search the NSE equity directory, filter by sector and open a full stock research profile. Rankings are historical screens — not predictions or trade instructions.</p></div>
+  <div class="equity-intro"><div class="equity-kicker">NSE CASH EQUITY · QUANTITATIVE RESEARCH</div><h2>Equity Research Desk</h2><div class="equity-status" style="border-color:#8a7043;background:#302719;color:#f2d99d;font-weight:800">DEMO MODE — synthetic sample prices and indicators only. Not live market data; do not use for trading.</div><p>Discover stocks using price momentum, trend, relative volume and technical strength. Search the NSE equity directory, filter by sector and open a full stock research profile. Rankings are historical screens — not predictions or trade instructions.</p></div>
   <div class="equity-coverage"><div class="stat"><label>UNIVERSE SEARCH</label><b id="equityUniverseCount">—</b><div class="sub">NSE-listed symbols</div></div><div class="stat"><label>SCANNED THIS RUN</label><b id="equityScanned">—</b><div class="sub">Market-data coverage set</div></div><div class="stat"><label>DATA DATE</label><b id="equityDataDate">—</b><div class="sub">Latest candle date</div></div><div class="stat"><label>PROVIDER STATUS</label><b id="equityProviderStatus">Waiting</b><div class="sub">Daily OHLCV history</div></div></div>
  </div>
  <div class="card" style="margin-bottom:14px">
   <div class="row" style="gap:10px;flex-wrap:wrap"><div><h3 style="margin:0">MARKET SCANNER</h3><div class="sub">Top-ranked stocks by selected horizon</div></div><button class="btn gold" id="equityRefresh">↻ Run scan</button></div>
-  <div class="equity-toolbar"><div class="equity-periods" id="equityPeriods"><button class="active" data-period="next_day">Next trading day</button><button data-period="next_week">Next week</button><button data-period="next_month">Next month</button></div><select class="select" id="equitySector"><option value="all">All sectors</option><option>Financial Services</option><option>Technology</option><option>Healthcare</option><option>Consumer Cyclical</option><option>Consumer Defensive</option><option>Industrials</option><option>Energy</option><option>Basic Materials</option><option>Utilities</option><option>Real Estate</option><option>Communication Services</option><option>Unclassified</option></select><input class="select" id="equitySearch" placeholder="Search NSE symbol or company"><button class="btn" id="equitySearchBtn">Find stock</button></div>
+  <div class="equity-toolbar"><div class="equity-periods" id="equityPeriods"><button class="active" data-period="next_day">Next trading day</button><button data-period="next_week">Next week</button><button data-period="next_month">Next month</button></div><select class="select" id="equitySector"><option value="all">All sectors</option><option>Financial Services</option><option>Technology</option><option>Healthcare</option><option>Consumer Cyclical</option><option>Consumer Defensive</option><option>Industrials</option><option>Energy</option><option>Basic Materials</option><option>Utilities</option><option>Real Estate</option><option>Communication Services</option><option>Unclassified</option></select><select class="select" id="equityMarketCap"><option value="all">All market caps (demo)</option><option value="large">Large ≥ ₹20,000 Cr</option><option value="mid">Mid ₹5,000–20,000 Cr</option><option value="small">Small &lt; ₹5,000 Cr</option><option value="unavailable">Unavailable</option></select><input class="select" id="equitySearch" placeholder="Search NSE symbol or company"><button class="btn" id="equitySearchBtn">Find stock</button></div>
   <div class="equity-kpis"><div class="equity-kpi"><small>Stocks ranked</small><b id="equityRanked">—</b></div><div class="equity-kpi"><small>Bullish trend</small><b id="equityBullish">—</b></div><div class="equity-kpi"><small>Average relative volume</small><b id="equityAvgVolume">—</b></div><div class="equity-kpi"><small>Best screen score</small><b id="equityBestScore">—</b></div></div>
   <div id="equityScanStatus" class="equity-status">Choose a horizon and run the scanner to load market data.</div>
-  <div class="tablewrap"><table class="equity-table"><thead><tr><th>#</th><th>Stock / Sector</th><th>Last price</th><th>Day %</th><th>Week %</th><th>Month %</th><th>RSI</th><th>Rel. vol.</th><th>Trend</th><th>Score</th></tr></thead><tbody id="equityRows"><tr><td colspan="10" class="empty">Run the scanner to retrieve stock data.</td></tr></tbody></table></div>
+  <div class="tablewrap"><table class="equity-table"><thead><tr><th>#</th><th>Stock / Sector</th><th>Market cap (demo)</th><th>Last price</th><th>Day %</th><th>Week %</th><th>Month %</th><th>RSI</th><th>Rel. vol.</th><th>Trend</th><th>Score</th></tr></thead><tbody id="equityRows"><tr><td colspan="11" class="empty">Run the scanner to retrieve stock data.</td></tr></tbody></table></div>
   <div class="equity-mini" id="equityCoverageNote" style="margin-top:10px">Market data will be labelled with its provider and timestamp. The NSE search directory and scanner coverage are different.</div>
  </div>
  <div class="equity-layout">
@@ -529,7 +529,7 @@ function eqMoney(v){if(!hasNum(v))return '—';let x=Number(v);if(Math.abs(x)>=1
 function eqItem(label,value){return `<div class="equity-data-item"><small>${esc(label)}</small><b>${esc(String(value??'—'))}</b></div>`}
 function eqRenderRows(rows){
  equityRows=rows||[];
- $('equityRows').innerHTML=equityRows.map((r,i)=>`<tr data-equity-symbol="${esc(r.symbol)}"><td class="equity-rank">${i+1}</td><td><span class="equity-stock-link">${esc(r.symbol)}</span><div class="sub">${esc(r.sector||'Unclassified')}</div></td><td>₹${n(r.last_price)}</td><td class="${tone(r.change_pct)}">${eqPct(r.change_pct)}</td><td class="${tone(r.week_pct)}">${eqPct(r.week_pct)}</td><td class="${tone(r.month_pct)}">${eqPct(r.month_pct)}</td><td>${eqFmt(r.rsi,1)}</td><td>${hasNum(r.relative_volume)?n(r.relative_volume,2)+'x':'—'}</td><td><span class="tag">${esc(r.trend||'—')}</span></td><td><span class="equity-score">${eqFmt(r.score,1)}</span></td></tr>`).join('')||'<tr><td colspan="10" class="empty">No stocks matched this sector or no valid market history was returned.</td></tr>';
+ $('equityRows').innerHTML=equityRows.map((r,i)=>`<tr data-equity-symbol="${esc(r.symbol)}"><td class="equity-rank">${i+1}</td><td><span class="equity-stock-link">${esc(r.symbol)}</span><div class="sub">${esc(r.sector||'Unclassified')}</div></td><td>${hasNum(r.market_cap_cr)?'₹'+n(r.market_cap_cr,0)+' Cr':'—'}</td><td>₹${n(r.last_price)}</td><td class="${tone(r.change_pct)}">${eqPct(r.change_pct)}</td><td class="${tone(r.week_pct)}">${eqPct(r.week_pct)}</td><td class="${tone(r.month_pct)}">${eqPct(r.month_pct)}</td><td>${eqFmt(r.rsi,1)}</td><td>${hasNum(r.relative_volume)?n(r.relative_volume,2)+'x':'—'}</td><td><span class="tag">${esc(r.trend||'—')}</span></td><td><span class="equity-score">${eqFmt(r.score,1)}</span></td></tr>`).join('')||'<tr><td colspan="11" class="empty">No stocks matched this sector or no valid market history was returned.</td></tr>';
  $('equityRanked').textContent=String(equityRows.length);
  $('equityBullish').textContent=String(equityRows.filter(x=>x.trend==='Bullish').length);
  let rv=equityRows.map(x=>Number(x.relative_volume)).filter(Number.isFinite);
@@ -538,16 +538,16 @@ function eqRenderRows(rows){
 }
 async function equityScan(force=false){
  const btn=$('equityRefresh');btn.disabled=true;btn.textContent='Scanning…';
- $('equityScanStatus').className='equity-status';$('equityScanStatus').textContent='Fetching daily price histories for 10 selected liquid NSE stocks…';
+ $('equityScanStatus').className='equity-status';$('equityScanStatus').textContent='Loading illustrative demo sample data…';
  try{
-  let url='/api/customer/equity/scan?period='+encodeURIComponent(equityPeriod)+'&sector='+encodeURIComponent($('equitySector').value)+(force?'&refresh=1':'');
+  let url='/api/customer/equity/scan?period='+encodeURIComponent(equityPeriod)+'&sector='+encodeURIComponent($('equitySector').value)+'&market_cap='+encodeURIComponent($('equityMarketCap').value)+(force?'&refresh=1':'');
   let d=await api(url);eqRenderRows(d.rows||[]);
-  $('equityScanned').textContent=String(d.scanned??'—');$('equityDataDate').textContent=(d.rows?.[0]?.as_of||d.as_of||'—').slice(0,10);
-  $('equityProviderStatus').textContent=(d.scanned||0)>0?'Available':'Unavailable';
+  $('equityScanned').textContent=String(d.scanned??'—');$('equityDataDate').textContent='DEMO';
+  $('equityProviderStatus').textContent='DEMO ONLY';
   $('equityCoverageNote').textContent=(d.coverage_note||'')+' '+(d.provider_note||'');
   $('equityScanStatus').className='equity-status good';
-  $('equityScanStatus').textContent=`${d.scanned} stocks scanned · ${d.failed||0} unavailable · ${d.source||'Market data'} · ${d.as_of||''}`;
- }catch(e){$('equityScanStatus').className='equity-status error';$('equityScanStatus').textContent=e.message;$('equityProviderStatus').textContent='Unavailable';$('equityRows').innerHTML=`<tr><td colspan="10" class="empty">${esc(e.message)}</td></tr>`;eqRenderRows([])}
+  $('equityScanStatus').textContent=`DEMO MODE · ${d.rows?.length||0} illustrative rows · ${d.coverage_note||''} ${d.provider_note||''}`;
+ }catch(e){$('equityScanStatus').className='equity-status error';$('equityScanStatus').textContent=e.message;$('equityProviderStatus').textContent='Unavailable';$('equityRows').innerHTML=`<tr><td colspan="11" class="empty">${esc(e.message)}</td></tr>`;eqRenderRows([])}
  finally{btn.disabled=false;btn.textContent='↻ Run scan'}
 }
 async function equityDirectory(q){
@@ -568,7 +568,7 @@ function equityChart(candles){
 }
 function equityRenderFundamentals(f){
  const fields=[['Market cap',f.market_cap],['Trailing P/E',f.trailing_pe],['Forward P/E',f.forward_pe],['Price / book',f.price_to_book],['EPS',f.eps],['Book value',f.book_value],['Dividend yield',hasNum(f.dividend_yield)?(Number(f.dividend_yield)*100).toFixed(2)+'%':null],['Beta',f.beta],['Revenue',f.revenue],['Revenue growth',hasNum(f.revenue_growth)?(Number(f.revenue_growth)*100).toFixed(2)+'%':null],['Earnings growth',hasNum(f.earnings_growth)?(Number(f.earnings_growth)*100).toFixed(2)+'%':null],['Gross margin',hasNum(f.gross_margin)?(Number(f.gross_margin)*100).toFixed(2)+'%':null],['Operating margin',hasNum(f.operating_margin)?(Number(f.operating_margin)*100).toFixed(2)+'%':null],['Net margin',hasNum(f.profit_margin)?(Number(f.profit_margin)*100).toFixed(2)+'%':null],['ROE',hasNum(f.roe)?(Number(f.roe)*100).toFixed(2)+'%':null],['ROA',hasNum(f.roa)?(Number(f.roa)*100).toFixed(2)+'%':null],['Debt / equity',f.debt_to_equity],['Current ratio',f.current_ratio],['Free cash flow',f.free_cash_flow]];
- $('equityDetailData').innerHTML=`<div class="equity-section-label">VALUATION & SIZE</div><div class="equity-data-grid">${fields.slice(0,8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div><div class="equity-section-label">PROFITABILITY & FINANCIAL HEALTH</div><div class="equity-data-grid">${fields.slice(8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div>${f.business_summary?`<div class="equity-section-label">BUSINESS PROFILE</div><p class="equity-mini">${esc(f.business_summary)}</p>`:''}<div class="equity-mini" style="margin-top:10px">Provider: ${esc(f.provider||f.provider_status||'Not identified')} · ${esc(f.source||'Fundamental data provider')}${f.financial_period?' · Latest financial period: '+esc(f.financial_period):''}</div>${f.data_quality?`<div class="equity-mini" style="margin-top:6px">Data coverage: ${Object.keys(f).filter(k=>['market_cap','trailing_pe','forward_pe','price_to_book','eps','book_value','dividend_yield','beta','revenue','revenue_growth','earnings_growth','gross_margin','operating_margin','profit_margin','roe','roa','debt_to_equity','current_ratio','free_cash_flow'].includes(k)&&hasNum(f[k])).length} of 19 fields populated.</div>`:''}${f.missing_fields_note?`<div class="equity-mini" style="margin-top:6px">${esc(f.missing_fields_note)}</div>`:''}<div class="equity-mini" style="margin-top:6px">Verify reported company results against <a href="https://www.nseindia.com/companies-listing/corporate-filings-financial-results" target="_blank" rel="noopener" style="color:var(--gold)">NSE corporate financial filings</a>.</div>${f.provider_error?`<div class="equity-status error" style="margin-top:8px">Fallback diagnostics: ${esc(f.provider_error)}</div>`:''}`;
+ $('equityDetailData').innerHTML=`<div class="equity-section-label">VALUATION & SIZE</div><div class="equity-data-grid">${fields.slice(0,8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div><div class="equity-section-label">PROFITABILITY & FINANCIAL HEALTH</div><div class="equity-data-grid">${fields.slice(8).map(x=>eqItem(x[0],eqFundVal(x[0],x[1]))).join('')}</div>${f.business_summary?`<div class="equity-section-label">BUSINESS PROFILE</div><p class="equity-mini">${esc(f.business_summary)}</p>`:''}<div class="equity-mini" style="margin-top:10px">Provider: ${esc(f.provider||f.provider_status||'Not identified')} · ${esc(f.source||'Fundamental data provider')}${f.financial_period?' · Latest financial period: '+esc(f.financial_period):''}</div>${f.data_quality?`<div class="equity-mini" style="margin-top:6px">Data coverage: ${Object.keys(f).filter(k=>['market_cap','trailing_pe','forward_pe','price_to_book','eps','book_value','dividend_yield','beta','revenue','revenue_growth','earnings_growth','gross_margin','operating_margin','profit_margin','roe','roa','debt_to_equity','current_ratio','free_cash_flow'].includes(k)&&hasNum(f[k])).length} of 19 fields populated.</div>`:''}${f.missing_fields_note?`<div class="equity-mini" style="margin-top:6px">${esc(f.missing_fields_note)}</div>`:''}<div class="equity-mini" style="margin-top:6px;color:#e5c77e;font-weight:800">DEMO MODE: no real fundamentals or market prices are supplied.</div><div class="equity-mini" style="margin-top:6px">Verify reported company results against <a href="https://www.nseindia.com/companies-listing/corporate-filings-financial-results" target="_blank" rel="noopener" style="color:var(--gold)">NSE corporate financial filings</a>.</div>${f.provider_error?`<div class="equity-status error" style="margin-top:8px">Fallback diagnostics: ${esc(f.provider_error)}</div>`:''}`;
 }
 function eqFundVal(label,v){if(!hasNum(v))return 'Unavailable';if(['Market cap','Revenue','Free cash flow'].includes(label))return eqMoney(v);return n(v,2)}
 function equityRenderTechnicals(t){
@@ -592,9 +592,9 @@ async function equityLoadStock(symbol){
   let d=await api('/api/customer/equity/stock/'+encodeURIComponent(symbol));equityProfile=d;equitySelected=symbol;
   $('equityDetailName').textContent=d.name||d.symbol;$('equityDetailMeta').textContent=`${d.symbol} · ${d.industry||'Industry not supplied'} · ${d.exchange||'NSE'}`;
   $('equityDetailSector').textContent=d.sector||'Unclassified';$('equityDetailPrice').textContent='₹'+n(d.last_price,2);
-  $('equityDetailChange').textContent=`${eqPct(d.change_pct)} · ${d.as_of||''} · ${d.source||''}`;$('equityDetailChange').className='sub '+tone(d.change_pct);
+  $('equityDetailChange').textContent=`${eqPct(d.change_pct)} · ${d.as_of||'DEMO DATA'} · ${d.source||'Demo'}`;$('equityDetailChange').className='sub '+tone(d.change_pct);
   equityChart(d.candles);equityShowTab(equityTab);
-  $('equityDetailNote').textContent=d.data_note||'';
+  $('equityDetailNote').textContent=d.data_note||'DEMO ONLY — synthetic values, not live market data.';
  }catch(e){$('equityDetailData').innerHTML=`<div class="equity-status error">${esc(e.message)}</div>`;$('equityDetailMeta').textContent='Research data unavailable';$('equityDetailChart').innerHTML='<text x="50%" y="50%" fill="#91a4bd" text-anchor="middle">No price history</text>'}
 }
 function equityShowTab(tab){
@@ -605,21 +605,18 @@ function equityShowTab(tab){
 async function equityInit(){
  if(equityStarted)return;equityStarted=true;
  $('equityScanStatus').className='equity-status';
- $('equityScanStatus').textContent='Customer-facing Equity Research is awaiting a licensed market-data feed. Upstox private-use data is available only in the owner terminal.';
- $('equityProviderStatus').textContent='Awaiting licence';
- $('equityScanned').textContent='—';
- $('equityRows').innerHTML='<tr><td colspan="10" class="empty">Customer scanner paused until licensed market data is connected.</td></tr>';
- $('equityRefresh').disabled=true;
- return;
+ $('equityScanStatus').textContent='DEMO MODE — synthetic sample data only; not connected to live market feeds.';
+ $('equityProviderStatus').textContent='DEMO ONLY';
+ $('equityScanned').textContent='10 sample symbols';
  document.querySelectorAll('#equityPeriods button').forEach(b=>b.onclick=()=>{equityPeriod=b.dataset.period;document.querySelectorAll('#equityPeriods button').forEach(x=>x.classList.toggle('active',x===b));equityScan()});
- $('equityRefresh').onclick=()=>equityScan(true);$('equitySector').onchange=()=>equityScan();
+ $('equityRefresh').onclick=()=>equityScan(true);$('equitySector').onchange=()=>equityScan();$('equityMarketCap').onchange=()=>equityScan();
  $('equitySearchBtn').onclick=async()=>{let q=$('equitySearch').value.trim();if(!q)return;let d=await api('/api/customer/equity/universe?q='+encodeURIComponent(q)+'&limit=10');if(d.stocks?.length)equityLoadStock(d.stocks[0].symbol);else $('equityScanStatus').textContent='No NSE symbol matched that search.'};
  $('equitySearch').addEventListener('keydown',e=>{if(e.key==='Enter')$('equitySearchBtn').click()});
  $('equityDirectoryBtn').onclick=()=>equityDirectory($('equityDirectorySearch').value.trim());
  $('equityDirectorySearch').addEventListener('keydown',e=>{if(e.key==='Enter')equityDirectory($('equityDirectorySearch').value.trim())});
  document.querySelectorAll('[data-equity-tab]').forEach(b=>b.onclick=()=>equityShowTab(b.dataset.equityTab));
  document.addEventListener('click',e=>{let tr=e.target.closest('[data-equity-symbol]');if(tr&&$('page-equity')?.classList.contains('active'))equityLoadStock(tr.dataset.equitySymbol)});
- try{let d=await api('/api/customer/equity/universe?limit=1');$('equityUniverseCount').textContent=n(d.count,0)}catch(e){}
+ try{let d=await api('/api/customer/equity/universe?limit=1');$('equityUniverseCount').textContent=n(d.count,0)}catch(e){$('equityUniverseCount').textContent='Directory unavailable'}
  await equityDirectory('');await equityScan();
 }
 

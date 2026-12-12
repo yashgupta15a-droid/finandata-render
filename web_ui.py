@@ -25,7 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from urllib.error import HTTPError, URLError
 
@@ -1268,13 +1268,125 @@ def customer_equity_universe(q: str = "", limit: int = 150, _: dict = Depends(_c
     return {"count":len(rows),"source":"NSE equity master" if len(rows)>len(_EQUITY_SEED) else "Fallback symbol directory; NSE master temporarily unavailable",
             "stocks":rows[:max(1,min(int(limit or 150),500))],"as_of":datetime.now(IST).isoformat()}
 
+# Customer-facing Equity Research is temporarily enabled in DEMO mode only.
+# It uses deterministic synthetic values and NEVER calls the private Upstox scanner.
+# Replace this provider with an exchange-licensed customer data feed before live display.
+def _equity_demo_seed(symbol: str) -> int:
+    return int.from_bytes(hashlib.sha256(str(symbol).upper().encode("utf-8")).digest()[:4], "big")
+
+
+def _equity_demo_stock(symbol: str) -> dict:
+    symbol = re.sub(r"[^A-Z0-9&._-]", "", str(symbol or "").upper())[:30]
+    if not symbol:
+        raise HTTPException(status_code=400, detail="A valid stock symbol is required.")
+    universe = _equity_universe()
+    match = next((x for x in universe if x["symbol"] == symbol), None)
+    if not match and symbol not in _EQUITY_SEED:
+        raise HTTPException(status_code=404, detail="Symbol is not present in the available NSE directory.")
+    seed = _equity_demo_seed(symbol)
+    base = 120.0 + (seed % 88000) / 100.0
+    day = (((seed >> 4) % 501) - 250) / 100.0
+    week = (((seed >> 13) % 1401) - 700) / 100.0
+    month = (((seed >> 21) % 2401) - 1200) / 100.0
+    sector = (match or {}).get("sector") or _EQUITY_SECTORS.get(symbol, "Unclassified")
+    company = (match or {}).get("name") or symbol
+    # Demo-only market-cap bands support customer UI/filter testing. These are
+    # deterministic synthetic values, not actual company market capitalisations.
+    cap_code = seed % 3
+    if cap_code == 0:
+        market_cap_cr = 500.0 + (seed % 4500)
+        market_cap_band = "small"
+    elif cap_code == 1:
+        market_cap_cr = 5000.0 + (seed % 15000)
+        market_cap_band = "mid"
+    else:
+        market_cap_cr = 20000.0 + (seed % 180000)
+        market_cap_band = "large"
+    now = datetime.now(IST)
+    candles = []
+    price = base * (0.80 + (seed % 400) / 1000.0)
+    for i in range(90):
+        drift = (((seed >> (i % 24)) % 101) - 50) / 1800.0
+        wobble = (((seed + i * 7919) % 101) - 50) / 1500.0
+        price = max(5.0, price * (1 + drift + wobble))
+        d = now.date() - timedelta(days=(89 - i))
+        candles.append({"date": d.isoformat(), "time": d.isoformat(), "open": round(price * 0.997, 2),
+                        "high": round(price * 1.012, 2), "low": round(price * 0.988, 2),
+                        "close": round(price, 2), "volume": int(100000 + ((seed + i * 3571) % 1900000))})
+    last_price = round(base, 2)
+    rsi = round(28 + (seed % 4500) / 100, 2)
+    ema20 = round(last_price * (0.975 + ((seed >> 7) % 500) / 10000), 2)
+    ema50 = round(ema20 * (0.97 + ((seed >> 15) % 600) / 10000), 2)
+    bullish = last_price >= ema20 >= ema50
+    technicals = {
+        "sma20": round(ema20 * 0.998, 2), "sma50": round(ema50 * 1.002, 2),
+        "sma100": round(ema50 * 0.985, 2), "sma200": round(ema50 * 0.96, 2),
+        "ema9": round(last_price * 0.999, 2), "ema20": ema20, "ema50": ema50,
+        "ema200": round(ema50 * 0.96, 2), "rsi14": rsi,
+        "macd": round((last_price - ema20) / 12, 3), "macd_signal": round((last_price - ema20) / 15, 3),
+        "macd_histogram": round((last_price - ema20) / 60, 3), "atr14": round(last_price * 0.018, 2),
+        "atr_pct": 1.8, "relative_volume20": round(0.6 + (seed % 220) / 100, 2),
+        "vwap20": round(last_price * 0.996, 2), "high_52w": round(last_price * 1.18, 2),
+        "low_52w": round(last_price * 0.78, 2), "return_1d": day, "return_1w": week,
+        "return_1m": month, "return_3m": round(month * 1.7, 2), "return_6m": round(month * 2.4, 2),
+        "trend": "Bullish" if bullish else "Bearish", "bars_used": len(candles)
+    }
+    return {
+        "symbol": symbol, "name": company, "sector": sector, "industry": "Demo profile",
+        "market_cap_cr": round(market_cap_cr, 2), "market_cap_band": market_cap_band,
+        "exchange": "NSE", "last_price": last_price, "change_pct": day,
+        "as_of": "DEMO DATA — NOT LIVE", "source": "Synthetic demonstration data",
+        "data_note": "DEMO ONLY: Prices, candles and indicators are synthetic examples generated for interface testing. They are not actual market quotes, historical prices, research signals or investment advice.",
+        "candles": candles, "technicals": technicals,
+        "fundamentals": {
+            "market_cap": round(market_cap_cr * 10000000, 2),
+            "provider": "Demo mode — synthetic market-cap example only",
+            "source": "No company financial data is included in demo mode.",
+            "missing_fields_note": "Fundamentals are intentionally not populated in demo mode. Connect a licensed company-financial data provider to display verified figures.",
+            "financial_statements": {"incomeStatementHistory": [], "balanceSheetHistory": [], "cashflowStatementHistory": []}
+        }
+    }
+
+
 @app.get("/api/customer/equity/stock/{symbol}")
 def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
-    raise HTTPException(status_code=503, detail="Customer-facing Equity Research is paused until Finandata connects a market-data licence that permits customer display. Upstox private research is available only in the owner terminal.")
+    return _equity_demo_stock(symbol)
+
 
 @app.get("/api/customer/equity/scan")
-def customer_equity_scan(period: str="next_day", sector: str="all", refresh: bool=False, _: dict = Depends(_customer_auth)):
-    raise HTTPException(status_code=503, detail="Customer-facing Equity Research is paused until Finandata connects a market-data licence that permits customer display. Upstox private research is available only in the owner terminal.")
+def customer_equity_scan(period: str="next_day", sector: str="all", market_cap: str="all", refresh: bool=False, _: dict = Depends(_customer_auth)):
+    period = str(period or "next_day").lower()
+    if period not in ("next_day", "next_week", "next_month"):
+        raise HTTPException(status_code=400, detail="period must be next_day, next_week or next_month")
+    sector_filter = str(sector or "all").strip().lower()
+    cap_filter = str(market_cap or "all").strip().lower()
+    if cap_filter not in ("all", "large", "mid", "small", "unavailable"):
+        raise HTTPException(status_code=400, detail="market_cap must be all, large, mid, small or unavailable")
+    # A small, deterministic sample set keeps the customer UI responsive on 512 MB.
+    sample_symbols = _EQUITY_SEED[:10]
+    rows = []
+    for symbol in sample_symbols:
+        stock = _equity_demo_stock(symbol)
+        t = stock["technicals"]
+        horizon = {"next_day": stock["change_pct"], "next_week": t["return_1w"], "next_month": t["return_1m"]}[period]
+        score = max(1.0, min(99.0, 50 + horizon * 3.5 + (t["rsi14"] - 50) * 0.18 + (t["relative_volume20"] - 1) * 5))
+        trend = "Bullish" if score >= 58 else ("Bearish" if score <= 42 else "Neutral")
+        if sector_filter not in ("", "all") and stock["sector"].lower() != sector_filter:
+            continue
+        if cap_filter != "all" and stock.get("market_cap_band", "unavailable") != cap_filter:
+            continue
+        rows.append({"symbol": symbol, "name": stock["name"], "sector": stock["sector"],
+            "market_cap_cr": stock.get("market_cap_cr"), "market_cap_band": stock.get("market_cap_band"),
+            "last_price": stock["last_price"], "change_pct": stock["change_pct"],
+            "week_pct": t["return_1w"], "month_pct": t["return_1m"], "rsi": t["rsi14"],
+            "relative_volume": t["relative_volume20"], "trend": trend, "score": round(score, 1),
+            "as_of": "DEMO DATA"})
+    rows.sort(key=lambda x: x["score"], reverse=True)
+    return {"rows": rows, "scanned": len(sample_symbols), "failed": 0,
+        "source": "Synthetic demonstration data", "provider": "DEMO ONLY",
+        "as_of": "DEMO DATA — NOT LIVE", "coverage_note": "10 illustrative sample symbols only; this is not a live NIFTY 500 scan.",
+        "provider_note": "All prices, returns, indicators, market-cap values and rankings are synthetic and must not be used for investment decisions.",
+        "market_cap_filter": cap_filter, "mode": "demo", "period": period}
 
 
 # ---------------------------------------------------------------------------
@@ -1287,6 +1399,7 @@ _PRIVATE_SCANNER_ACTIVE = {"job_id": None}
 _PRIVATE_SCANNER_UNIVERSE_CACHE = {"loaded_at": 0.0, "rows": []}
 _PRIVATE_SCANNER_INSTRUMENT_CACHE = {"loaded_at": 0.0, "items": {}}
 _PRIVATE_SCANNER_CACHE_LOCK = threading.RLock()
+_PRIVATE_SCANNER_MARKETCAP_CACHE = {}
 _PRIVATE_SCANNER_BATCH_SIZE = 10
 
 
@@ -1304,6 +1417,9 @@ def _private_scanner_tables():
             job_id TEXT PRIMARY KEY, mode TEXT NOT NULL, status TEXT NOT NULL,
             started_at TEXT NOT NULL, finished_at TEXT, processed INTEGER NOT NULL DEFAULT 0,
             failed INTEGER NOT NULL DEFAULT 0, error TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS private_scanner_marketcap_cache(
+            symbol TEXT PRIMARY KEY, face_value REAL, share_capital_crore REAL,
+            financial_period TEXT, updated_at REAL NOT NULL, error TEXT)""")
 
 
 def _private_scanner_universe(force=False):
@@ -1408,6 +1524,7 @@ def _private_scanner_instruments(universe, force=False):
                         mapped[symbol] = {
                             "instrument_key": row.get("instrument_key"),
                             "isin": row.get("isin") or row.get("ISIN"),
+                            "face_value": row.get("face_value"),
                             "trading_symbol": symbol,
                         }
                 if not chunk and not finished:
@@ -1419,6 +1536,122 @@ def _private_scanner_instruments(universe, force=False):
     with _PRIVATE_SCANNER_CACHE_LOCK:
         _PRIVATE_SCANNER_INSTRUMENT_CACHE.update({"loaded_at": now, "items": mapped})
     return dict(mapped)
+
+
+def _private_scanner_fetch_live_quotes(instruments):
+    """Fetch an exchange quote snapshot for this batch (not a continuous tick stream)."""
+    keys = [str(v.get("instrument_key")) for v in instruments.values() if v.get("instrument_key")]
+    if not keys:
+        return {}, "No Upstox instrument keys were available for quote snapshot."
+    import main as market_service
+    try:
+        payload = market_service.up_get("/v2/market-quote/quotes", params={"instrument_key": ",".join(keys)})
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+        by_symbol = {}
+        reverse = {str(v.get("instrument_key")): k for k, v in instruments.items() if v.get("instrument_key")}
+        for key, item in (data or {}).items():
+            if not isinstance(item, dict):
+                continue
+            symbol = reverse.get(str(item.get("instrument_token") or item.get("instrument_key") or key))
+            if not symbol:
+                symbol = str(item.get("symbol") or item.get("trading_symbol") or "").upper()
+            if symbol and symbol in instruments and item.get("last_price") is not None:
+                by_symbol[symbol] = item
+        # Some responses may key the data with the instrument key itself.
+        for symbol, instrument in instruments.items():
+            if symbol in by_symbol:
+                continue
+            item = (data or {}).get(instrument.get("instrument_key"))
+            if isinstance(item, dict) and item.get("last_price") is not None:
+                by_symbol[symbol] = item
+        return by_symbol, "Upstox Full Market Quotes snapshot"
+    except Exception as exc:
+        return {}, f"Live quote snapshot unavailable: {type(exc).__name__}: {str(exc)[:180]}"
+
+
+def _private_scanner_market_cap(symbol, info, instrument, last_price):
+    """Derive market cap (₹ crore) from latest reported paid-up equity capital and face value."""
+    now = time.time()
+    cached = _PRIVATE_SCANNER_MARKETCAP_CACHE.get(symbol)
+    if cached and now - cached.get("updated_at", 0) < 7 * 86400:
+        item = cached
+    else:
+        with _db() as c:
+            row = c.execute("SELECT * FROM private_scanner_marketcap_cache WHERE symbol=?", (symbol,)).fetchone()
+        if row and now - float(row["updated_at"] or 0) < 7 * 86400:
+            item = dict(row)
+            _PRIVATE_SCANNER_MARKETCAP_CACHE[symbol] = item
+        else:
+            isin = str((instrument or {}).get("isin") or info.get("isin") or "").strip().upper()
+            face_value = (instrument or {}).get("face_value")
+            try:
+                face_value = float(face_value) if face_value not in (None, "") else None
+            except (TypeError, ValueError):
+                face_value = None
+            if face_value is None:
+                try:
+                    nse_row = next((x for x in _equity_universe() if x.get("symbol") == symbol), {})
+                    face_value = float(nse_row.get("face_value")) if nse_row.get("face_value") not in (None, "") else None
+                except Exception:
+                    face_value = None
+            share_capital_crore = None
+            financial_period = None
+            error = None
+            if isin and face_value and face_value > 0:
+                try:
+                    import main as market_service
+                    payload = market_service.up_get(f"/v2/fundamentals/{urllib.parse.quote(isin, safe='')}/balance-sheet",
+                                                    params={"type": "consolidated", "fs": "true"})
+                    rows = (payload or {}).get("full_statement", []) if isinstance(payload, dict) else []
+                    for line in rows:
+                        if not isinstance(line, dict):
+                            continue
+                        label = re.sub(r"[^a-z0-9]+", " ", str(line.get("particular") or "").lower()).strip()
+                        if label in ("paid up equity share capital", "paid up share capital", "equity share capital"):
+                            history = line.get("history") or []
+                            if history and isinstance(history[0], dict):
+                                raw = history[0].get("value")
+                                try:
+                                    share_capital_crore = float(str(raw).replace(",", ""))
+                                    financial_period = history[0].get("period")
+                                except (TypeError, ValueError):
+                                    pass
+                            break
+                    if share_capital_crore is None:
+                        error = "Paid-up equity share capital was not supplied by Upstox."
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            else:
+                error = "ISIN or face value unavailable; market cap cannot be derived."
+            item = {"symbol": symbol, "face_value": face_value,
+                    "share_capital_crore": share_capital_crore,
+                    "financial_period": financial_period, "updated_at": now, "error": error}
+            _PRIVATE_SCANNER_MARKETCAP_CACHE[symbol] = item
+            with _db() as c:
+                c.execute("""INSERT INTO private_scanner_marketcap_cache(symbol,face_value,share_capital_crore,financial_period,updated_at,error)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET face_value=excluded.face_value,
+                    share_capital_crore=excluded.share_capital_crore,financial_period=excluded.financial_period,
+                    updated_at=excluded.updated_at,error=excluded.error""",
+                    (symbol, face_value, share_capital_crore, financial_period, now, error))
+    capital = item.get("share_capital_crore")
+    face = item.get("face_value")
+    if capital is None or face in (None, 0) or last_price in (None, 0):
+        return {"market_cap_cr": None, "market_cap_band": "unavailable",
+                "market_cap_period": item.get("financial_period"), "market_cap_error": item.get("error")}
+    value = (float(capital) / float(face)) * float(last_price)
+    band = "large" if value >= 20000 else ("mid" if value >= 5000 else "small")
+    return {"market_cap_cr": round(value, 2), "market_cap_band": band,
+            "market_cap_period": item.get("financial_period"), "market_cap_error": None}
+
+
+def _private_scanner_market_cap_filter(value):
+    if value is None:
+        return "unavailable"
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return "unavailable"
+    return "large" if value >= 20000 else ("mid" if value >= 5000 else "small")
 
 
 def _private_scanner_parse_candles(raw):
@@ -1591,6 +1824,8 @@ def _private_scanner_worker(job_id, mode):
         if not batch:
             offset = 0
             batch = universe[:_PRIVATE_SCANNER_BATCH_SIZE]
+        batch_instruments = {x["symbol"]: instruments[x["symbol"]] for x in batch if x["symbol"] in instruments}
+        live_quotes, quote_source = _private_scanner_fetch_live_quotes(batch_instruments)
         def fetch_one(info):
             symbol = info["symbol"]
             instrument = instruments.get(symbol)
@@ -1599,9 +1834,32 @@ def _private_scanner_worker(job_id, mode):
             try:
                 candles, provider = _private_scanner_fetch_candles(instrument["instrument_key"], mode)
                 signal = _private_scanner_intraday_signal(candles) if mode == "intraday" else _private_scanner_positional_signal(candles)
+                quote = live_quotes.get(symbol) or {}
+                ltp = quote.get("last_price")
+                quote_ohlc = quote.get("ohlc") if isinstance(quote.get("ohlc"), dict) else {}
+                previous_close = quote_ohlc.get("close")
+                try:
+                    ltp = float(ltp) if ltp is not None else None
+                    previous_close = float(previous_close) if previous_close not in (None, 0, "0") else None
+                except (TypeError, ValueError):
+                    ltp, previous_close = None, None
+                if ltp is not None:
+                    signal["last_price"] = ltp
+                    if previous_close:
+                        signal["change_pct"] = (ltp / previous_close - 1.0) * 100.0
+                quote_stamp = quote.get("timestamp") or quote.get("last_trade_time") or quote.get("ltt")
                 signal.update({"symbol": symbol, "name": info.get("name") or symbol,
                     "industry": info.get("industry") or "", "sector": info.get("industry") or "Unclassified",
-                    "source": provider, "mode": mode})
+                    "source": provider, "mode": mode,
+                    "quote_source": quote_source if quote else "Upstox live quote unavailable; candle close shown",
+                    "quote_status": "Live quote snapshot" if quote else "Unavailable",
+                    "quote_as_of": str(quote_stamp or "") or None,
+                    "volume_today": quote.get("volume"),
+                    "market_cap_source": "Upstox reported share capital × latest quote × face value"})
+                cap = _private_scanner_market_cap(symbol, info, instrument, signal.get("last_price"))
+                signal.update(cap)
+                if cap.get("market_cap_cr") is not None:
+                    signal["market_cap_as_of"] = quote_stamp or signal.get("as_of")
                 return signal
             except Exception as exc:
                 return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
@@ -1647,12 +1905,26 @@ def private_scanner_status(_: str = Depends(_auth)):
         "data_scope": "Private owner research only; Upstox data is not available to portal customers."}
 
 
+@app.get("/api/private-scanner/filters")
+def private_scanner_filters(_: str = Depends(_auth)):
+    universe = _private_scanner_universe()
+    sectors = sorted({str(x.get("industry") or "Unclassified").strip() for x in universe if str(x.get("industry") or "").strip()})
+    return {"sectors": sectors, "market_cap_bands": [
+        {"value": "large", "label": "Large ≥ ₹20,000 Cr"},
+        {"value": "mid", "label": "Mid ₹5,000–20,000 Cr"},
+        {"value": "small", "label": "Small < ₹5,000 Cr"},
+        {"value": "unavailable", "label": "Market cap unavailable"}],
+        "market_cap_note": "These are scanner filter thresholds, not official AMFI classifications."}
+
+
 @app.get("/api/private-scanner/results")
-def private_scanner_results(mode: str = "positional", direction: str = "all", limit: int = 100, _: str = Depends(_auth)):
+def private_scanner_results(mode: str = "positional", direction: str = "all", sector: str = "all", market_cap: str = "all", limit: int = 100, _: str = Depends(_auth)):
     if mode not in ("intraday", "positional"):
         raise HTTPException(status_code=400, detail="Mode must be intraday or positional.")
     if direction not in ("all", "bullish", "bearish", "neutral"):
         raise HTTPException(status_code=400, detail="Invalid direction filter.")
+    if market_cap not in ("all", "large", "mid", "small", "unavailable"):
+        raise HTTPException(status_code=400, detail="Invalid market-cap filter.")
     _private_scanner_tables()
     limit = max(1, min(int(limit or 100), 500))
     sql = "SELECT payload_json FROM private_scanner_results WHERE mode=?"
@@ -1663,9 +1935,18 @@ def private_scanner_results(mode: str = "positional", direction: str = "all", li
     with _db() as c:
         rows = [json.loads(r["payload_json"]) for r in c.execute(sql, args).fetchall()]
         state = c.execute("SELECT * FROM private_scanner_state WHERE mode=?", (mode,)).fetchone()
-    return {"mode": mode, "direction": direction, "rows": rows,
+    sector_filter = str(sector or "all").strip().lower()
+    if sector_filter not in ("", "all"):
+        rows = [x for x in rows if str(x.get("sector") or "Unclassified").strip().lower() == sector_filter]
+    if market_cap != "all":
+        rows = [x for x in rows if _private_scanner_market_cap_filter(x.get("market_cap_cr")) == market_cap]
+    rows.sort(key=lambda x: (float(x.get("score") or 0)), reverse=(direction != "bearish"))
+    rows = rows[:limit]
+    return {"mode": mode, "direction": direction, "sector": sector, "market_cap": market_cap, "rows": rows,
         "unique_scanned": len(rows), "state": dict(state) if state else None,
-        "source": "Upstox private-use market data", "as_of": datetime.now(IST).isoformat()}
+        "source": "Upstox Full Market Quotes snapshot + Upstox candle data (private owner use)",
+        "as_of": datetime.now(IST).isoformat(),
+        "note": "LTP/change are exchange quote snapshots taken when the batch runs; technical signals use 5-minute or daily candles. This is not a continuous WebSocket tick stream."}
 
 
 @app.post("/api/private-scanner/run")
@@ -1692,6 +1973,63 @@ def private_scanner_run(body: dict, _: str = Depends(_auth)):
         raise
     return {"ok": True, "job_id": job_id, "mode": mode,
         "message": "Scanner batch queued. It will process at most 10 NIFTY 500 stocks and save results as it completes."}
+
+
+@app.post("/api/private-scanner/refresh-quotes")
+def private_scanner_refresh_quotes(_: str = Depends(_auth)):
+    """Refresh LTP/change/market-cap snapshots for all symbols already scanned by the owner."""
+    _private_scanner_tables()
+    with _db() as c:
+        rows = c.execute("SELECT mode,symbol,payload_json FROM private_scanner_results").fetchall()
+    if not rows:
+        return {"ok": True, "updated": 0, "missing": 0, "source": "No saved scan results yet", "as_of": datetime.now(IST).isoformat()}
+    selected_symbols = {str(row["symbol"]) for row in rows}
+    universe = [x for x in _private_scanner_universe() if x.get("symbol") in selected_symbols]
+    instruments = _private_scanner_instruments(universe)
+    instruments = {symbol: instruments[symbol] for symbol in selected_symbols if symbol in instruments}
+    live_quotes, quote_source = _private_scanner_fetch_live_quotes(instruments)
+    if not live_quotes:
+        raise HTTPException(status_code=502, detail=quote_source or "Upstox returned no live quotes.")
+    updated = 0
+    missing = 0
+    now_iso = datetime.now(IST).isoformat()
+    with _db() as c:
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            quote = live_quotes.get(row["symbol"])
+            if not quote:
+                missing += 1
+                continue
+            try:
+                ltp = float(quote.get("last_price"))
+            except (TypeError, ValueError):
+                missing += 1
+                continue
+            ohlc = quote.get("ohlc") if isinstance(quote.get("ohlc"), dict) else {}
+            try:
+                prev = float(ohlc.get("close")) if ohlc.get("close") not in (None, 0, "0") else None
+            except (TypeError, ValueError):
+                prev = None
+            payload["last_price"] = ltp
+            if prev:
+                payload["change_pct"] = (ltp / prev - 1.0) * 100.0
+            payload["quote_as_of"] = quote.get("timestamp") or quote.get("last_trade_time") or quote.get("ltt") or now_iso
+            payload["quote_status"] = "Live quote snapshot"
+            payload["quote_source"] = "Upstox Full Market Quotes snapshot"
+            payload["volume_today"] = quote.get("volume")
+            # Revalue market cap using the most recent quote and the cached reported share capital.
+            caprow = c.execute("SELECT face_value,share_capital_crore,financial_period FROM private_scanner_marketcap_cache WHERE symbol=?", (row["symbol"],)).fetchone()
+            if caprow and caprow["face_value"] not in (None, 0) and caprow["share_capital_crore"] is not None:
+                cap = (float(caprow["share_capital_crore"]) / float(caprow["face_value"])) * ltp
+                payload["market_cap_cr"] = round(cap, 2)
+                payload["market_cap_band"] = "large" if cap >= 20000 else ("mid" if cap >= 5000 else "small")
+                payload["market_cap_period"] = caprow["financial_period"]
+                payload["market_cap_as_of"] = payload["quote_as_of"]
+            c.execute("UPDATE private_scanner_results SET payload_json=? WHERE mode=? AND symbol=?",
+                      (json.dumps(payload, separators=(",", ":")), row["mode"], row["symbol"]))
+            updated += 1
+    return {"ok": True, "updated": updated, "missing": missing, "source": quote_source,
+            "as_of": now_iso, "note": "Exchange quote snapshot for already-scanned symbols. Technical indicators remain based on the latest stored candle scan."}
 
 
 @app.get("/api/private-scanner/jobs/{job_id}")
@@ -2692,11 +3030,13 @@ def index(request: Request):
     if not _mobile_username_from_token(token):
         return RedirectResponse("/login", status_code=303)
     # Keep the terminal response private and prevent stale UI versions being cached.
-    return FileResponse(
-        STATIC_DIR / "index.html",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-                 "Pragma": "no-cache", "Expires": "0"},
-    )
+    index_path = STATIC_DIR / "index.html"
+    html = index_path.read_text(encoding="utf-8")
+    if "href=\"/private-scanner\"" not in html and "window.location.href='/private-scanner'" not in html:
+        scanner_nav = '<button type="button" onclick="window.location.href=\'/private-scanner\'"><span class="ico">▥</span>Private Equity Scanner</button>'
+        html = html.replace("</nav>", scanner_nav + "</nav>", 1)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                 "Pragma": "no-cache", "Expires": "0"})
 
 
 @app.get("/private-scanner")
