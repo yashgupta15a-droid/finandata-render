@@ -694,27 +694,83 @@ def _equity_universe(force=False):
 
 
 def _equity_upstox_instrument(symbol):
-    now=time.time()
+    """Stream the compressed NSE master and retain only liquid coverage symbols.
+
+    The previous implementation decompressed and parsed the complete Upstox NSE
+    instrument master into memory. On a 512 MB Render instance this could cause
+    the OS to terminate the whole Finandata process. This version parses the JSON
+    array incrementally and stores only the small set used by Equity Research.
+    """
+    import codecs
+    now = time.time()
+    wanted = set(_EQUITY_SEED)
+    wanted.add(str(symbol).upper())
     with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE.get("instruments")
-        if cached and now-cached[0]<86400:
-            return cached[1].get(symbol)
-    url="https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
-    req=urllib.request.Request(url,headers={"User-Agent":"Finandata/10.0 equity-research"})
-    with urllib.request.urlopen(req,timeout=15) as response:
-        raw=gzip.decompress(response.read())
-    data=json.loads(raw.decode("utf-8","replace"))
-    rows=data if isinstance(data,list) else data.get("data",[])
-    mapped={}
-    for row in rows:
-        if not isinstance(row,dict): continue
-        ts=str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
-        seg=str(row.get("segment") or "").upper()
-        typ=str(row.get("instrument_type") or "").upper()
-        if ts and row.get("instrument_key") and (seg=="NSE_EQ" or typ in ("EQ","EQUITY")):
-            mapped[ts]=row
-    with _EQUITY_LOCK: _EQUITY_CACHE["instruments"]=(now,mapped)
-    return mapped.get(symbol)
+        cached = _EQUITY_CACHE.get("instruments")
+        if cached and now - cached[0] < 86400:
+            return cached[1].get(str(symbol).upper())
+
+    url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    req = urllib.request.Request(url, headers={"User-Agent": "Finandata/10.0 equity-research"})
+    mapped = {}
+    decoder = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8")()
+    buffer = ""
+    started = False
+    finished = False
+    with urllib.request.urlopen(req, timeout=15) as response:
+        with gzip.GzipFile(fileobj=response, mode="rb") as gz:
+            while not finished:
+                chunk = gz.read(65536)
+                buffer += utf8.decode(chunk, final=not chunk)
+                if not started:
+                    buffer = buffer.lstrip()
+                    if not buffer:
+                        if not chunk: break
+                        continue
+                    if buffer[0] != "[":
+                        raise RuntimeError("Unexpected Upstox NSE instrument-master format")
+                    buffer = buffer[1:]
+                    started = True
+                while True:
+                    buffer = buffer.lstrip()
+                    if buffer.startswith(","):
+                        buffer = buffer[1:]
+                        continue
+                    if buffer.startswith("]"):
+                        finished = True
+                        break
+                    if not buffer:
+                        break
+                    try:
+                        row, consumed = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        break
+                    buffer = buffer[consumed:]
+                    if not isinstance(row, dict):
+                        continue
+                    ts = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
+                    seg = str(row.get("segment") or "").upper()
+                    typ = str(row.get("instrument_type") or "").upper()
+                    if ts in wanted and row.get("instrument_key") and (seg == "NSE_EQ" or typ in ("EQ", "EQUITY")):
+                        mapped[ts] = {
+                            "trading_symbol": ts,
+                            "instrument_key": row.get("instrument_key"),
+                            "isin": row.get("isin") or row.get("ISIN"),
+                            "face_value": row.get("face_value"),
+                            "segment": seg,
+                            "instrument_type": typ,
+                        }
+                if not chunk and not finished:
+                    # Give the decoder one final chance to consume trailing bytes.
+                    buffer += utf8.decode(b"", final=True)
+                    if buffer.strip() in ("", "]"):
+                        finished = True
+                    else:
+                        raise RuntimeError("Truncated Upstox NSE instrument master")
+    with _EQUITY_LOCK:
+        _EQUITY_CACHE["instruments"] = (now, mapped)
+    return mapped.get(str(symbol).upper())
 
 def _equity_upstox_chart(symbol, range_value="1y"):
     import main as market_service
@@ -1127,7 +1183,12 @@ def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
           "currency":meta.get("currency") or "INR","exchange":meta.get("fullExchangeName") or "NSE",
           "candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,
           "source":chart["source"],"as_of":candles[-1]["time"],"data_note":"Price history: "+str(chart.get("source") or "market data")+". Fundamentals: "+str(fundamentals.get("source") or "provider unavailable")+". Financial figures use consolidated reported statements where supplied; unavailable fields are not estimated."}
-        with _EQUITY_LOCK: _EQUITY_CACHE["stock"][key]=(now,payload)
+        with _EQUITY_LOCK:
+            _EQUITY_CACHE["stock"][key]=(now,payload)
+            # Keep only the 12 most recently viewed stock payloads.
+            while len(_EQUITY_CACHE["stock"]) > 12:
+                oldest = min(_EQUITY_CACHE["stock"], key=lambda k: _EQUITY_CACHE["stock"][k][0])
+                _EQUITY_CACHE["stock"].pop(oldest, None)
         return payload
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=502,detail=f"Could not load {symbol} market history: {str(exc)[:240]}")
@@ -1147,7 +1208,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
     if not candidates: candidates=list(universe)[:40]
     # Screen a diversified, liquid coverage set from NSE symbols. Unlike the
     # previous Yahoo screener dependency, each stock is independently fetched.
-    candidates=candidates[:48]
+    candidates=candidates[:20]
     results=[]; errors=[]
     def fetch_one(sym):
         try:
@@ -1162,7 +1223,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
               "trend":tech.get("trend"),"as_of":ch["candles"][-1]["time"],"source":ch["source"]}
         except Exception as exc:
             return {"symbol":sym,"error":str(exc)[:160]}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for row in pool.map(fetch_one,candidates):
             if row.get("error"): errors.append(row)
             else: results.append(row)
@@ -1185,7 +1246,11 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
       "as_of":datetime.now(IST).isoformat(),"source":"Yahoo Finance daily OHLCV · independent per-symbol requests",
       "coverage_note":f"Scanned {len(results)} of {len(candidates)} liquid NSE coverage symbols in this refresh. NSE search directory may contain more shares; this is not an exhaustive scan of every NSE listing. Ranking uses historical momentum/technicals, not a prediction.",
       "provider_note":"Yahoo Finance quotes may be delayed. Stocks with missing candles are excluded rather than assigned estimated values."}
-    with _EQUITY_LOCK: _EQUITY_CACHE["scan"][cache_key]=(now,payload)
+    with _EQUITY_LOCK:
+        _EQUITY_CACHE["scan"][cache_key]=(now,payload)
+        while len(_EQUITY_CACHE["scan"]) > 6:
+            oldest = min(_EQUITY_CACHE["scan"], key=lambda k: _EQUITY_CACHE["scan"][k][0])
+            _EQUITY_CACHE["scan"].pop(oldest, None)
     return payload
 
 
