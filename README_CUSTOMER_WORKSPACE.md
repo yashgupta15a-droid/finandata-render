@@ -30,3 +30,13 @@
 - Market data availability and provider refresh intervals depend on Upstox. Customer access does not imply tick-by-tick data.
 - Verify your market-data provider's terms and any exchange licensing requirements before redistributing live market data to customers.
 - No changes are made to broker order routing, copy trading, trading risk logic, credentials, or Telegram worker.
+
+
+## Premium customer UI update
+- Refreshed the customer terminal visual system to align with the administrator terminal's institutional navy/gold design while preserving a separate customer shell.
+- Grouped navigation into Market Monitor, Analysis & Portfolio, and Account.
+- Added richer option-chain analytics: total call/put OI, PCR, estimated max pain, and near-spot strike filtering. Max pain is an indicative calculation from displayed OI, not an exchange-published value.
+- Added paper and broker P&L summary cards and positive/negative visual treatment. Broker metrics use only the authenticated customer's linked account responses.
+- Added client-side news search and impact/sentiment filtering.
+- Added strategy quick presets for the existing single-leg expiry payoff calculator.
+- No administrator pages or admin data APIs were added to the customer interface. No broker order API was added.
