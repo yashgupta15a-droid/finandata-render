@@ -1683,6 +1683,54 @@ def _yahoo_chart_snapshot(symbol: str, display_name: str, scale: float = 1.0):
             "frequency": "Snapshot; provider may delay quotes", "symbol": display_name}
 
 
+def _yahoo_usdinr_latest():
+    """Return the latest published USD/INR spot observation when futures data is absent.
+
+    Uses Yahoo Finance's daily chart history so a quote remains available outside
+    market hours; the observation timestamp and delayed/non-live status are explicit.
+    """
+    symbol = "USDINR=X"
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           + urllib.parse.quote(symbol, safe="") + "?range=5d&interval=1d")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 Finandata/9.9", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    chart = payload.get("chart", {})
+    if chart.get("error"):
+        raise RuntimeError(str(chart["error"])[:160])
+    result = (chart.get("result") or [None])[0]
+    if not result:
+        raise RuntimeError("Yahoo Finance returned no USD/INR history")
+    timestamps = result.get("timestamp") or []
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    closes = quote.get("close") or []
+    observations = [(ts, float(close)) for ts, close in zip(timestamps, closes)
+                    if ts is not None and isinstance(close, (int, float))]
+    if not observations:
+        # Some Yahoo responses expose the current snapshot but omit daily candles.
+        meta = result.get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        stamp = meta.get("regularMarketTime")
+        if price is None:
+            raise RuntimeError("No recent USD/INR price is available from Yahoo Finance")
+        observations = [(stamp or int(time.time()), float(price))]
+    stamp, price = observations[-1]
+    previous = observations[-2][1] if len(observations) > 1 else None
+    change = price - previous if previous is not None else None
+    change_pct = (change / previous * 100.0) if previous else None
+    return {
+        "last_price": price, "previous_close": previous, "change": change,
+        "change_pct": change_pct,
+        "as_of": datetime.fromtimestamp(stamp, IST).isoformat(),
+        "timestamp": datetime.fromtimestamp(stamp, IST).isoformat(),
+        "source": "Yahoo Finance · USD/INR spot",
+        "frequency": "Latest available daily spot quote; delayed and not a real-time futures price",
+        "symbol": "USD/INR spot (USDINR=X)",
+        "note": "Showing the latest available spot price because the Upstox USDINR futures quote is unavailable."
+    }
+
+
 def _fred_dgs10_latest():
     """Fallback to the official daily FRED DGS10 series; never label it intraday."""
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
@@ -1716,7 +1764,13 @@ def global_macro_quotes(_: str = Depends(_auth)):
         cached = _GLOBAL_MACRO_CACHE.get("payload")
         if cached and now - _GLOBAL_MACRO_CACHE.get("loaded_at", 0) < 60:
             return cached
-        result = {"updated_at": datetime.now(IST).isoformat(), "us10y": None}
+        result = {"updated_at": datetime.now(IST).isoformat(), "us10y": None, "usd_inr": None}
+        try:
+            result["usd_inr"] = _yahoo_usdinr_latest()
+        except Exception as exc:
+            result["usd_inr"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                                 "source": "Yahoo Finance · USD/INR spot",
+                                 "frequency": "Latest available quote unavailable"}
         try:
             result["us10y"] = _yahoo_chart_snapshot("^TNX", "US 10-Year Treasury", scale=0.1)
         except Exception as exc:
