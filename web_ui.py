@@ -35,7 +35,6 @@ IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = os.getenv("DB_PATH", "/var/data/finandata_v4.db")
-NEWS_MAX_AGE_HOURS = max(1, int(os.getenv("NEWS_MAX_AGE_HOURS", "48")))
 WEB_USERNAME = os.getenv("FINANDATA_WEB_USERNAME", "")
 WEB_PASSWORD = os.getenv("FINANDATA_WEB_PASSWORD", "")
 WEB_CHAT_ID = "finandata-web-terminal"
@@ -293,6 +292,289 @@ def mobile_register_push(body: dict, username: str = Depends(_auth)):
             "note": "Device token registered. Server-side event delivery must be enabled for push alerts to be sent."}
 
 
+# Browser-only customer portal authentication. This is deliberately separate
+# from mobile_sessions / finandata_session and is never accepted by _auth().
+# ---------------------------------------------------------------------------
+CUSTOMER_COOKIE = "finandata_customer_session"
+CUSTOMER_SESSION_SECONDS = 12 * 60 * 60
+CUSTOMER_PASSWORD_ITERATIONS = 310_000
+
+
+def _customer_tables():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customers(
+            customer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            password_salt TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING'
+                CHECK(status IN ('PENDING','APPROVED','REJECTED')),
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            reviewed_by TEXT
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_sessions(
+            token_hash TEXT PRIMARY KEY,
+            customer_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_login_attempts(
+            remote_addr TEXT NOT NULL,
+            attempted_at REAL NOT NULL,
+            success INTEGER NOT NULL DEFAULT 0
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_registration_attempts(
+            remote_addr TEXT NOT NULL, attempted_at REAL NOT NULL
+        )""")
+
+
+def _customer_password_hash(password: str, salt: bytes | None = None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, CUSTOMER_PASSWORD_ITERATIONS
+    )
+    return digest.hex(), salt.hex()
+
+
+def _customer_password_matches(password: str, salt_hex: str, expected_hex: str):
+    try:
+        actual, _ = _customer_password_hash(password, bytes.fromhex(salt_hex))
+        return hmac.compare_digest(actual, expected_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def _customer_from_token(token: str | None):
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    try:
+        _customer_tables()
+        with _db() as c:
+            row = c.execute("""SELECT u.customer_id,u.full_name,u.email,u.status
+                FROM portal_customer_sessions s
+                JOIN portal_customers u ON u.customer_id=s.customer_id
+                WHERE s.token_hash=? AND s.revoked=0 AND s.expires_at>?""",
+                (digest, time.time())).fetchone()
+        if not row or row["status"] != "APPROVED":
+            return None
+        return dict(row)
+    except Exception:
+        return None
+
+
+def _customer_auth(request: Request):
+    customer = _customer_from_token(request.cookies.get(CUSTOMER_COOKIE))
+    if not customer:
+        raise HTTPException(status_code=401, detail="Customer sign-in required.")
+    return customer
+
+
+def _customer_login_limit(request: Request):
+    remote_addr = request.client.host if request.client else "unknown"
+    now = time.time()
+    _customer_tables()
+    with _db() as c:
+        c.execute("DELETE FROM portal_customer_login_attempts WHERE attempted_at<?", (now - 86400,))
+        failures = c.execute("""SELECT COUNT(*) FROM portal_customer_login_attempts
+            WHERE remote_addr=? AND success=0 AND attempted_at>=?""",
+            (remote_addr, now - 900)).fetchone()[0]
+    if failures >= 8:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait 15 minutes.")
+    return remote_addr
+
+
+def _customer_registration_limit(request: Request):
+    remote_addr = request.client.host if request.client else "unknown"
+    now = time.time()
+    _customer_tables()
+    with _db() as c:
+        c.execute("DELETE FROM portal_customer_registration_attempts WHERE attempted_at<?", (now - 86400,))
+        count = c.execute("SELECT COUNT(*) FROM portal_customer_registration_attempts WHERE remote_addr=? AND attempted_at>=?", (remote_addr, now - 3600)).fetchone()[0]
+    if count >= 5:
+        raise HTTPException(status_code=429, detail="Too many registration requests. Please try again in an hour.")
+    return remote_addr
+
+
+def _customer_record_registration(remote_addr: str):
+    with _db() as c:
+        c.execute("INSERT INTO portal_customer_registration_attempts(remote_addr,attempted_at) VALUES(?,?)", (remote_addr, time.time()))
+
+
+def _customer_record_attempt(remote_addr: str, success: bool):
+    with _db() as c:
+        c.execute("INSERT INTO portal_customer_login_attempts(remote_addr,attempted_at,success) VALUES(?,?,?)",
+                  (remote_addr, time.time(), 1 if success else 0))
+        if success:
+            c.execute("DELETE FROM portal_customer_login_attempts WHERE remote_addr=?", (remote_addr,))
+
+
+@app.get("/signup")
+def customer_signup_alias():
+    return RedirectResponse("/customer/register", status_code=303)
+
+
+@app.get("/customer/register")
+def customer_register_page():
+    return FileResponse(STATIC_DIR / "customer_register.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/customer/login")
+def customer_login_page():
+    return FileResponse(STATIC_DIR / "customer_login.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/customer")
+def customer_dashboard_page(request: Request):
+    if not _customer_from_token(request.cookies.get(CUSTOMER_COOKIE)):
+        return RedirectResponse("/customer/login", status_code=303)
+    return FileResponse(STATIC_DIR / "customer.html", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/customer/register")
+def customer_register(body: dict, request: Request):
+    _customer_tables()
+    remote_addr = _customer_registration_limit(request)
+    _customer_record_registration(remote_addr)
+    full_name = str(body.get("full_name") or "").strip()
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
+    if len(full_name) < 2 or len(full_name) > 100:
+        raise HTTPException(status_code=400, detail="Enter your full name.")
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    if len(password) < 12 or len(password) > 256:
+        raise HTTPException(status_code=400, detail="Password must be at least 12 characters.")
+    password_hash, salt = _customer_password_hash(password)
+    try:
+        with _db() as c:
+            c.execute("""INSERT INTO portal_customers
+                (full_name,email,password_hash,password_salt,status,created_at)
+                VALUES(?,?,?,?, 'PENDING', ?)""",
+                (full_name, email, password_hash, salt, datetime.now(IST).isoformat()))
+    except sqlite3.IntegrityError:
+        # Do not disclose whether an email is already registered.
+        raise HTTPException(status_code=409, detail="Registration could not be completed. Contact support if you already registered.")
+    _customer_record_attempt(remote_addr, True)
+    return {"ok": True, "status": "PENDING",
+            "message": "Registration received. Your account is pending administrator approval."}
+
+
+@app.post("/api/customer/login")
+def customer_login(body: dict, request: Request):
+    remote_addr = _customer_login_limit(request)
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
+    _customer_tables()
+    with _db() as c:
+        row = c.execute("""SELECT customer_id,email,password_hash,password_salt,status
+            FROM portal_customers WHERE email=? COLLATE NOCASE""", (email,)).fetchone()
+    valid = bool(row and _customer_password_matches(password, row["password_salt"], row["password_hash"]))
+    if not valid:
+        _customer_record_attempt(remote_addr, False)
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if row["status"] == "PENDING":
+        _customer_record_attempt(remote_addr, False)
+        raise HTTPException(status_code=403, detail="Your registration is awaiting administrator approval.")
+    if row["status"] != "APPROVED":
+        _customer_record_attempt(remote_addr, False)
+        raise HTTPException(status_code=403, detail="Your customer account is not approved.")
+    _customer_record_attempt(remote_addr, True)
+    token = secrets.token_urlsafe(48)
+    expires_at = time.time() + CUSTOMER_SESSION_SECONDS
+    with _db() as c:
+        c.execute("INSERT INTO portal_customer_sessions(token_hash,customer_id,created_at,expires_at) VALUES(?,?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), row["customer_id"],
+             datetime.now(IST).isoformat(), expires_at))
+    response = JSONResponse({"ok": True, "expires_in": CUSTOMER_SESSION_SECONDS})
+    response.set_cookie(CUSTOMER_COOKIE, token, max_age=CUSTOMER_SESSION_SECONDS,
+                        httponly=True, secure=True, samesite="strict", path="/")
+    return response
+
+
+@app.post("/api/customer/logout")
+def customer_logout(request: Request):
+    token = request.cookies.get(CUSTOMER_COOKIE)
+    if token:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        _customer_tables()
+        with _db() as c:
+            c.execute("UPDATE portal_customer_sessions SET revoked=1 WHERE token_hash=?", (digest,))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(CUSTOMER_COOKIE, path="/", secure=True,
+                           httponly=True, samesite="strict")
+    return response
+
+
+@app.get("/api/customer/me")
+def customer_me(customer: dict = Depends(_customer_auth)):
+    return {"customer": {"full_name": customer["full_name"], "email": customer["email"],
+                         "status": customer["status"]}}
+
+
+@app.get("/admin/customers")
+def admin_customer_page(_: str = Depends(_auth)):
+    return FileResponse(STATIC_DIR / "admin_customers.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/customers")
+def admin_customer_list(_: str = Depends(_auth)):
+    _customer_tables()
+    with _db() as c:
+        rows = c.execute("""SELECT customer_id,full_name,email,status,created_at,reviewed_at,reviewed_by
+            FROM portal_customers ORDER BY CASE status WHEN 'PENDING' THEN 0 ELSE 1 END, created_at""").fetchall()
+    return {"customers": [dict(row) for row in rows]}
+
+
+@app.post("/api/admin/customers/{customer_id}/review", dependencies=[Depends(_write_guard)])
+def admin_customer_review(customer_id: int, body: dict, admin: str = Depends(_auth)):
+    status = str(body.get("status") or "").upper()
+    if status not in ("APPROVED", "REJECTED"):
+        raise HTTPException(status_code=400, detail="Status must be APPROVED or REJECTED.")
+    _customer_tables()
+    with _db() as c:
+        cur = c.execute("""UPDATE portal_customers SET status=?,reviewed_at=?,reviewed_by=?
+            WHERE customer_id=?""",
+            (status, datetime.now(IST).isoformat(), admin, customer_id))
+        if cur.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Customer not found.")
+        if status == "REJECTED":
+            c.execute("""UPDATE portal_customer_sessions SET revoked=1
+                WHERE customer_id=?""", (customer_id,))
+    return {"ok": True, "customer_id": customer_id, "status": status}
+
+
+def _customer_market_payload(payload: dict):
+    # Explicit allowlist: no broker instrument identifiers or provider error details.
+    allowed = ("symbol", "ltp", "interval", "candles", "technicals", "levels", "as_of", "candle_time")
+    return {key: payload[key] for key in allowed if key in payload}
+
+
+@app.get("/api/customer/market")
+def customer_market(symbol: str = "NIFTY", interval: int = 5,
+                    _: dict = Depends(_customer_auth)):
+    payload = market_data(symbol=symbol, interval=interval, _=None)
+    return _customer_market_payload(payload)
+
+
+@app.get("/api/customer/expiries")
+def customer_expiries(symbol: str = "NIFTY", _: dict = Depends(_customer_auth)):
+    payload = get_expiries(symbol=symbol, _=None)
+    return {"symbol": payload["symbol"], "expiries": payload["expiries"], "as_of": payload["as_of"]}
+
+
+@app.get("/api/customer/news")
+def customer_news(limit: int = 50, sort: str = "latest", _: dict = Depends(_customer_auth)):
+    payload = news(limit=limit, sort=sort, _=None)
+    return {"items": payload["items"], "sort": payload["sort"]}
+
+
+
+
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "service": "finandata-web-terminal", "time": datetime.now(IST).isoformat()}
@@ -408,7 +690,7 @@ def overview(_: str = Depends(_auth)):
     _ensure_news_summaries(5)
     with _db() as c:
         news_count = c.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        cutoff = datetime.now(IST).timestamp() - min(48, NEWS_MAX_AGE_HOURS) * 3600
+        cutoff = datetime.now(IST).timestamp() - 48 * 3600
         latest = c.execute("SELECT published,published_epoch,collected_at,title,source,summary,sentiment_label,market_impact,impact_direction,importance,impact_reason,COALESCE(resolved_url,link) AS link FROM news WHERE published_epoch>=? ORDER BY published_epoch DESC, rowid DESC LIMIT 5", (cutoff,)).fetchall()
         copy_orders = c.execute("SELECT copy_state,COUNT(*) n FROM copy_master_orders GROUP BY copy_state").fetchall()
         copy_maps = c.execute("SELECT broker,status,COUNT(*) n FROM copy_mappings GROUP BY broker,status").fetchall()
@@ -1776,7 +2058,7 @@ def news(limit: int = 100, sort: str = "latest", hours: int = 48, scope: str = "
     limit = max(1, min(int(limit), 200))
     sort = sort.lower().strip()
     scope = scope.lower().strip()
-    hours = max(1, min(int(hours), 168, NEWS_MAX_AGE_HOURS))
+    hours = max(1, min(int(hours), 168))
     if sort not in ("latest", "oldest", "importance"):
         raise HTTPException(status_code=400, detail="sort must be latest, oldest or importance.")
     if scope not in ("all", "india", "global"):
