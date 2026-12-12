@@ -590,28 +590,10 @@ def customer_ticker(_: dict = Depends(_customer_auth)):
     payload = index_ticker(_=None)
     safe = {"updated_at": payload.get("updated_at"), "quotes": {}}
     for name, item in (payload.get("quotes") or {}).items():
-        item = item if isinstance(item, dict) else {}
-        # index_ticker() normalises Upstox quotes to change/change_pct, while
-        # the customer dashboard reads net_change/percent_change. Map the
-        # values explicitly so the public customer API does not drop them.
-        net_change = item.get("net_change")
-        if net_change is None:
-            net_change = item.get("change")
-        percent_change = item.get("percent_change")
-        if percent_change is None:
-            percent_change = item.get("change_pct")
-        safe_item = {
-            "last_price": item.get("last_price"),
-            "net_change": net_change,
-            "percent_change": percent_change,
-            "previous_close": item.get("previous_close"),
-            "volume": item.get("volume"),
-            "average_price": item.get("average_price"),
-            "oi": item.get("oi"),
-            "timestamp": item.get("timestamp"),
-            "error": item.get("error"),
+        safe["quotes"][name] = {
+            k: item.get(k) for k in ("last_price", "net_change", "percent_change", "volume", "average_price", "oi", "timestamp", "error")
+            if k in item
         }
-        safe["quotes"][name] = {k: v for k, v in safe_item.items() if v is not None}
     return safe
 
 
@@ -1973,10 +1955,134 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
             avg_gain, avg_loss = sum(gains)/period, sum(losses)/period
             if avg_loss == 0: return 100.0 if avg_gain else 50.0
             return 100 - 100/(1+avg_gain/avg_loss)
+        # Indicator calculations are derived only from the returned OHLCV candles.
+        # Missing warm-up history stays None; no values are fabricated.
+        def _sma(values, period):
+            return (sum(values[-period:]) / period) if len(values) >= period else None
+        def _ema_series(values, period):
+            if len(values) < period: return []
+            alpha = 2.0 / (period + 1)
+            out = [None] * (period - 1)
+            value = sum(values[:period]) / period
+            out.append(value)
+            for v in values[period:]:
+                value = alpha * v + (1-alpha) * value
+                out.append(value)
+            return out
+        def _rsi_series(values, period=14):
+            if len(values) <= period: return []
+            changes = [values[i]-values[i-1] for i in range(1,len(values))]
+            gains = [max(v,0) for v in changes]; losses = [max(-v,0) for v in changes]
+            ag=sum(gains[:period])/period; al=sum(losses[:period])/period
+            out=[None]*period
+            out.append(100.0 if al == 0 and ag else (50.0 if al == 0 else 100-100/(1+ag/al)))
+            for i in range(period,len(changes)):
+                ag=((ag*(period-1))+gains[i])/period
+                al=((al*(period-1))+losses[i])/period
+                out.append(100.0 if al == 0 and ag else (50.0 if al == 0 else 100-100/(1+ag/al)))
+            return out
+        def _mean_std(values):
+            if not values: return None, None
+            mean=sum(values)/len(values)
+            return mean, math.sqrt(sum((v-mean)**2 for v in values)/len(values))
+        def _rolling_atr(highs, lows, closes, period=14):
+            tr=[]
+            for i in range(len(closes)):
+                prev=closes[i-1] if i else closes[i]
+                tr.append(max(highs[i]-lows[i],abs(highs[i]-prev),abs(lows[i]-prev)))
+            if len(tr)<period: return [], tr
+            vals=[None]*(period-1); cur=sum(tr[:period])/period; vals.append(cur)
+            for x in tr[period:]:
+                cur=(cur*(period-1)+x)/period; vals.append(cur)
+            return vals, tr
+        def _adx(highs,lows,closes,period=14):
+            if len(closes)<period*2+1: return None,None,None
+            plus_dm=[]; minus_dm=[]; trs=[]
+            for i in range(1,len(closes)):
+                up=highs[i]-highs[i-1]; down=lows[i-1]-lows[i]
+                plus_dm.append(up if up>down and up>0 else 0.0)
+                minus_dm.append(down if down>up and down>0 else 0.0)
+                trs.append(max(highs[i]-lows[i],abs(highs[i]-closes[i-1]),abs(lows[i]-closes[i-1])))
+            trn=sum(trs[:period]); pdm=sum(plus_dm[:period]); mdm=sum(minus_dm[:period]); dxs=[]
+            for i in range(period-1,len(trs)):
+                if i>=period:
+                    trn=trn-trn/period+trs[i]; pdm=pdm-pdm/period+plus_dm[i]; mdm=mdm-mdm/period+minus_dm[i]
+                pdi=100*pdm/trn if trn else 0; mdi=100*mdm/trn if trn else 0
+                dx=100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0
+                dxs.append((dx,pdi,mdi))
+            if len(dxs)<period: return None,None,None
+            adxv=sum(x[0] for x in dxs[:period])/period
+            for x in dxs[period:]: adxv=(adxv*(period-1)+x[0])/period
+            return adxv,dxs[-1][1],dxs[-1][2]
+        def _macd(values):
+            e12=_ema_series(values,12); e26=_ema_series(values,26)
+            if not e12 or not e26: return None,None,None
+            line=[(a-b) if a is not None and b is not None else None for a,b in zip(e12,e26)]
+            valid=[x for x in line if x is not None]
+            sig=_ema_series(valid,9)
+            if not sig: return line[-1],None,None
+            return line[-1],sig[-1],line[-1]-sig[-1]
         latest_session = str(candles[-1]["time"])[:10]
         session_candles = [x for x in candles if str(x["time"])[:10] == latest_session]
         vwap_den = sum(x["volume"] for x in session_candles)
         vwap = (sum(((x["high"]+x["low"]+x["close"])/3)*x["volume"] for x in session_candles)/vwap_den) if vwap_den else None
+        ema9,ema20,ema50,ema200=(_ema(closes,k) for k in (9,20,50,200))
+        sma20,sma50,sma200=(_sma(closes,k) for k in (20,50,200))
+        rsi14=_rsi_series(closes,14); rsi_now=rsi14[-1] if rsi14 else None
+        macd_line,macd_signal,macd_hist=_macd(closes)
+        atr_series,tr_values=_rolling_atr(highs,lows,closes,14); atr14=atr_series[-1] if atr_series else None
+        adx14,plus_di,minus_di=_adx(highs,lows,closes,14)
+        bb_mid,bb_std=_mean_std(closes[-20:]) if len(closes)>=20 else (None,None)
+        bb_upper=bb_mid+2*bb_std if bb_mid is not None else None
+        bb_lower=bb_mid-2*bb_std if bb_mid is not None else None
+        stoch_k=stoch_d=cci20=willr14=roc12=mfi14=obv=None
+        if len(closes)>=14:
+            hh=max(highs[-14:]); ll=min(lows[-14:]); stoch_k=(closes[-1]-ll)/(hh-ll)*100 if hh!=ll else 50.0
+            k_values=[]
+            for j in range(max(13,len(closes)-3),len(closes)):
+                h14=max(highs[j-13:j+1]); l14=min(lows[j-13:j+1]); k_values.append((closes[j]-l14)/(h14-l14)*100 if h14!=l14 else 50.0)
+            stoch_d=sum(k_values[-3:])/len(k_values[-3:]) if k_values else None
+            willr14=(hh-closes[-1])/(hh-ll)*-100 if hh!=ll else -50.0
+        if len(closes)>=20:
+            tp=[(highs[i]+lows[i]+closes[i])/3 for i in range(len(closes)-20,len(closes))]
+            mean=sum(tp)/20; md=sum(abs(x-mean) for x in tp)/20
+            cci20=(tp[-1]-mean)/(0.015*md) if md else 0.0
+        if len(closes)>12 and closes[-13]: roc12=(closes[-1]/closes[-13]-1)*100
+        if len(closes)>=15:
+            pos=neg=0.0
+            start=len(closes)-14
+            for i in range(start+1,len(closes)):
+                flow=((highs[i]+lows[i]+closes[i])/3)*volumes[i]
+                prevtp=(highs[i-1]+lows[i-1]+closes[i-1])/3
+                if (highs[i]+lows[i]+closes[i])/3>prevtp: pos+=flow
+                elif (highs[i]+lows[i]+closes[i])/3<prevtp: neg+=flow
+            mfi14=100.0 if neg==0 and pos else (50.0 if neg==0 else 100-100/(1+pos/neg))
+        obv=0.0
+        for i in range(1,len(closes)):
+            obv += volumes[i] if closes[i]>closes[i-1] else (-volumes[i] if closes[i]<closes[i-1] else 0)
+        vol_sma20=_sma(volumes,20); rel_volume=(volumes[-1]/vol_sma20) if vol_sma20 else None
+        # Supertrend (10, 3), using Wilder ATR and final band rules.
+        supertrend=None; supertrend_direction=None
+        atr10_series,_=_rolling_atr(highs,lows,closes,10)
+        if atr10_series and len(closes)>=10:
+            final_upper=final_lower=prev_st=None; direction="Bullish"; prev_close=None
+            for i,a in enumerate(atr10_series):
+                if a is None: continue
+                mid=(highs[i]+lows[i])/2; basic_upper=mid+3*a; basic_lower=mid-3*a
+                if final_upper is None:
+                    final_upper,final_lower=basic_upper,basic_lower
+                else:
+                    old_upper,old_lower=final_upper,final_lower
+                    final_upper=basic_upper if basic_upper<old_upper or (prev_close is not None and prev_close>old_upper) else old_upper
+                    final_lower=basic_lower if basic_lower>old_lower or (prev_close is not None and prev_close<old_lower) else old_lower
+                if prev_st is not None:
+                    if abs(prev_st-final_upper)<1e-9:
+                        direction="Bullish" if closes[i]>final_upper else "Bearish"
+                    else:
+                        direction="Bearish" if closes[i]<final_lower else "Bullish"
+                supertrend=final_lower if direction=="Bullish" else final_upper
+                prev_st=supertrend; prev_close=closes[i]
+            supertrend_direction=direction
         ltp, quote_source, quote_error = None, "last candle close", None
         try:
             q = market_service.up_get("/v2/market-quote/ltp", params={"instrument_key": key})
@@ -2000,9 +2106,15 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
             daily_levels = None
         return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
                 "quote_error": quote_error, "interval": interval, "candles": candles,
-                "technicals": {"ema20": _ema(closes,20), "ema50": _ema(closes,50),
-                               "rsi14": _rsi(closes), "vwap": vwap,
-                               "trend": "Bullish" if _ema(closes,20) and _ema(closes,50) and _ema(closes,20)>_ema(closes,50) else "Bearish"},
+                "technicals": {"ema20": ema20, "ema50": ema50, "rsi14": rsi_now, "vwap": vwap,
+                               "trend": "Bullish" if ema20 is not None and ema50 is not None and ema20>ema50 else ("Bearish" if ema20 is not None and ema50 is not None else "Insufficient history"),
+                               "indicators": {
+                                   "moving_averages": {"sma20":sma20,"sma50":sma50,"sma200":sma200,"ema9":ema9,"ema20":ema20,"ema50":ema50,"ema200":ema200,"vwap":vwap},
+                                   "momentum": {"rsi14":rsi_now,"macd":macd_line,"macd_signal":macd_signal,"macd_histogram":macd_hist,"stochastic_k":stoch_k,"stochastic_d":stoch_d,"cci20":cci20,"williams_r14":willr14,"roc12":roc12,"mfi14":mfi14},
+                                   "trend_strength": {"adx14":adx14,"plus_di":plus_di,"minus_di":minus_di,"supertrend":supertrend,"supertrend_direction":supertrend_direction},
+                                   "volatility": {"atr14":atr14,"atr_percent":(atr14/closes[-1]*100 if atr14 is not None and closes[-1] else None),"bollinger_mid":bb_mid,"bollinger_upper":bb_upper,"bollinger_lower":bb_lower,"bollinger_width_percent":((bb_upper-bb_lower)/bb_mid*100 if bb_mid else None)},
+                                   "volume": {"volume":volumes[-1],"volume_sma20":vol_sma20,"relative_volume":rel_volume,"obv":obv}
+                               }},
                 "levels": daily_levels, "as_of": datetime.now(IST).isoformat(),
                 "candle_time": candles[-1]["time"]}
     except Exception as exc:
