@@ -3558,37 +3558,11 @@ _BACKTEST_EXPIRY_LOCK = threading.Lock()
 
 
 def _backtest_upstox_get(path, params=None):
-    """Call expired-history APIs with the Plus-enabled Upstox Master token.
-
-    The general market_service.up_get() helper unwraps the provider's `data`
-    field. For expiry/contract endpoints that field is a list, so the older
-    backtest wrapper incorrectly rejected valid responses as non-dictionaries.
-    Keep the raw response shape here and normalize list payloads for callers.
-    """
     import main as market_service
-    token = str(getattr(copy_trading, "MASTER_TOKEN", "") or "").strip()
-    if not token:
-        raise RuntimeError("Master Upstox access token is not configured. Set MASTER_UPSTOX_ACCESS_TOKEN in Render.")
-    response = market_service.upstox_transport.request(
-        "GET", market_service.UP + path,
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        params=params or {}, timeout=25,
-    )
-    response.raise_for_status()
-    try:
-        raw = response.json()
-    except Exception as exc:
-        raise RuntimeError(f"Upstox returned non-JSON data (HTTP {response.status_code}).") from exc
-    if not isinstance(raw, dict):
-        raise RuntimeError(f"Upstox returned an unexpected top-level response ({type(raw).__name__}).")
-    if raw.get("status") == "error":
-        raise RuntimeError(f"Upstox API error: {raw.get('errors') or raw.get('message') or raw}")
-    payload = raw.get("data", raw)
-    if isinstance(payload, list):
-        return {"data": payload}
-    if isinstance(payload, dict):
-        return payload if "data" in payload else {"data": payload}
-    raise RuntimeError(f"Upstox returned an unexpected data payload ({type(payload).__name__}).")
+    payload = market_service.up_get(path, params=params or {})
+    if not isinstance(payload, dict):
+        raise RuntimeError("Upstox returned an unexpected response.")
+    return payload
 
 
 def _backtest_candle_rows(payload):
@@ -3820,3 +3794,104 @@ def admin_backtest_run(body: dict, _: str = Depends(_auth)):
           "Daily OHLC data does not model bid/ask spread or exact fills. Missing historical data is skipped, never replaced with synthetic prices."
         ],"research_only":True,"orders_placed":False}
 
+
+
+# ---------------------------------------------------------------------------
+# Six-year NIFTY daily history — private Master-account market data.
+# ---------------------------------------------------------------------------
+_NIFTY_DAILY_HISTORY_CACHE = {}
+_NIFTY_DAILY_HISTORY_LOCK = threading.Lock()
+_NIFTY_DAILY_HISTORY_SYMBOLS = {
+    "NIFTY": ("NSE_INDEX|Nifty 50", "NIFTY 50"),
+    "BANKNIFTY": ("NSE_INDEX|Nifty Bank", "BANK NIFTY"),
+}
+
+def _nifty_daily_history_fetch(symbol: str):
+    symbol = str(symbol or "NIFTY").upper().strip()
+    if symbol not in _NIFTY_DAILY_HISTORY_SYMBOLS:
+        raise ValueError("Supported symbols are NIFTY and BANKNIFTY.")
+    cache_key = symbol
+    now = time.time()
+    with _NIFTY_DAILY_HISTORY_LOCK:
+        cached = _NIFTY_DAILY_HISTORY_CACHE.get(cache_key)
+        if cached and now - cached["cached_at"] < 6 * 60 * 60:
+            return cached["payload"]
+    token = str(getattr(copy_trading, "MASTER_TOKEN", "") or "").strip()
+    if not token:
+        raise RuntimeError("Master Upstox access token is not configured. Set MASTER_UPSTOX_ACCESS_TOKEN in Render.")
+    import main as market_service
+    instrument_key, label = _NIFTY_DAILY_HISTORY_SYMBOLS[symbol]
+    end_date = datetime.now(IST).date()
+    start_date = end_date.replace(year=end_date.year - 6)
+    encoded = urllib.parse.quote(instrument_key, safe="")
+    path = f"/v3/historical-candle/{encoded}/days/1/{end_date.isoformat()}/{start_date.isoformat()}"
+    response = market_service.upstox_transport.request(
+        "GET", market_service.UP + path,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=30,
+    )
+    try:
+        response.raise_for_status()
+    except Exception as exc:
+        try:
+            detail = response.json()
+        except Exception:
+            detail = response.text[:300]
+        raise RuntimeError(f"Upstox historical-candle API error: {detail}") from exc
+    try:
+        raw = response.json()
+    except Exception as exc:
+        raise RuntimeError("Upstox returned a non-JSON historical-candle response.") from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Upstox returned an unexpected response type: {type(raw).__name__}.")
+    if str(raw.get("status", "")).lower() == "error":
+        raise RuntimeError(f"Upstox historical-candle API error: {raw.get('errors') or raw.get('message') or raw}")
+    data = raw.get("data", raw)
+    candles = data.get("candles", []) if isinstance(data, dict) else []
+    if not isinstance(candles, list):
+        raise RuntimeError("Upstox historical-candle response did not contain a candles list.")
+    parsed = []
+    for row in candles:
+        try:
+            stamp = str(row[0])
+            parsed.append({"date": stamp[:10], "open": float(row[1]), "high": float(row[2]),
+                           "low": float(row[3]), "close": float(row[4]),
+                           "volume": float(row[5] or 0) if len(row) > 5 else 0})
+        except (TypeError, ValueError, IndexError):
+            continue
+    parsed.sort(key=lambda x: x["date"])
+    deduped = []
+    seen = set()
+    for row in parsed:
+        if row["date"] not in seen:
+            deduped.append(row); seen.add(row["date"])
+    previous_close = None
+    for row in deduped:
+        row["daily_return_pct"] = round((row["close"] / previous_close - 1) * 100, 4) if previous_close else None
+        previous_close = row["close"]
+    payload = {"symbol": symbol, "label": label, "instrument_key": instrument_key,
+               "from_date": start_date.isoformat(), "to_date": end_date.isoformat(),
+               "count": len(deduped), "source": "Upstox V3 Historical Candle API · Master account",
+               "as_of": datetime.now(IST).isoformat(), "rows": deduped}
+    with _NIFTY_DAILY_HISTORY_LOCK:
+        _NIFTY_DAILY_HISTORY_CACHE[cache_key] = {"cached_at": now, "payload": payload}
+    return payload
+
+@app.get("/api/admin/nifty-daily-history")
+def admin_nifty_daily_history(symbol: str = "NIFTY", _: str = Depends(_auth)):
+    try:
+        return _nifty_daily_history_fetch(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:500])
+
+@app.get("/api/customer/nifty-daily-history")
+def customer_nifty_daily_history(symbol: str = "NIFTY", customer: dict = Depends(_customer_auth)):
+    # Customer portal is being used as the owner's private research workspace.
+    try:
+        return _nifty_daily_history_fetch(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:500])
