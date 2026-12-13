@@ -1,12 +1,25 @@
-FINANDATA LANDING PAGE — DESIGN REFRESH
+FINANDATA LOGO + ADMIN LOGIN REDIRECT FIX
 
 Files:
-- static/landing.html: redesigned responsive landing page.
-- web_ui.py: homepage routing backend from the previously prepared update.
+- static/landing.html
+- static/login.html
+- web_ui.py
+
+Fixes:
+1. Public landing-page wordmark is now the single word FINANDATA.
+2. Admin login success now navigates to /app, not /.
+3. Backend route behavior is preserved:
+   - GET / serves the public landing page.
+   - GET /login serves the admin login page.
+   - POST /api/web/session authenticates and sets the existing secure session cookie.
+   - GET /app checks the existing finandata_session and serves static/index.html only to an authenticated admin.
+4. Existing customer routes and trading/broker APIs are retained from the supplied web_ui_updated.py.
 
 Deploy:
-1. Replace static/landing.html in your repository.
-2. Use web_ui.py only if you still need the public root homepage and /app admin route changes. If your live backend has newer changes, merge the route changes rather than replacing it.
-3. Commit, push and redeploy on Render.
+- Replace web_ui.py in project root.
+- Replace static/landing.html and static/login.html.
+- Commit/push and redeploy the Render Web Service.
+- Open https://finandata.duckdns.org/login, sign in, and it should open /app.
+- Public homepage remains https://finandata.duckdns.org/
 
-The landing-page visuals are illustrative. Demo option-chain and chart figures are not live market data.
+Do not change environment credentials. This package does not deploy itself.
