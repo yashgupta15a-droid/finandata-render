@@ -1,14 +1,14 @@
-FINANDATA LANDING PAGE — SELF-CONTAINED IMAGE FIX
+FINANDATA LANDING PAGE — PREMIUM HERO PREVIEW
 
-This landing.html embeds the six actual Finandata screenshots directly in the HTML.
-You only need to replace your project's static/landing.html. You do NOT need to copy
-an assets folder or create static/assets.
+Replace your project's static/landing.html with the included file.
 
-Deployment:
-1. Replace static/landing.html with this file.
-2. Commit and push to GitHub.
-3. Redeploy the Render web service.
-4. Open https://finandata.duckdns.org/ and hard-refresh (Ctrl+Shift+R / Cmd+Shift+R).
+The first screen now features a large, high-resolution custom-designed Finandata
+platform preview. It uses a wide desktop dashboard layout with market index cards,
+NIFTY technical snapshot and chart, options OI/levels, global markets, market news,
+and feature navigation.
 
-This fixes missing-image paths that caused the browser to display alt text instead
-of the screenshots. No backend, broker, or trading logic is changed.
+The preview is an illustrative visual, not a live terminal capture. Values shown
+inside it are sample values. All existing landing page sections and embedded
+screenshots remain below the hero.
+
+No backend, broker, customer-authentication, or trading logic is changed.
