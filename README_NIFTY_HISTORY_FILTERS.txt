@@ -1,25 +1,25 @@
-FINANDATA — NIFTY 10-YEAR HISTORY FILTERS
+FINANDATA — NIFTY 10Y HISTORY FILTER VISIBILITY FIX
 
-Updated files:
-- web_ui.py (included unchanged from the existing 10-year history package)
-- static/index.html (Admin Terminal filters)
-- static/customer.html (Customer Workspace filters)
+Replace:
+  web_ui.py
+  static/index.html
+  static/customer.html
 
-Filters added to both interfaces:
+This update makes the NIFTY 10Y History filter panel explicitly visible in both
+Admin Terminal and Customer Workspace, and adds an explicit CSS rule so rows
+hidden by the filter logic are actually removed from table layout even when
+global table styles override the browser's default [hidden] behavior.
+
+Filters:
 - From date / To date
-- Opening gap: all, gap up, gap down, near-flat (within +/-0.10%)
-- Daily return: all, positive, negative, near-flat (within +/-0.10%)
-- Minimum intraday movement: any, >=0.50%, >=1.00%, >=1.50%, >=2.00%
-- Apply and Reset controls
-- Visible session count updates after filtering
-- CSV download exports only the currently visible/filtered rows
+- Opening gap: all / gap up / gap down / near-flat
+- Daily return: all / positive / negative / near-flat
+- Minimum intraday move: any / 0.50% / 1.00% / 1.50% / 2.00%
+- Apply filters / Reset
+- Matching session count
+- CSV export respects currently visible (filtered) rows
 
-Filtering is performed in the browser on the already-loaded ten-year candle history.
-No API, broker token, market-data, order, risk, or copy-trading logic is changed.
-
-Deployment:
-Replace the three corresponding repository files with the files in this ZIP,
-commit/push, and redeploy the Render Web Service.
-
-Validation performed: inline JavaScript syntax checks and ZIP integrity check.
-No live Upstox or Render deployment test was performed.
+Deploy all three files together, commit and redeploy the Render Web Service.
+After deployment, hard-refresh the browser (Cmd+Shift+R on Mac / Ctrl+Shift+R
+on Windows). If the filters still do not appear, verify that the deployed
+static files are served from the same repository path being replaced.
