@@ -1,25 +1,29 @@
-FINANDATA — NIFTY 10Y HISTORY FILTER VISIBILITY FIX
+FINANDATA — NIFTY 10Y HISTORY CUSTOM INTRADAY MOVEMENT FILTER
 
 Replace:
   web_ui.py
   static/index.html
   static/customer.html
 
-This update makes the NIFTY 10Y History filter panel explicitly visible in both
-Admin Terminal and Customer Workspace, and adds an explicit CSS rule so rows
-hidden by the filter logic are actually removed from table layout even when
-global table styles override the browser's default [hidden] behavior.
+The Opening gap and Daily return filters retain:
+  All / Gap up / Gap down / Near flat (±0.10%)
+  All / Positive / Negative / Near flat (±0.10%)
 
-Filters:
-- From date / To date
-- Opening gap: all / gap up / gap down / near-flat
-- Daily return: all / positive / negative / near-flat
-- Minimum intraday move: any / 0.50% / 1.00% / 1.50% / 2.00%
-- Apply filters / Reset
-- Matching session count
-- CSV export respects currently visible (filtered) rows
+Intraday movement now supports a configurable comparison:
+  Any movement
+  Greater than (>) a custom percentage
+  Greater than or equal (≥) a custom percentage
+  Less than (<) a custom percentage
+  Less than or equal (≤) a custom percentage
+  Between two custom percentages
 
-Deploy all three files together, commit and redeploy the Render Web Service.
-After deployment, hard-refresh the browser (Cmd+Shift+R on Mac / Ctrl+Shift+R
-on Windows). If the filters still do not appear, verify that the deployed
-static files are served from the same repository path being replaced.
+Examples:
+  Greater than 2.00% -> only sessions with intraday movement > 2%
+  Less than 2.00% -> only sessions with intraday movement < 2%
+  Between 1.00% and 2.50% -> sessions within that range, inclusive
+
+The custom threshold inputs accept 0.05% increments. Filters are applied in
+both Admin Terminal and Customer Workspace. CSV download exports matching rows.
+
+Deploy all three files together, commit and redeploy Render. Hard-refresh after
+deployment (Cmd+Shift+R on Mac / Ctrl+Shift+R on Windows).
