@@ -3558,11 +3558,37 @@ _BACKTEST_EXPIRY_LOCK = threading.Lock()
 
 
 def _backtest_upstox_get(path, params=None):
+    """Call expired-history APIs with the Plus-enabled Upstox Master token.
+
+    The general market_service.up_get() helper unwraps the provider's `data`
+    field. For expiry/contract endpoints that field is a list, so the older
+    backtest wrapper incorrectly rejected valid responses as non-dictionaries.
+    Keep the raw response shape here and normalize list payloads for callers.
+    """
     import main as market_service
-    payload = market_service.up_get(path, params=params or {})
-    if not isinstance(payload, dict):
-        raise RuntimeError("Upstox returned an unexpected response.")
-    return payload
+    token = str(getattr(copy_trading, "MASTER_TOKEN", "") or "").strip()
+    if not token:
+        raise RuntimeError("Master Upstox access token is not configured. Set MASTER_UPSTOX_ACCESS_TOKEN in Render.")
+    response = market_service.upstox_transport.request(
+        "GET", market_service.UP + path,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params=params or {}, timeout=25,
+    )
+    response.raise_for_status()
+    try:
+        raw = response.json()
+    except Exception as exc:
+        raise RuntimeError(f"Upstox returned non-JSON data (HTTP {response.status_code}).") from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Upstox returned an unexpected top-level response ({type(raw).__name__}).")
+    if raw.get("status") == "error":
+        raise RuntimeError(f"Upstox API error: {raw.get('errors') or raw.get('message') or raw}")
+    payload = raw.get("data", raw)
+    if isinstance(payload, list):
+        return {"data": payload}
+    if isinstance(payload, dict):
+        return payload if "data" in payload else {"data": payload}
+    raise RuntimeError(f"Upstox returned an unexpected data payload ({type(payload).__name__}).")
 
 
 def _backtest_candle_rows(payload):
