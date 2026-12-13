@@ -3797,7 +3797,7 @@ def admin_backtest_run(body: dict, _: str = Depends(_auth)):
 
 
 # ---------------------------------------------------------------------------
-# Six-year NIFTY daily history — private Master-account market data.
+# Ten-year NIFTY daily history — private Master-account market data.
 # ---------------------------------------------------------------------------
 _NIFTY_DAILY_HISTORY_CACHE = {}
 _NIFTY_DAILY_HISTORY_LOCK = threading.Lock()
@@ -3822,7 +3822,7 @@ def _nifty_daily_history_fetch(symbol: str):
     import main as market_service
     instrument_key, label = _NIFTY_DAILY_HISTORY_SYMBOLS[symbol]
     end_date = datetime.now(IST).date()
-    start_date = end_date.replace(year=end_date.year - 6)
+    start_date = end_date.replace(year=end_date.year - 10)
     encoded = urllib.parse.quote(instrument_key, safe="")
     path = f"/v3/historical-candle/{encoded}/days/1/{end_date.isoformat()}/{start_date.isoformat()}"
     response = market_service.upstox_transport.request(
@@ -3868,6 +3868,9 @@ def _nifty_daily_history_fetch(symbol: str):
     previous_close = None
     for row in deduped:
         row["daily_return_pct"] = round((row["close"] / previous_close - 1) * 100, 4) if previous_close else None
+        row["gap_pct"] = round((row["open"] / previous_close - 1) * 100, 4) if previous_close else None
+        # Intraday range as a percentage of the session open: (High - Low) / Open.
+        row["intraday_movement_pct"] = round((row["high"] - row["low"]) / row["open"] * 100, 4) if row["open"] else None
         previous_close = row["close"]
     payload = {"symbol": symbol, "label": label, "instrument_key": instrument_key,
                "from_date": start_date.isoformat(), "to_date": end_date.isoformat(),
