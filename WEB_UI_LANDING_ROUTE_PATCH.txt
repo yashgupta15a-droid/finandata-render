@@ -1,0 +1,49 @@
+FINANDATA PUBLIC LANDING PAGE ROUTE PATCH
+
+Purpose
+- Make the new public landing page appear at https://finandata.duckdns.org/
+- Preserve the authenticated administrator terminal at /app.
+- Keep /login, /customer/login, /customer/register and customer approval routes intact.
+
+1) Copy static/landing.html into your existing project's static/ folder.
+
+2) In the CURRENT web_ui.py, find the existing @app.get("/") route that serves static/index.html. Replace only that route with the following two routes. Keep the existing imports (FileResponse, RedirectResponse, Request) and existing authentication helper names.
+
+@app.get("/")
+def public_landing_page():
+    return FileResponse(
+        STATIC_DIR / "landing.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+@app.get("/app")
+def admin_terminal_page(request: Request):
+    if not WEB_USERNAME or not WEB_PASSWORD:
+        raise HTTPException(status_code=503, detail="Web terminal credentials are not configured.")
+    token = request.cookies.get("finandata_session")
+    if not _mobile_username_from_token(token):
+        return RedirectResponse("/login", status_code=303)
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                  "Pragma": "no-cache", "Expires": "0"},
+    )
+
+3) In static/login.html, find the successful-login redirect after /api/web/session. Change its destination from "/" to "/app". Do not change the login API call, session cookie, or authentication logic.
+
+4) Keep these routes unchanged:
+- /login
+- /customer/login
+- /customer/register
+- /customer
+- /admin/customers
+
+5) The public landing page links already point to:
+- Admin Login: /login
+- Customer Login: /customer/login
+- Customer Registration: /customer/register
+
+6) Important:
+- Do not replace the current web_ui.py with an older copy.
+- Apply this small route patch to the latest deployed web_ui.py so all current scanner, TradingView, broker and trading routes remain intact.
+- Keep static/index.html as the authenticated admin terminal. It must not become publicly accessible.
