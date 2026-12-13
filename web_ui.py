@@ -17,6 +17,10 @@ import math
 import os
 import re
 import sqlite3
+import smtplib
+import ssl
+from email.message import EmailMessage
+from html import escape as html_escape
 import threading
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -541,22 +545,140 @@ def admin_customer_list(_: str = Depends(_auth)):
     return {"customers": [dict(row) for row in rows]}
 
 
+def _send_customer_approval_email(full_name: str, recipient: str):
+    """Send an approval notice using SMTP settings supplied through Render env vars.
+
+    Required:
+      FINANDATA_SMTP_HOST, FINANDATA_SMTP_USERNAME, FINANDATA_SMTP_PASSWORD,
+      FINANDATA_SMTP_FROM
+    Optional:
+      FINANDATA_SMTP_PORT (default 587), FINANDATA_SMTP_SECURITY (starttls|ssl|none),
+      FINANDATA_PUBLIC_URL (default https://finandata.duckdns.org)
+    """
+    host = os.getenv("FINANDATA_SMTP_HOST", "").strip()
+    username = os.getenv("FINANDATA_SMTP_USERNAME", "").strip()
+    password = os.getenv("FINANDATA_SMTP_PASSWORD", "")
+    sender = os.getenv("FINANDATA_SMTP_FROM", "").strip() or username
+    if not host or not sender:
+        return False, "SMTP is not configured. Set FINANDATA_SMTP_HOST and FINANDATA_SMTP_FROM."
+    if not recipient or "@" not in recipient:
+        return False, "Customer email address is missing or invalid."
+
+    try:
+        port = int(os.getenv("FINANDATA_SMTP_PORT", "587"))
+        security_mode = os.getenv("FINANDATA_SMTP_SECURITY", "starttls").strip().lower()
+        if security_mode not in ("starttls", "ssl", "none"):
+            return False, "FINANDATA_SMTP_SECURITY must be starttls, ssl, or none."
+
+        public_url = os.getenv("FINANDATA_PUBLIC_URL", "https://finandata.duckdns.org").rstrip("/")
+        login_url = public_url + "/customer/login"
+        safe_name = html_escape(full_name or "Customer")
+        message = EmailMessage()
+        message["Subject"] = "Your FINANDATA customer access is approved"
+        message["From"] = sender
+        message["To"] = recipient
+        message.set_content(
+            f"""Hello {full_name or 'Customer'},
+
+Your FINANDATA customer access has been approved.
+
+You can now sign in to your customer workspace:
+{login_url}
+
+Use the email address and password you registered with. If you did not request this account, please contact the FINANDATA team.
+
+Regards,
+FINANDATA Team
+{public_url}
+"""
+        )
+        message.add_alternative(
+            f"""<!doctype html>
+<html><body style="margin:0;padding:32px;background:#071321;font-family:Arial,sans-serif;color:#eaf0f7">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center">
+<table role="presentation" width="600" style="max-width:600px;background:#102238;border:1px solid #30445d;border-radius:14px" cellspacing="0" cellpadding="0">
+<tr><td style="padding:30px">
+<div style="font-size:24px;font-weight:800;letter-spacing:2px;color:#f4f6f8">FINA<span style="color:#d8b56d">NDATA</span></div>
+<p style="margin:28px 0 8px;color:#d8b56d;font-size:11px;letter-spacing:1.5px;font-weight:bold">CUSTOMER ACCESS APPROVED</p>
+<h1 style="font-size:25px;margin:0 0 14px;color:#f4f6f8">Welcome, {safe_name}!</h1>
+<p style="font-size:15px;line-height:1.7;color:#c2cfdd">Your FINANDATA customer access has been approved. You can now sign in to your customer workspace.</p>
+<p style="margin:28px 0"><a href="{html_escape(login_url, quote=True)}" style="display:inline-block;padding:14px 22px;border-radius:8px;background:#d8b56d;color:#101a27;text-decoration:none;font-weight:bold">OPEN CUSTOMER LOGIN</a></p>
+<p style="font-size:13px;line-height:1.7;color:#9aadc2">Sign in using the email address and password you registered with. If you did not request this account, please contact the FINANDATA team.</p>
+<hr style="border:0;border-top:1px solid #30445d;margin:26px 0">
+<p style="font-size:12px;color:#8296ad">FINANDATA · Intelligence · Research · Trading<br><a style="color:#d8b56d" href="{html_escape(public_url, quote=True)}">{html_escape(public_url)}</a></p>
+</td></tr></table></td></tr></table></body></html>""",
+            subtype="html"
+        )
+
+        context = ssl.create_default_context()
+        timeout = 12
+        if security_mode == "ssl":
+            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as smtp:
+                if username:
+                    smtp.login(username, password)
+                smtp.send_message(message)
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as smtp:
+                smtp.ehlo()
+                if security_mode == "starttls":
+                    smtp.starttls(context=context)
+                    smtp.ehlo()
+                if username:
+                    smtp.login(username, password)
+                smtp.send_message(message)
+        return True, None
+    except Exception as exc:
+        # Keep the approval valid even if the mail provider is temporarily unavailable.
+        return False, f"Approval saved, but the email could not be sent ({type(exc).__name__})."
+
+
 @app.post("/api/admin/customers/{customer_id}/review", dependencies=[Depends(_write_guard)])
 def admin_customer_review(customer_id: int, body: dict, admin: str = Depends(_auth)):
     status = str(body.get("status") or "").upper()
     if status not in ("APPROVED", "REJECTED"):
         raise HTTPException(status_code=400, detail="Status must be APPROVED or REJECTED.")
     _customer_tables()
+    customer_email = None
+    customer_name = None
+    send_approval_email = False
     with _db() as c:
-        cur = c.execute("""UPDATE portal_customers SET status=?,reviewed_at=?,reviewed_by=?
+        existing = c.execute(
+            "SELECT customer_id,full_name,email,status FROM portal_customers WHERE customer_id=?",
+            (customer_id,)
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Customer not found.")
+        previous_status = str(existing["status"] or "").upper()
+        customer_email = existing["email"]
+        customer_name = existing["full_name"]
+        send_approval_email = status == "APPROVED" and previous_status != "APPROVED"
+
+        c.execute("""UPDATE portal_customers SET status=?,reviewed_at=?,reviewed_by=?
             WHERE customer_id=?""",
             (status, datetime.now(IST).isoformat(), admin, customer_id))
-        if cur.rowcount != 1:
-            raise HTTPException(status_code=404, detail="Customer not found.")
         if status == "REJECTED":
             c.execute("""UPDATE portal_customer_sessions SET revoked=1
                 WHERE customer_id=?""", (customer_id,))
-    return {"ok": True, "customer_id": customer_id, "status": status}
+
+    email_sent = False
+    email_error = None
+    if send_approval_email:
+        email_sent, email_error = _send_customer_approval_email(customer_name, customer_email)
+
+    return {
+        "ok": True,
+        "customer_id": customer_id,
+        "status": status,
+        "email_sent": email_sent if send_approval_email else None,
+        "email_error": email_error,
+        "message": (
+            "Customer approved and notification email sent."
+            if email_sent else
+            "Customer approved. Email notification was not sent; check SMTP configuration."
+            if send_approval_email else
+            "Customer status updated. No new approval email was sent."
+        )
+    }
 
 
 def _customer_market_payload(payload: dict):
@@ -1583,6 +1705,15 @@ def public_landing_page():
                  "Pragma": "no-cache", "Expires": "0"},
     )
 
+
+
+@app.get("/backtest")
+def admin_backtesting_page(_: str = Depends(_auth)):
+    """Private admin-only historical options backtesting workspace."""
+    page = STATIC_DIR / "backtest.html"
+    if not page.exists():
+        raise HTTPException(status_code=404, detail="Backtesting workspace is not installed.")
+    return FileResponse(page, media_type="text/html")
 
 @app.get("/app")
 def admin_terminal_page(request: Request):
@@ -3411,3 +3542,255 @@ def start_background(db_path: str | None = None):
     thread = threading.Thread(target=server.run, name="finandata-web-ui", daemon=True)
     thread.start()
     return thread
+
+
+
+# ---------------------------------------------------------------------------
+# Historical options backtesting — NIFTY / BANK NIFTY, research only.
+# Upstox expired-instrument APIs require Upstox Plus entitlement.
+# ---------------------------------------------------------------------------
+_BACKTEST_SYMBOLS = {
+    "NIFTY": "NSE_INDEX|Nifty 50",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+}
+_BACKTEST_EXPIRY_CACHE = {}
+_BACKTEST_EXPIRY_LOCK = threading.Lock()
+
+
+def _backtest_upstox_get(path, params=None):
+    import main as market_service
+    payload = market_service.up_get(path, params=params or {})
+    if not isinstance(payload, dict):
+        raise RuntimeError("Upstox returned an unexpected response.")
+    return payload
+
+
+def _backtest_candle_rows(payload):
+    data = payload.get("data", payload)
+    rows = data.get("candles", []) if isinstance(data, dict) else []
+    out = []
+    for row in rows or []:
+        try:
+            stamp = str(row[0])
+            out.append({"time": stamp, "date": stamp[:10], "open": float(row[1]),
+                        "high": float(row[2]), "low": float(row[3]), "close": float(row[4]),
+                        "volume": float(row[5] or 0),
+                        "oi": float(row[6] or 0) if len(row) > 6 else 0.0})
+        except (TypeError, ValueError, IndexError):
+            continue
+    return sorted(out, key=lambda x: x["time"])
+
+
+def _backtest_expiries(symbol):
+    symbol = str(symbol or "").upper()
+    if symbol not in _BACKTEST_SYMBOLS:
+        raise ValueError("Supported underlyings are NIFTY and BANK NIFTY.")
+    now = time.time()
+    with _BACKTEST_EXPIRY_LOCK:
+        cached = _BACKTEST_EXPIRY_CACHE.get(symbol)
+        if cached and now-cached["at"] < 900:
+            return cached["expiries"]
+    payload = _backtest_upstox_get("/v2/expired-instruments/expiries",
+                                  params={"instrument_key": _BACKTEST_SYMBOLS[symbol]})
+    expiries = payload.get("data", [])
+    if not isinstance(expiries, list):
+        raise RuntimeError("Upstox did not return an expiry list.")
+    expiries = sorted({str(x)[:10] for x in expiries if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(x))})
+    with _BACKTEST_EXPIRY_LOCK:
+        _BACKTEST_EXPIRY_CACHE[symbol] = {"at": now, "expiries": expiries}
+    return expiries
+
+
+def _backtest_expired_contracts(symbol, expiry):
+    payload = _backtest_upstox_get("/v2/expired-instruments/option/contract",
+        params={"instrument_key": _BACKTEST_SYMBOLS[symbol], "expiry_date": expiry})
+    rows = payload.get("data", [])
+    normalized = []
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            key = str(row.get("instrument_key") or "").strip()
+            side = str(row.get("instrument_type") or "").upper()
+            strike = float(row.get("strike_price"))
+            lot = int(row.get("lot_size") or row.get("minimum_lot") or 0)
+            if key and side in ("CE", "PE") and strike > 0 and lot > 0:
+                normalized.append({"instrument_key": key, "side": side, "strike": strike,
+                                   "lot_size": lot, "symbol": str(row.get("trading_symbol") or "")})
+        except (TypeError, ValueError):
+            continue
+    if not normalized:
+        raise RuntimeError(f"No expired option contracts returned for {symbol} {expiry}.")
+    return normalized
+
+
+def _backtest_historical_candles(instrument_key, interval, start_date, end_date, expired=True):
+    encoded = urllib.parse.quote(str(instrument_key), safe="")
+    if expired:
+        path = f"/v2/expired-instruments/historical-candle/{encoded}/{interval}/{end_date}/{start_date}"
+    else:
+        path = f"/v3/historical-candle/{encoded}/days/1/{end_date}/{start_date}"
+    return _backtest_candle_rows(_backtest_upstox_get(path))
+
+
+def _backtest_nearest_contract(contracts, side, target, predicate=None):
+    pool = [x for x in contracts if x["side"] == side and (predicate(x) if predicate else True)]
+    return min(pool, key=lambda x: abs(x["strike"]-target)) if pool else None
+
+
+def _backtest_option_close(contract, entry_date, expiry):
+    rows = _backtest_historical_candles(contract["instrument_key"], "day", entry_date, expiry, True)
+    match = next((x for x in rows if x["date"] == entry_date), None)
+    return match["close"] if match and match["close"] > 0 else None
+
+
+def _backtest_build_legs(contracts, spot, structure, distance, wing_width):
+    atm_ce = _backtest_nearest_contract(contracts, "CE", spot)
+    atm_pe = _backtest_nearest_contract(contracts, "PE", spot)
+    if not atm_ce or not atm_pe:
+        raise ValueError("ATM call/put contracts are unavailable.")
+    legs = []
+    def add(contract, action, role):
+        if not contract:
+            raise ValueError(f"Required {role} contract is unavailable.")
+        legs.append({"action": action, "role": role, "side": contract["side"],
+                     "strike": contract["strike"], "instrument_key": contract["instrument_key"],
+                     "lot_size": contract["lot_size"], "symbol": contract["symbol"]})
+    if structure in ("SHORT_STRADDLE", "LONG_STRADDLE"):
+        action = "SELL" if structure.startswith("SHORT") else "BUY"
+        add(atm_ce, action, "ATM call"); add(atm_pe, action, "ATM put")
+    elif structure in ("SHORT_STRANGLE", "LONG_STRANGLE"):
+        action = "SELL" if structure.startswith("SHORT") else "BUY"
+        ce = _backtest_nearest_contract(contracts, "CE", spot+distance, lambda x:x["strike"]>spot)
+        pe = _backtest_nearest_contract(contracts, "PE", spot-distance, lambda x:x["strike"]<spot)
+        add(ce, action, "OTM call"); add(pe, action, "OTM put")
+    elif structure == "IRON_CONDOR":
+        sp = _backtest_nearest_contract(contracts, "PE", spot-distance, lambda x:x["strike"]<spot)
+        sc = _backtest_nearest_contract(contracts, "CE", spot+distance, lambda x:x["strike"]>spot)
+        lp = _backtest_nearest_contract(contracts, "PE", (sp["strike"]-wing_width) if sp else spot-distance-wing_width,
+                                        lambda x:sp is not None and x["strike"]<sp["strike"])
+        lc = _backtest_nearest_contract(contracts, "CE", (sc["strike"]+wing_width) if sc else spot+distance+wing_width,
+                                        lambda x:sc is not None and x["strike"]>sc["strike"])
+        add(lp,"BUY","Protective put"); add(lc,"BUY","Protective call")
+        add(sp,"SELL","Short put"); add(sc,"SELL","Short call")
+    else:
+        raise ValueError("Unsupported strategy.")
+    lots = {x["lot_size"] for x in legs}
+    if len(lots) != 1:
+        raise ValueError("Selected option legs have inconsistent lot sizes.")
+    return legs, next(iter(lots))
+
+
+def _backtest_intrinsic(side, strike, spot):
+    return max(spot-strike,0.0) if side=="CE" else max(strike-spot,0.0)
+
+
+def _backtest_metrics(trades):
+    if not trades:
+        return {"trade_count":0,"win_rate":None,"net_pnl":0.0,"gross_pnl":0.0,
+                "total_costs":0.0,"profit_factor":None,"max_drawdown":None,"average_trade":None,
+                "equity_curve":[]}
+    pnls=[float(x["net_pnl"]) for x in trades]
+    wins=sum(x for x in pnls if x>0); losses=-sum(x for x in pnls if x<0)
+    equity=peak=drawdown=0.0; curve=[]
+    for trade in trades:
+        equity+=float(trade["net_pnl"]); peak=max(peak,equity); drawdown=max(drawdown,peak-equity)
+        curve.append({"date":trade["expiry"],"equity":round(equity,2),"trade_pnl":round(trade["net_pnl"],2)})
+    return {"trade_count":len(pnls),"win_rate":round(sum(x>0 for x in pnls)/len(pnls)*100,2),
+            "net_pnl":round(sum(pnls),2),"gross_pnl":round(sum(x["gross_pnl"] for x in trades),2),
+            "total_costs":round(sum(x["costs"] for x in trades),2),
+            "profit_factor":round(wins/losses,3) if losses else ("Infinity" if wins else None),
+            "max_drawdown":round(drawdown,2),"average_trade":round(sum(pnls)/len(pnls),2),
+            "best_trade":round(max(pnls),2),"worst_trade":round(min(pnls),2),"equity_curve":curve}
+
+
+@app.get("/api/backtest/expiries")
+def admin_backtest_expiries(symbol: str = "NIFTY", _: str = Depends(_auth)):
+    try:
+        expiries=_backtest_expiries(symbol)
+        return {"symbol":symbol.upper(),"expiries":expiries,"provider":"Upstox expired instruments",
+                "history_note":"Upstox expired-instrument APIs provide up to six months of historical expiries and require Upstox Plus."}
+    except Exception as exc:
+        message=str(exc)
+        if "UDAPI1149" in message or "403" in message:
+            raise HTTPException(status_code=403,detail="Upstox Plus entitlement is required for expired option history.")
+        raise HTTPException(status_code=502,detail=f"Unable to load expired expiries: {message[:240]}")
+
+
+@app.post("/api/backtest/run", dependencies=[Depends(_write_guard)])
+def admin_backtest_run(body: dict, _: str = Depends(_auth)):
+    symbol=str(body.get("symbol") or "NIFTY").upper()
+    structure=str(body.get("structure") or "SHORT_STRANGLE").upper()
+    if symbol not in _BACKTEST_SYMBOLS:
+        raise HTTPException(status_code=400,detail="Supported symbols: NIFTY and BANKNIFTY.")
+    if structure not in {"SHORT_STRADDLE","LONG_STRADDLE","SHORT_STRANGLE","LONG_STRANGLE","IRON_CONDOR"}:
+        raise HTTPException(status_code=400,detail="Unsupported strategy structure.")
+    try:
+        start=date.fromisoformat(str(body.get("from_date"))); end=date.fromisoformat(str(body.get("to_date")))
+        if start>end: raise ValueError("Start date must be on or before end date.")
+        if (end-start).days>185: raise ValueError("Maximum date range is six months.")
+        days=int(body.get("entry_days_before_expiry",1)); lots=int(body.get("lots",1))
+        distance=float(body.get("short_distance_points",300)); wing=float(body.get("wing_width_points",200))
+        slip=float(body.get("slippage_points",0)); brokerage=float(body.get("brokerage_per_order",20))
+        if not 1<=days<=10: raise ValueError("Entry days before expiry must be between 1 and 10.")
+        if not 1<=lots<=100: raise ValueError("Lots must be between 1 and 100.")
+        if distance<0 or wing<=0 or slip<0 or brokerage<0: raise ValueError("Invalid distance, wing, slippage or brokerage input.")
+    except (TypeError,ValueError) as exc:
+        raise HTTPException(status_code=400,detail=str(exc))
+    try:
+        expiries=_backtest_expiries(symbol)
+    except Exception as exc:
+        message=str(exc)
+        if "UDAPI1149" in message or "403" in message:
+            raise HTTPException(status_code=403,detail="Upstox Plus entitlement is required for expired option history.")
+        raise HTTPException(status_code=502,detail=f"Could not load expiry history: {message[:220]}")
+    chosen=[x for x in expiries if start.isoformat()<=x<=end.isoformat()]
+    if not chosen: raise HTTPException(status_code=404,detail="No expired option cycles found in selected date range.")
+    if len(chosen)>28: raise HTTPException(status_code=400,detail="Select 28 expiry cycles or fewer.")
+    trades=[]; skipped=[]
+    for expiry in chosen:
+        try:
+            exp_day=date.fromisoformat(expiry)
+            contracts=_backtest_expired_contracts(symbol,expiry)
+            lookback=(exp_day-timedelta(days=18)).isoformat()
+            underlying=_backtest_historical_candles(_BACKTEST_SYMBOLS[symbol],"day",lookback,expiry,False)
+            entry_target=exp_day-timedelta(days=days)
+            entry=next((x for x in reversed(underlying) if date.fromisoformat(x["date"])<=entry_target),None)
+            expiry_bar=next((x for x in underlying if x["date"]==expiry),None)
+            if not entry or not expiry_bar: raise ValueError("Underlying entry or expiry-day candle is missing.")
+            entry_date=entry["date"]; entry_spot=entry["close"]; exit_spot=expiry_bar["close"]
+            legs,lot_size=_backtest_build_legs(contracts,entry_spot,structure,distance,wing)
+            leg_results=[]; gross=0.0
+            for leg in legs:
+                premium=_backtest_option_close(leg,entry_date,expiry)
+                if premium is None: raise ValueError(f"Historical entry premium missing for {leg['symbol'] or leg['instrument_key']}.")
+                intrinsic=_backtest_intrinsic(leg["side"],leg["strike"],exit_spot)
+                qty=lot_size*lots; sign=1 if leg["action"]=="BUY" else -1
+                pnl=(intrinsic-premium)*qty*sign; gross+=pnl
+                leg_results.append({"action":leg["action"],"role":leg["role"],"side":leg["side"],
+                    "strike":leg["strike"],"entry_premium":round(premium,2),
+                    "expiry_intrinsic":round(intrinsic,2),"quantity":qty,"pnl":round(pnl,2),
+                    "trading_symbol":leg["symbol"]})
+            order_count=len(legs)*2
+            costs=order_count*brokerage+(len(legs)*2*slip*lot_size*lots)
+            trades.append({"expiry":expiry,"entry_date":entry_date,"entry_spot":round(entry_spot,2),
+                "expiry_spot":round(exit_spot,2),"lots":lots,"lot_size":lot_size,"legs":leg_results,
+                "gross_pnl":round(gross,2),"costs":round(costs,2),"net_pnl":round(gross-costs,2),
+                "exit_method":"Expiry intrinsic settlement"})
+        except Exception as exc:
+            skipped.append({"expiry":expiry,"reason":str(exc)[:220]})
+    trades.sort(key=lambda x:x["expiry"]); metrics=_backtest_metrics(trades)
+    monthly={}
+    for t in trades: monthly[t["expiry"][:7]]=round(monthly.get(t["expiry"][:7],0)+t["net_pnl"],2)
+    return {"symbol":symbol,"structure":structure,"from_date":start.isoformat(),"to_date":end.isoformat(),
+        "entry_days_before_expiry":days,"lots":lots,"short_distance_points":distance,"wing_width_points":wing,
+        "slippage_points_per_side":slip,"brokerage_per_order":brokerage,
+        "provider":"Upstox expired option contracts and historical candles","metrics":metrics,"trades":trades,
+        "skipped_expiries":skipped,"monthly_pnl":[{"month":k,"pnl":v} for k,v in sorted(monthly.items())],
+        "assumptions":[
+          "One completed trade per expiry cycle.",
+          "Entry date is the last available underlying trading session on or before the configured calendar-days-before-expiry target; entry premiums use each option contract daily close on that date.",
+          "Exit uses intrinsic value from the underlying expiry-day daily close. No intraday stop, target, adjustment or roll is simulated.",
+          "Brokerage is charged per leg-side order at entry and exit. Slippage points are applied per option unit on entry and exit.",
+          "STT, exchange charges, GST, stamp duty and other statutory charges are not separately calculated.",
+          "Daily OHLC data does not model bid/ask spread or exact fills. Missing historical data is skipped, never replaced with synthetic prices."
+        ],"research_only":True,"orders_placed":False}
+
