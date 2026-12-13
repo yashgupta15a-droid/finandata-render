@@ -1,29 +1,35 @@
-FINANDATA — NIFTY 10Y HISTORY CUSTOM INTRADAY MOVEMENT FILTER
+FINANDATA — CUSTOM THRESHOLD FILTERS FOR GAP, RETURN AND INTRADAY MOVEMENT
 
 Replace:
   web_ui.py
   static/index.html
   static/customer.html
 
-The Opening gap and Daily return filters retain:
-  All / Gap up / Gap down / Near flat (±0.10%)
-  All / Positive / Negative / Near flat (±0.10%)
+All three metrics now support independent custom comparisons:
+- Opening gap %
+- Daily return %
+- Intraday movement %
 
-Intraday movement now supports a configurable comparison:
-  Any movement
-  Greater than (>) a custom percentage
-  Greater than or equal (≥) a custom percentage
-  Less than (<) a custom percentage
-  Less than or equal (≤) a custom percentage
-  Between two custom percentages
+Each supports:
+  Any
+  Greater than (>)
+  Greater than or equal (>=)
+  Less than (<)
+  Less than or equal (<=)
+  Between two thresholds (inclusive)
 
 Examples:
-  Greater than 2.00% -> only sessions with intraday movement > 2%
-  Less than 2.00% -> only sessions with intraday movement < 2%
-  Between 1.00% and 2.50% -> sessions within that range, inclusive
+  Opening gap > 0.50%
+  Opening gap < -0.50%
+  Daily return > 1.00%
+  Daily return < -1.00%
+  Daily return between -0.50% and +0.50%
+  Intraday movement > 2.00%
+  Intraday movement between 1.00% and 2.50%
 
-The custom threshold inputs accept 0.05% increments. Filters are applied in
-both Admin Terminal and Customer Workspace. CSV download exports matching rows.
+The existing categories remain available:
+- Opening gap: All sessions / Gap up / Gap down / Near flat (±0.10%)
+- Daily return: All returns / Positive / Negative / Near flat (±0.10%)
 
-Deploy all three files together, commit and redeploy Render. Hard-refresh after
-deployment (Cmd+Shift+R on Mac / Ctrl+Shift+R on Windows).
+Category and numeric conditions are combined (AND). If you select a category,
+choose thresholds that fit that category. Reset restores all conditions to Any.
