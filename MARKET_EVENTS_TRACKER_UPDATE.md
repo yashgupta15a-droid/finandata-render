@@ -1,21 +1,26 @@
-# Finandata Market Events Tracker — free official-source version
+# Finandata Market Events Tracker — free official-source parser fix
 
-## Included
-- Admin Terminal Market Events page, impact levels and filters.
-- Official-source adapters for BLS iCalendar, Federal Reserve FOMC calendar and RBI MPC schedule.
-- No Trading Economics API, API key, subscription or paid calendar provider.
-- SQLite persistence with idempotent event keys and migration for `time_known`.
-- Refresh on demand and every six hours in the background.
-- Dates without a published time are explicitly displayed as **Time TBA**.
-- Source health and source URLs are returned by the API.
+## Fixes in this update
+- Corrected Federal Reserve calendar parsing where month names and meeting-day ranges appear in separate page elements.
+- Added parsing of near-term FOMC minutes dates from the Fed's Upcoming Dates section.
+- Improved BLS iCalendar parsing for CRLF line endings, folded lines and DTSTART parameters.
+- Added RBI MPC minutes publication dates using RBI's stated publication rule (14th day after policy day, at 5 PM IST), alongside future MPC decision dates.
+- Source health now distinguishes a reachable source from successful event extraction and reports extracted event counts.
+- The empty-calendar message points users to source extraction counts rather than implying that source reachability means events were found.
+
+## Included official sources
+- BLS (US): official iCalendar release schedule.
+- Federal Reserve: official FOMC calendar and upcoming dates.
+- RBI: official MPC meeting schedule and minutes publication rule.
 
 ## Deploy
-1. Replace the repository with this package or merge the changed files: `web_ui.py`, `static/index.html`, `.env.example`, `README.md`.
-2. Remove `TRADING_ECONOMICS_API_KEY` from Render if you previously added it; it is no longer read.
-3. Deploy and sign in to the Admin Terminal → Market Events → Refresh calendar.
-4. Check source status and event count. A source may temporarily fail or change its page format; other sources continue to load.
+1. Replace the repository with this package or merge `web_ui.py`, `static/index.html` and this documentation.
+2. No paid API key or Trading Economics account is required.
+3. Deploy to Render, sign in, open Market Events and click **Refresh calendar**.
+4. Confirm the source diagnostics show both source reachability and extracted event counts.
 
-## Limitations
-This is a conservative first-party source set, not a complete global calendar. It currently covers US BLS scheduled releases, FOMC meeting dates and RBI MPC schedule. NSE company event calendar and MoSPI advance release calendar are not yet automated in this version. Forecast, previous and actual values are not invented. Impact labels are estimates and non-directional.
-
-The event tracker is read-only and does not change broker connections, order placement, copy trading, strategy execution or risk gates.
+## Important limitations
+- Official sources do not generally provide consensus forecasts. Forecast, previous and actual values remain blank unless an official/free source provides them.
+- RBI minutes dates are calculated from the RBI publication rule; the UI should identify them as rule-derived rather than a separately announced calendar event.
+- Source coverage is not exhaustive. Event impact is a Finandata heuristic, not a directional forecast.
+- The tracker remains read-only and does not change broker connections, order placement, copy trading, strategy execution or risk gates.

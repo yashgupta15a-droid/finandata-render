@@ -3782,19 +3782,23 @@ def _fetch_text(url, accept="text/plain, text/html, text/calendar, */*"):
 
 
 def _parse_bls_ics(text):
-    """Parse BLS's official iCalendar feed; convert US Eastern releases to IST."""
+    """Parse the official BLS iCalendar feed, including folded lines and TZID parameters."""
     rows = []
     eastern = ZoneInfo("America/New_York")
-    for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", text, flags=re.S | re.I):
+    # RFC 5545 line folding: continuation lines begin with one space or tab.
+    unfolded = re.sub(r"\n[ \t]", "", str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
+    for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, flags=re.S | re.I):
         sm = re.search(r"^SUMMARY(?:;[^:]*)?:(.*)$", block, flags=re.M | re.I)
-        dm = re.search(r"^DTSTART(?:;TZID=([^:;]+))?(?:;[^:]*)?:(\d{8}(?:T\d{6}Z?)?)$", block, flags=re.M | re.I)
+        dm = re.search(r"^DTSTART([^:]*)\s*:(\d{8}(?:T\d{6}Z?)?)$", block, flags=re.M | re.I)
         if not sm or not dm:
             continue
         title = sm.group(1).strip().replace(r"\,", ",").replace(r"\;", ";").replace(r"\n", " ")
-        raw, tzid = dm.group(2), dm.group(1)
+        params, raw = dm.group(1), dm.group(2)
+        tz_match = re.search(r"TZID=([^;]+)", params, flags=re.I)
+        tzid = tz_match.group(1).strip('"') if tz_match else None
         try:
             if len(raw) == 8:
-                dt = datetime.strptime(raw, "%Y%m%d").replace(tzinfo=eastern)
+                dt = datetime.strptime(raw, "%Y%m%d").replace(tzinfo=IST)
                 known = False
             elif raw.endswith("Z"):
                 dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=ZoneInfo("UTC"))
@@ -3802,7 +3806,7 @@ def _parse_bls_ics(text):
             else:
                 dt = datetime.strptime(raw, "%Y%m%dT%H%M%S").replace(tzinfo=ZoneInfo(tzid) if tzid else eastern)
                 known = True
-            if dt.date() >= datetime.now(IST).date() - timedelta(days=1):
+            if dt.astimezone(IST).date() >= datetime.now(IST).date() - timedelta(days=1):
                 rows.append(_event_record(title, dt, "United States", "Economic data", "BLS (US)", _EVENT_SOURCES["BLS (US)"], known))
         except Exception:
             continue
@@ -3810,39 +3814,56 @@ def _parse_bls_ics(text):
 
 
 def _parse_rbi_mpc(html):
-    """Read meeting date ranges from RBI's published MPC schedule page."""
+    """Read RBI MPC schedule and the minutes release date from RBI's official page."""
     from bs4 import BeautifulSoup
     text = " ".join(BeautifulSoup(html, "html.parser").get_text(" ").split())
     rows = []
-    pattern = re.compile(r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s*(?:,\s*(\d{1,2}))?\s*(?:and\s*(\d{1,2}))?\s*,?\s*(20\d{2})", re.I)
+    pattern = re.compile(
+        r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+"
+        r"(\d{1,2})(?:\s*,\s*(\d{1,2}))?(?:\s+and\s+(\d{1,2}))?\s*,?\s*(20\d{2})\b", re.I)
+    seen = set()
     for m in pattern.finditer(text):
         month, d1, d2, d3, year = m.groups()
-        around = text[max(0, m.start()-90):m.end()+90].lower()
+        around = text[max(0, m.start()-180):m.end()+180].lower()
         if "meeting" not in around and "monetary policy" not in around:
             continue
-        day = int(d3 or d2 or d1)
+        last_day = int(d3 or d2 or d1)
         try:
-            dt = datetime(int(year), datetime.strptime(month, "%B").month, day, 0, 0, tzinfo=IST)
-            if dt.date() >= datetime.now(IST).date():
-                rows.append(_event_record("RBI Monetary Policy Committee decision window (final scheduled day)", dt,
+            month_num = datetime.strptime(month, "%B").month
+            final_day = datetime(int(year), month_num, last_day).date()
+            if final_day in seen:
+                continue
+            seen.add(final_day)
+            if final_day >= datetime.now(IST).date():
+                dt = datetime.combine(final_day, datetime.min.time()).replace(tzinfo=IST)
+                rows.append(_event_record("RBI Monetary Policy Committee decision (scheduled final day)", dt,
                     "India", "Central bank policy", "RBI", _EVENT_SOURCES["RBI"], False,
-                    f"MPC meeting dates: {d1}" + (f"-{d3 or d2}" if (d3 or d2) else "") + f" {month} {year}"))
+                    f"MPC meeting: {d1}" + (f"-{d3 or d2}" if (d3 or d2) else "") + f" {month} {year}"))
+            # RBI states minutes are published at 5 PM on the 14th day after policy day.
+            minutes_day = final_day + timedelta(days=14)
+            if minutes_day >= datetime.now(IST).date():
+                minutes_dt = datetime.combine(minutes_day, datetime.min.time()).replace(tzinfo=IST) + timedelta(hours=17)
+                rows.append(_event_record("RBI MPC meeting minutes publication", minutes_dt,
+                    "India", "Central bank policy", "RBI", _EVENT_SOURCES["RBI"], True,
+                    f"Calculated as 14 days after policy day {final_day.isoformat()}, per RBI publication rule"))
         except ValueError:
             continue
-    # Deduplicate repeated references to the same schedule in the page.
-    return list({x["event_time"]: x for x in rows}.values())
+    return rows
 
 
 def _parse_fed_calendar(html):
-    """Read FOMC date ranges from the Federal Reserve's official calendar."""
+    """Parse FOMC meeting dates and upcoming minutes from the Fed's official calendar."""
     from bs4 import BeautifulSoup
     text = " ".join(BeautifulSoup(html, "html.parser").get_text(" ").split())
     rows = []
-    # The page groups each meeting under a year heading, then month/day ranges.
-    for ym in re.finditer(r"(202[6-9])\s+FOMC Meetings", text, re.I):
+    month_names = "January|February|March|April|May|June|July|August|September|October|November|December"
+    # Standard calendar layout places the month label immediately before its day range.
+    year_sections = list(re.finditer(r"\b(202[6-9])\s+FOMC Meetings\b", text, re.I))
+    for idx, ym in enumerate(year_sections):
         year = int(ym.group(1))
-        segment = text[ym.end(): min(len(text), ym.end()+2600)]
-        for mm in re.finditer(r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s*[-–]\s*(\d{1,2})", segment, re.I):
+        section_end = year_sections[idx + 1].start() if idx + 1 < len(year_sections) else min(len(text), ym.end() + 6000)
+        segment = text[ym.end():section_end]
+        for mm in re.finditer(rf"\b({month_names})\s+(\d{{1,2}})\s*[-–]\s*(\d{{1,2}})\b", segment, re.I):
             month, first, last = mm.groups()
             try:
                 dt = datetime(year, datetime.strptime(month, "%B").month, int(last), 0, 0, tzinfo=IST)
@@ -3852,8 +3873,35 @@ def _parse_fed_calendar(html):
                         f"FOMC meeting: {month} {first}-{last}, {year}; decision time not specified here"))
             except ValueError:
                 continue
-    return list({x["event_time"]: x for x in rows}.values())
-
+    # The Fed page also lists near-term releases (e.g. minutes) outside the year tables.
+    today = datetime.now(IST).date()
+    upcoming = re.search(r"Upcoming Dates(.*?)(?:Recent Documents|Federal Open Market Committee|$)", text, re.I)
+    if upcoming:
+        section = upcoming.group(1)
+        short_months = "January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
+        for mm in re.finditer(rf"\b({short_months})\.?\s+(\d{{1,2}})(?:\s*[-–]\s*\d{{1,2}})?\s+(.{{0,90}}?)(?=\b(?:{short_months})\.?\s+\d{{1,2}}|$)", section, re.I):
+            month, day, desc = mm.groups()
+            # The Fed's upcoming-dates widget commonly omits the year; infer the next occurrence only.
+            year = today.year
+            try:
+                month_num = datetime.strptime(month[:3].title(), "%b").month
+                event_day = datetime(year, month_num, int(day)).date()
+                if event_day < today:
+                    event_day = datetime(year + 1, event_day.month, event_day.day).date()
+                if event_day < today or event_day > today + timedelta(days=180):
+                    continue
+                if "minute" not in desc.lower():
+                    continue
+                dt = datetime.combine(event_day, datetime.min.time()).replace(tzinfo=IST)
+                rows.append(_event_record("Federal Reserve FOMC minutes publication", dt,
+                    "United States", "Central bank policy", "Federal Reserve", _EVENT_SOURCES["Federal Reserve"], False,
+                    "Publication date listed in the Fed's upcoming dates"))
+            except ValueError:
+                continue
+    unique = {}
+    for row in rows:
+        unique[(row["event_time"], row["title"])] = row
+    return list(unique.values())
 
 def _refresh_market_events(days_ahead=90):
     today = datetime.now(IST).date()
@@ -3869,7 +3917,7 @@ def _refresh_market_events(days_ahead=90):
             rows = fetcher()
             rows = [r for r in rows if today <= datetime.fromisoformat(r["event_time"]).date() <= end]
             all_rows.extend(rows)
-            sources.append({"source": name, "status": "OK", "events": len(rows), "url": _EVENT_SOURCES[name]})
+            sources.append({"source": name, "status": "OK", "events": len(rows), "message": ("Events extracted" if rows else "Source responded, but no upcoming events were extracted; check parser/source page."), "url": _EVENT_SOURCES[name]})
         except Exception as exc:
             sources.append({"source": name, "status": "ERROR", "events": 0, "url": _EVENT_SOURCES[name], "error": str(exc)[:180]})
     updated = datetime.now(IST).isoformat(timespec="seconds")
