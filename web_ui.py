@@ -2844,32 +2844,122 @@ def _payoff_value_at(curve, underlying):
     return round(pts[-1][1], 2) if x == pts[-1][0] else None
 
 
-def _positions_payoff_spot(underlying, expiry):
-    """Read current underlying spot from the matching option chain."""
+def _positions_payoff_market_snapshot(underlying, expiry):
+    """Fetch spot and per-contract implied volatility from the matching Upstox chain."""
     try:
         _symbol, _key, _contracts, rows = option_desk._chain(underlying, expiry)
-        values = [float(row.get("underlying_spot_price")) for row in rows
-                  if row.get("underlying_spot_price") not in (None, "", 0, "0")]
-        return values[0] if values else None
-    except Exception:
-        return None
+        spots = [float(row.get("underlying_spot_price")) for row in rows
+                 if row.get("underlying_spot_price") not in (None, "", 0, "0")]
+        ivs = {}
+        for row in rows:
+            try:
+                strike = round(float(row.get("strike_price") or 0), 4)
+            except (TypeError, ValueError):
+                continue
+            if strike <= 0:
+                continue
+            for side in ("CE", "PE"):
+                try:
+                    opt = option_desk._opt(row, side) or {}
+                    raw_iv = opt.get("iv", opt.get("implied_volatility"))
+                    iv = float(raw_iv) if raw_iv not in (None, "") else 0.0
+                    if iv > 3:
+                        iv /= 100.0
+                    if 0.01 < iv <= 5:
+                        ivs[(strike, side)] = iv
+                except (TypeError, ValueError, AttributeError):
+                    continue
+        return {"spot": spots[0] if spots else None, "ivs": ivs,
+                "source": "Upstox option chain", "error": None}
+    except Exception as exc:
+        return {"spot": None, "ivs": {}, "source": "Unavailable",
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=121):
+    """Daily Black-Scholes MTM curves using per-leg option-chain IV snapshots."""
+    if not spot or float(spot) <= 0:
+        return [], "Daily MTM unavailable: current underlying spot could not be retrieved."
+    try:
+        expiry_date = date.fromisoformat(str(expiry)[:10])
+    except (TypeError, ValueError):
+        return [], "Daily MTM unavailable: expiry date could not be parsed."
+    today = datetime.now(IST).date()
+    if expiry_date < today:
+        return [], "Daily MTM unavailable: the selected expiry has passed."
+    days_left = (expiry_date - today).days
+    if days_left > 120:
+        return [], "Daily MTM unavailable: selected expiry is more than 120 calendar days away."
+    try:
+        shift = float(iv_shift or 0.0) / 100.0
+    except (TypeError, ValueError):
+        return [], "Daily MTM unavailable: IV change must be numeric."
+    model_legs = []
+    missing = []
+    for leg in legs:
+        try:
+            iv = float(leg.get("iv") or 0.0) + shift
+        except (TypeError, ValueError):
+            iv = 0.0
+        if not math.isfinite(iv) or iv <= 0.01 or iv > 5.0:
+            missing.append(f"{leg.get('symbol') or leg.get('strike')} {leg.get('type')}")
+            continue
+        model_legs.append((leg, iv))
+    if missing:
+        return [], "Daily MTM unavailable: valid option-chain IV is missing for " + ", ".join(missing[:8]) + (" and more legs." if len(missing) > 8 else ".")
+    strikes = [float(x.get("strike") or 0) for x in legs if float(x.get("strike") or 0) > 0]
+    center = float(spot)
+    span = max(center * 0.06, (max(strikes) - min(strikes)) * 1.5 if strikes else 0, 100.0)
+    lo, hi = max(0.0, center - span), center + span
+    rate = float(os.getenv("STRATEGY_RISK_FREE_RATE", "0.06"))
+    scenarios = []
+    for elapsed in range(days_left + 1):
+        scenario_date = today + timedelta(days=elapsed)
+        remaining = max((expiry_date - scenario_date).days, 0)
+        years = remaining / 365.0
+        curve = []
+        for i in range(points):
+            underlying = lo + (hi - lo) * i / (points - 1)
+            pnl = 0.0
+            for leg, iv in model_legs:
+                theoretical = _bs_option_value(underlying, float(leg["strike"]), years, iv,
+                                              str(leg.get("type") or "").upper(), rate)
+                entry = float(leg.get("price", leg.get("average_price", 0)) or 0)
+                qty = abs(float(leg.get("quantity") or 0))
+                pnl += ((entry - theoretical) if str(leg.get("action") or "SELL").upper() == "SELL"
+                        else (theoretical - entry)) * qty
+            curve.append({"underlying": round(underlying, 2), "pnl": round(pnl, 2)})
+        scenarios.append({"date": scenario_date.isoformat(), "days_elapsed": elapsed,
+                          "days_remaining": remaining,
+                          "label": f"{scenario_date.strftime('%d %b %Y')} · {remaining} calendar DTE",
+                          "payoff": curve, "breakevens": _payoff_breakevens(curve),
+                          "pnl_at_spot": _payoff_value_at(curve, spot)})
+    return scenarios, ("Indicative daily Black–Scholes MTM. Upstox option-chain IV is held constant for each leg, "
+                       "with the selected IV shift applied. Risk-free rate uses STRATEGY_RISK_FREE_RATE (default 6%); "
+                       "zero dividend yield. Calendar dates include weekends; charges, slippage and IV/skew changes are excluded. "
+                       "This is a model estimate, not a live MTM forecast.")
 
 @app.get("/api/positions/payoff")
-def positions_payoff(_: str = Depends(_auth)):
-    """Expiry payoff selector: portfolio, account/expiry, and individual option legs."""
+def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
+    """Expiry payoff plus daily indicative MTM scenarios for open option legs."""
+    if not math.isfinite(float(iv_shift)) or abs(float(iv_shift)) > 100:
+        raise HTTPException(status_code=400, detail="IV change must be between -100 and +100 percentage points.")
     snap = copy_trading.positions_snapshot("ALL")
     grouped = {}
     account_groups = {}
     series = []
     unmatched = []
     individual_index = 0
-    spot_cache = {}
+    market_cache = {}
+
+    def market_snapshot(underlying, expiry):
+        key = (underlying, expiry)
+        if key not in market_cache:
+            market_cache[key] = _positions_payoff_market_snapshot(underlying, expiry)
+        return market_cache[key]
 
     def current_spot(underlying, expiry):
-        key = (underlying, expiry)
-        if key not in spot_cache:
-            spot_cache[key] = _positions_payoff_spot(underlying, expiry)
-        return spot_cache[key]
+        return market_snapshot(underlying, expiry).get("spot")
 
     for account in snap.get("accounts", []):
         account_key = account.get("key") or "UNKNOWN"
@@ -2904,6 +2994,8 @@ def positions_payoff(_: str = Depends(_auth)):
                 "account": account_label,
                 "symbol": str(symbol),
                 "position_greeks": pos_greeks,
+                "iv": market_snapshot(parsed["underlying"], parsed["expiry"])["ivs"].get(
+                    (round(float(parsed["strike"]), 4), parsed["type"])),
             }
             key = (parsed["underlying"], parsed["expiry"])
             group = grouped.setdefault(key, {
@@ -2936,6 +3028,8 @@ def positions_payoff(_: str = Depends(_auth)):
                 "max_profit_in_sample": round(max(x["pnl"] for x in individual_curve), 2),
                 "max_loss_in_sample": round(min(x["pnl"] for x in individual_curve), 2),
                 "greeks": pos_greeks,
+                "daily_scenarios": [], "daily_model_note": "",
+                "iv_shift": float(iv_shift),
                 "note": "Single-position expiry payoff estimate using current net quantity and average price. Excludes charges, slippage and exercise costs.",
             })
 
@@ -2955,6 +3049,7 @@ def positions_payoff(_: str = Depends(_auth)):
             "legs": group["legs"], "payoff": curve, "breakevens": breakevens,
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
+            "daily_scenarios": [], "daily_model_note": "", "iv_shift": float(iv_shift),
             "note": "Expiry payoff estimate from current net quantities and average prices; charges, slippage, exercise costs and non-option positions are excluded.",
         }
         results.append(result)
@@ -2984,9 +3079,14 @@ def positions_payoff(_: str = Depends(_auth)):
             "spot": account_spot, "pnl_at_spot": _payoff_value_at(curve, account_spot),
             "max_profit_in_sample": round(max(x["pnl"] for x in curve), 2),
             "max_loss_in_sample": round(min(x["pnl"] for x in curve), 2),
-            "greeks": None,
+            "greeks": None, "daily_scenarios": [], "daily_model_note": "",
+            "iv_shift": float(iv_shift),
             "note": "Account-specific expiry payoff estimate; excludes charges, slippage and exercise costs.",
         })
+
+    for item in series:
+        item["daily_scenarios"], item["daily_model_note"] = _positions_daily_time_scenarios(
+            item.get("legs") or [], item.get("spot"), item.get("expiry"), iv_shift=float(iv_shift), points=121)
 
     return {
         "groups": results, "series": series, "unmatched": unmatched,
@@ -3088,6 +3188,33 @@ def position_trade_preview(body: dict):
             f"Preview expires: {expires.strftime('%H:%M:%S')} IST\nNo order has been placed. Explicit confirmation and all live broker/risk gates still apply.")}
 
 
+@app.post("/api/positions/manual-realised", dependencies=[Depends(_auth), Depends(_write_guard)])
+def save_manual_zerodha_realised(body: dict):
+    """Save or replace today's manually reconciled Zerodha realised P&L."""
+    try:
+        amount = float(body.get("amount"))
+        if not math.isfinite(amount) or abs(amount) > 1_000_000_000_000:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="Enter a valid finite realised P&L amount.")
+    note = str(body.get("note") or "").strip()[:240]
+    trade_day = datetime.now(IST).date().isoformat()
+    updated_at = datetime.now(IST).isoformat()
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS manual_daily_realised_pnl(
+            trade_date TEXT NOT NULL, account_key TEXT NOT NULL, amount REAL NOT NULL,
+            note TEXT, updated_at TEXT NOT NULL,
+            PRIMARY KEY(trade_date, account_key))""")
+        c.execute("""INSERT INTO manual_daily_realised_pnl(trade_date,account_key,amount,note,updated_at)
+            VALUES(?, 'ZERODHA', ?, ?, ?)
+            ON CONFLICT(trade_date,account_key) DO UPDATE SET
+            amount=excluded.amount,note=excluded.note,updated_at=excluded.updated_at""",
+            (trade_day, amount, note, updated_at))
+    return {"ok": True, "trade_date": trade_day, "account_key": "ZERODHA",
+            "amount": amount, "note": note, "updated_at": updated_at,
+            "message": "Today's manual Zerodha realised P&L was saved (replaces any earlier entry)."}
+
+
 @app.get("/api/positions")
 def positions(_: str = Depends(_auth)):
     snap = copy_trading.positions_snapshot("ALL")
@@ -3144,6 +3271,8 @@ def positions(_: str = Depends(_auth)):
         day_rows = [dict(r) for r in c.execute(
             "SELECT account_id,account_name,broker,segment,gross_pnl,charges,net_pnl,coverage_status,coverage_note,updated_at "
             "FROM daily_pnl WHERE trade_date=? ORDER BY account_name,segment", (trade_day,)).fetchall()] if _table_exists(c, "daily_pnl") else []
+        manual_row = c.execute("SELECT amount,note,updated_at FROM manual_daily_realised_pnl WHERE trade_date=? AND account_key='ZERODHA'", (trade_day,)).fetchone() if _table_exists(c, "manual_daily_realised_pnl") else None
+    manual_zerodha = dict(manual_row) if manual_row else None
     day_known = 0.0
     day_value_count = 0
     day_incomplete = not bool(day_rows)
@@ -3160,6 +3289,21 @@ def positions(_: str = Depends(_auth)):
             day_gross_only = True
         if row.get("net_pnl") is None or str(row.get("coverage_status") or "").upper() not in ("COMPLETE", "OK", "SUCCESS"):
             day_incomplete = True
+    if manual_zerodha:
+        manual_amount = float(manual_zerodha["amount"])
+        day_known += manual_amount
+        day_value_count += 1
+        day_incomplete = day_incomplete or not bool(day_rows)
+        # Add the manually reconciled Zerodha value once to the lifetime known total.
+        if realised.get("known_net") is not None:
+            realised["known_net"] = float(realised["known_net"]) + manual_amount
+            realised["combined_net"] = realised["known_net"]
+            realised["current_net"] = float(realised.get("current_net") or 0.0) + manual_amount
+        else:
+            realised["known_net"] = manual_amount
+            realised["combined_net"] = manual_amount
+            realised["current_net"] = manual_amount
+        realised["note"] = str(realised.get("note") or "") + " Today's manually reconciled Zerodha P&L is included once."
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
@@ -3174,6 +3318,7 @@ def positions(_: str = Depends(_auth)):
             "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
                           "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,
+            "manual_zerodha_realised": manual_zerodha,
             "combined_greeks": combined.get("greeks"), "greeks_complete": combined.get("greeks_complete", False),
             "combined_greeks_missing": combined.get("missing_greeks", []),
             "greeks_unavailable_accounts": combined.get("unavailable_accounts", [])}
