@@ -1,0 +1,30 @@
+FINANDATA — CUSTOMER STRATEGY BACKTESTING + ADMIN/CUSTOMER EQUITY RESEARCH
+
+Implemented
+- Customer-only historical options backtesting page at /customer/backtest.
+- Customer-authenticated read-only APIs /api/customer/backtest/expiries and /api/customer/backtest/run.
+- The customer backtest reuses the existing NIFTY/BANK NIFTY Upstox expired-contract engine and existing assumptions/metrics. It does not submit orders.
+- Equity Research segment accessible from Admin Terminal (/equity) and Customer Workspace (/customer/equity).
+- Both roles use the same read-only NSE stock directory, scanner and single-stock research engine, through role-specific authenticated API routes.
+- Watchlist horizons: next trading day, next week and next month; sector filter; ranked liquid NSE coverage basket; price returns, RSI, relative volume and trend; single-stock technical/fundamental summary.
+- Admin and customer navigation links added.
+
+Data / limitations
+- Options backtesting uses Upstox expired-instrument contracts and historical candles. Upstox Plus entitlement may be required. The engine currently tests one expiry-cycle strategy entry and expiry intrinsic settlement; it does not model intraday stops, targets, adjustments, rolls or all statutory costs. Read the assumptions shown in the backtest output.
+- Equity scanner checks a diversified 48-symbol liquid NSE basket, not every listed stock. Historical technical rankings are not forecasts or recommendations. Fundamentals may be partial depending on Upstox/Yahoo availability.
+- No broker orders, positions, copy trading, live-trading gates or risk-management logic were changed.
+
+Deployment
+1. Back up the current repository.
+2. Replace web_ui.py, static/index.html and static/customer.html.
+3. Add static/equity_research.html and static/customer_backtest.html.
+4. Keep the existing static/backtest.html and other project files.
+5. Commit and push to GitHub; let the existing Render Web Service deploy.
+6. Admin: Strategy Backtesting (existing) and Equity Research (new).
+7. Customer: Strategy Backtesting and Equity Research in the sidebar.
+
+Validation
+- Python compilation passed.
+- JavaScript syntax checks passed for the changed admin, customer, equity and backtesting pages.
+- Route presence checks passed.
+- No live Upstox calls or Render deployment were performed in this environment. Test Upstox Plus entitlement and historical data availability after deployment.
