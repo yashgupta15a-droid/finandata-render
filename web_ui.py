@@ -3435,8 +3435,32 @@ def positions(_: str = Depends(_auth)):
             realised["combined_net"] = manual_amount
             realised["current_net"] = manual_amount
         realised["note"] = str(realised.get("note") or "") + " Today's manually reconciled Zerodha P&L is included once."
+
+    # If the daily capture table has no rows, use today's broker closed-position
+    # detail as a fallback. Do not add it when daily_pnl already supplied values,
+    # because that would double-count the same realised trades.
+    closed_fallback_count = 0
+    if day_value_count == 0:
+        for account_entry in closed_positions_by_account:
+            if account_entry.get("status") != "OK":
+                continue
+            for closed_row in account_entry.get("rows", []):
+                value = closed_row.get("realised_pnl")
+                if value is not None:
+                    day_known += float(value)
+                    day_value_count += 1
+                    closed_fallback_count += 1
+        if closed_fallback_count:
+            day_incomplete = len([a for a in closed_positions_by_account if a.get("status") == "OK"]) < len(closed_positions_by_account)
+
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
-    total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
+    today_realised_value = day_known if day_value_count else None
+    today_total_value = (float(today_realised_value) + float(open_value)) if today_realised_value is not None and open_value is not None else None
+    today_total_complete = bool(today_total_value is not None and not day_incomplete and all_accounts_ok and len(accounts) == 4)
+    today_total_note = ("Today's realised P&L + current open-position unrealised P&L. "
+                        + ("Realised value uses closed-position detail fallback. " if closed_fallback_count else "")
+                        + ("Partial coverage: check account status and daily capture. " if not today_total_complete else "Coverage complete based on returned broker data. ")
+                        + "Broker-reported values may exclude charges where the source does not provide reconciled net P&L.")
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
             "closed_positions_by_account": closed_positions_by_account,
             "combined_open_pnl": open_value,
@@ -3444,9 +3468,11 @@ def positions(_: str = Depends(_auth)):
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
                                "known_value": day_known if day_value_count else None,
                                "complete": bool(day_rows) and not day_incomplete, "gross_only": day_gross_only, "rows": day_rows,
+                               "closed_positions_fallback_rows": closed_fallback_count,
                                "note": ("Today's realised P&L includes broker-reported closed-position values. "
                                         + ("Some account values are before charges; see coverage details. " if day_gross_only else "")
                                         + "A partial figure is shown when a broker cannot provide fully reconciled net P&L." )},
+            "today_total_pnl": {"value": today_total_value, "complete": today_total_complete, "note": today_total_note},
             "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
                           "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,

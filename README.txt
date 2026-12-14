@@ -24,3 +24,9 @@ Validation
 - Python syntax compilation passed for web_ui.py and copy_trading.py.
 - Frontend JavaScript syntax should be checked in deployment CI; this package has not been tested against live Upstox/Kite API responses or the live Render service.
 - Broker permissions, credentials, and endpoint availability determine whether each account returns rows.
+
+Additional correction — Today's Total P&L
+- Adds the today_total_pnl object expected by the current frontend card. Previously the frontend looked for this key, but the backend only returned lifetime total_pnl, so the card always displayed Unavailable.
+- Calculates today's total as today's realised P&L + current open-position unrealised P&L, only when both components are available.
+- If the daily_pnl capture has no realised rows, uses the closed-position detail rows as a fallback; it does not add this fallback on top of daily_pnl rows, avoiding double counting.
+- Reports completeness separately; partial broker coverage is not labelled complete.
