@@ -3454,6 +3454,12 @@ def positions(_: str = Depends(_auth)):
             day_incomplete = len([a for a in closed_positions_by_account if a.get("status") == "OK"]) < len(closed_positions_by_account)
 
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
+    # Lifetime total = reconciled historical/current realised P&L + current open P&L.
+    # Keep it unavailable if either component is unavailable; do not treat missing
+    # realised history as zero.
+    realised_known_value = realised.get("known_net")
+    total_value = (float(realised_known_value) + float(open_value)) if realised_known_value is not None and open_value is not None else None
+    total_complete = bool(total_value is not None and realised.get("complete", False) and all_accounts_ok and len(accounts) == 4)
     today_realised_value = day_known if day_value_count else None
     today_total_value = (float(today_realised_value) + float(open_value)) if today_realised_value is not None and open_value is not None else None
     today_total_complete = bool(today_total_value is not None and not day_incomplete and all_accounts_ok and len(accounts) == 4)
@@ -3473,7 +3479,7 @@ def positions(_: str = Depends(_auth)):
                                         + ("Some account values are before charges; see coverage details. " if day_gross_only else "")
                                         + "A partial figure is shown when a broker cannot provide fully reconciled net P&L." )},
             "today_total_pnl": {"value": today_total_value, "complete": today_total_complete, "note": today_total_note},
-            "total_pnl": {"value": total_value, "complete": total_value is not None and realised.get("complete", False),
+            "total_pnl": {"value": total_value, "complete": total_complete,
                           "note": "Known realised P&L (historical imports plus non-overlapping daily captures) + current open-position P&L. Excludes charges not captured in source data."},
             "realised": realised,
             "manual_zerodha_realised": manual_zerodha,
