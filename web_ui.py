@@ -3264,6 +3264,137 @@ def positions(_: str = Depends(_auth)):
                          "open_pnl": account_pnl if pnl_complete else None,
                          "pnl_complete": pnl_complete,
                          "greeks": snap.get("analyses", {}).get(acc.get("key"), {}).get("greeks")})
+
+    # Closed / realised positions: fetch each account's day-position data
+    # independently. This is read-only and does not interact with order routes.
+    def _cp_num(value, default=0.0):
+        try:
+            return float(value) if value is not None and str(value).strip() != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    def _cp_normalize(items, source):
+        output = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            net_qty = _cp_num(item.get("quantity", item.get("net_quantity")))
+            buy_qty = _cp_num(item.get("buy_quantity"))
+            sell_qty = _cp_num(item.get("sell_quantity"))
+            realised = _cp_num(item.get("realised", item.get("realized_pnl", item.get("realised_pnl"))))
+            total_pnl = _cp_num(item.get("pnl"))
+            closed_evidence = ((buy_qty > 0 and sell_qty > 0)
+                               or (net_qty == 0 and (buy_qty + sell_qty > 0 or total_pnl != 0)))
+            if not closed_evidence and realised == 0:
+                continue
+            booked = realised if realised != 0 else (total_pnl if net_qty == 0 else 0.0)
+            output.append({
+                "symbol": item.get("trading_symbol") or item.get("tradingsymbol") or item.get("symbol") or "—",
+                "exchange": item.get("exchange") or "—", "product": item.get("product") or "—",
+                "buy_quantity": buy_qty if item.get("buy_quantity") is not None else None,
+                "sell_quantity": sell_qty if item.get("sell_quantity") is not None else None,
+                "buy_price": item.get("buy_price", item.get("average_buy_price")),
+                "sell_price": item.get("sell_price", item.get("average_sell_price")),
+                "net_quantity": net_qty, "realised_pnl": booked,
+                "fully_closed": abs(net_qty) < 1e-9, "source": source,
+            })
+        return output
+
+    def _cp_kite_tradebook_rows(trades):
+        grouped = {}
+        for trade in trades if isinstance(trades, list) else []:
+            if not isinstance(trade, dict):
+                continue
+            symbol = trade.get("tradingsymbol") or trade.get("symbol")
+            exchange = trade.get("exchange") or "—"
+            product = trade.get("product") or "—"
+            side = str(trade.get("transaction_type") or trade.get("side") or "").upper()
+            qty = abs(_cp_num(trade.get("quantity")))
+            price = _cp_num(trade.get("average_price", trade.get("price")))
+            if not symbol or side not in ("BUY", "SELL") or qty <= 0 or price <= 0:
+                continue
+            grouped.setdefault((str(exchange), str(symbol), str(product)), []).append(
+                {"side": side, "qty": qty, "price": price,
+                 "ts": str(trade.get("exchange_timestamp") or trade.get("fill_timestamp") or trade.get("order_timestamp") or "")})
+        result = []
+        for (exchange, symbol, product), trades_for_symbol in grouped.items():
+            trades_for_symbol.sort(key=lambda x: x["ts"])
+            queue = []
+            buy_qty = sell_qty = buy_value = sell_value = closed_qty = realised = 0.0
+            for trade in trades_for_symbol:
+                qty, price, side = trade["qty"], trade["price"], trade["side"]
+                if side == "BUY":
+                    buy_qty += qty; buy_value += qty * price; signed = qty
+                else:
+                    sell_qty += qty; sell_value += qty * price; signed = -qty
+                remaining = abs(signed)
+                while remaining > 1e-9 and queue and queue[0][0] * signed < 0:
+                    lot_qty, lot_price = queue[0]
+                    matched = min(abs(lot_qty), remaining)
+                    realised += ((price - lot_price) if lot_qty > 0 else (lot_price - price)) * matched
+                    closed_qty += matched
+                    lot_qty -= matched if lot_qty > 0 else -matched
+                    remaining -= matched
+                    if abs(lot_qty) < 1e-9: queue.pop(0)
+                    else: queue[0][0] = lot_qty
+                if remaining > 1e-9: queue.append([remaining if signed > 0 else -remaining, price])
+            if closed_qty <= 0: continue
+            net_qty = buy_qty - sell_qty
+            result.append({"symbol": symbol, "exchange": exchange, "product": product,
+                "buy_quantity": buy_qty, "sell_quantity": sell_qty,
+                "buy_price": buy_value / buy_qty if buy_qty else None,
+                "sell_price": sell_value / sell_qty if sell_qty else None,
+                "net_quantity": net_qty, "realised_pnl": realised,
+                "fully_closed": abs(net_qty) < 1e-9, "source": "Kite tradebook FIFO estimate"})
+        return result
+
+    closed_positions_by_account = []
+    upstox_tokens = {"MASTER": copy_trading.MASTER_TOKEN,
+                     "UPSTOX": copy_trading.UPSTOX_FOLLOWER_TOKEN,
+                     "UPSTOX2": copy_trading.UPSTOX_FOLLOWER2_TOKEN}
+    for cfg in _account_config():
+        key = cfg["key"]
+        entry = {"key": key, "label": cfg["label"], "broker": cfg["broker"],
+                 "status": "UNAVAILABLE", "rows": [], "source": None, "error": None}
+        try:
+            if cfg["broker"] == "Upstox":
+                token = upstox_tokens.get(key)
+                if not token: raise RuntimeError("Upstox access token is not configured for this account.")
+                payload = copy_trading._upstox_request("GET", "/v2/portfolio/short-term-positions", token,
+                                                       broker_label=f"UPSTOX_{key}")
+                position_rows = payload if isinstance(payload, list) else (payload.get("data", []) if isinstance(payload, dict) else [])
+                entry["rows"] = _cp_normalize(position_rows, "Upstox positions")
+                entry["source"] = "Upstox short-term positions"
+                entry["raw_rows"] = len(position_rows) if isinstance(position_rows, list) else 0
+            else:
+                kite_payload = copy_trading._kite_request("GET", "/portfolio/positions")
+                if isinstance(kite_payload, dict) and isinstance(kite_payload.get("data"), dict):
+                    kite_payload = kite_payload["data"]
+                if not isinstance(kite_payload, dict) or not isinstance(kite_payload.get("day"), list):
+                    raise RuntimeError("Kite positions response did not contain a day list.")
+                day_rows = kite_payload["day"]
+                entry["rows"] = _cp_normalize(day_rows, "Kite day positions")
+                entry["source"] = "Kite day positions"
+                entry["raw_rows"] = len(day_rows)
+                try:
+                    trades = copy_trading._kite_request("GET", "/trades")
+                    tradebook_rows = _cp_kite_tradebook_rows(trades)
+                    entry["tradebook_rows"] = len(trades) if isinstance(trades, list) else 0
+                    existing = {(str(r.get("exchange")), str(r.get("symbol")), str(r.get("product"))) for r in entry["rows"]}
+                    for trade_row in tradebook_rows:
+                        k = (str(trade_row.get("exchange")), str(trade_row.get("symbol")), str(trade_row.get("product")))
+                        if k not in existing:
+                            entry["rows"].append(trade_row); existing.add(k)
+                    if tradebook_rows: entry["source"] = "Kite day positions + tradebook reconciliation"
+                    if not entry["rows"] and tradebook_rows: entry["source"] = "Kite tradebook FIFO estimate"
+                except Exception as trade_exc:
+                    entry["tradebook_error"] = f"{type(trade_exc).__name__}: {trade_exc}"
+            entry["status"] = "OK"
+        except Exception as exc:
+            entry["status"] = "ERROR"
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+        closed_positions_by_account.append(entry)
+
     combined = snap.get("combined", {})
     with _db() as c:
         realised = _realised_summary(c)
@@ -3306,17 +3437,10 @@ def positions(_: str = Depends(_auth)):
         realised["note"] = str(realised.get("note") or "") + " Today's manually reconciled Zerodha P&L is included once."
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
-    # Today's total is distinct from lifetime total: combine today's known
-    # realised value with current open-position MTM. Preserve partial values
-    # while clearly marking incomplete broker coverage.
-    today_realised_value = day_known if day_value_count else None
-    today_total_value = (float(today_realised_value) + float(open_value)) if today_realised_value is not None and open_value is not None else None
-    today_total_complete = bool(day_rows) and not day_incomplete and all_accounts_ok and len(accounts) == 4
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
+            "closed_positions_by_account": closed_positions_by_account,
             "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
-            "today_total_pnl": {"value": today_total_value, "complete": today_total_complete,
-                                "note": "Today's known realised P&L + current open-position unrealised MTM. A partial value is shown when realised broker coverage is incomplete."},
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
                                "known_value": day_known if day_value_count else None,
                                "complete": bool(day_rows) and not day_incomplete, "gross_only": day_gross_only, "rows": day_rows,
