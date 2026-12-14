@@ -3698,6 +3698,257 @@ def paper_orders(limit: int = 100, _: str = Depends(_auth)):
             "note": "Paper ledger only. PAPER_ACCEPTED does not mean filled; no broker order was sent."}
 
 
+
+# ---------------------------------------------------------------------------
+# Upcoming market events — free official-source aggregation.
+# Read-only calendar ingestion; no broker/order APIs are called here.
+# ---------------------------------------------------------------------------
+_EVENT_REFRESH_LOCK = threading.Lock()
+_EVENT_REFRESH_THREAD = None
+_EVENT_SOURCE_STATUS = {"checked_at": None, "sources": [], "last_error": None}
+
+_EVENT_IMPACT_RULES = {
+    "high": ("interest rate decision", "monetary policy", "fomc", "fed funds",
+             "rbi monetary policy", "consumer price index", "cpi", "inflation",
+             "pce price", "union budget", "budget statement", "gross domestic product",
+             "gdp", "employment situation", "nonfarm payroll", "non-farm payroll"),
+    "medium": ("pmi", "purchasing managers", "industrial production", "iip", "wpi",
+               "trade balance", "unemployment", "retail sales", "producer price index",
+               "ppi", "crude oil inventories", "opec", "bond auction", "minutes"),
+}
+
+_EVENT_SOURCES = {
+    "BLS (US)": "https://www.bls.gov/schedule/news_release/bls.ics",
+    "Federal Reserve": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    "RBI": "https://www.rbi.org.in/scripts/FS_Overview.aspx?fn=2752",
+}
+
+
+def _ensure_market_events_schema():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS market_events(
+            event_key TEXT PRIMARY KEY, event_time TEXT, country TEXT, category TEXT,
+            title TEXT NOT NULL, reference_period TEXT, actual TEXT, previous_value TEXT,
+            forecast TEXT, importance INTEGER DEFAULT 1, impact_score INTEGER DEFAULT 0,
+            impact_label TEXT DEFAULT 'LOW', currency TEXT, source TEXT,
+            source_url TEXT, status TEXT DEFAULT 'SCHEDULED', updated_at TEXT NOT NULL,
+            raw_json TEXT, time_known INTEGER DEFAULT 0)""")
+        cols = {r[1] for r in c.execute("PRAGMA table_info(market_events)").fetchall()}
+        if "time_known" not in cols:
+            c.execute("ALTER TABLE market_events ADD COLUMN time_known INTEGER DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_market_events_time ON market_events(event_time)")
+
+
+def _market_event_impact(row):
+    title = str(row.get("title") or row.get("Event") or "").lower()
+    category = str(row.get("category") or row.get("Category") or "").lower()
+    country = str(row.get("country") or row.get("Country") or "").lower()
+    text = f"{title} {category}"
+    score = 35
+    if any(term in text for term in _EVENT_IMPACT_RULES["high"]):
+        score = 72
+    elif any(term in text for term in _EVENT_IMPACT_RULES["medium"]):
+        score = 52
+    if country in ("india", "united states"):
+        score += 8
+    elif country in ("china", "euro area", "united kingdom", "japan"):
+        score += 5
+    score = max(0, min(100, score))
+    return score, ("HIGH" if score >= 70 else "MEDIUM" if score >= 40 else "LOW")
+
+
+def _event_record(title, event_dt, country, category, source, source_url,
+                  time_known=False, reference_period=""):
+    row = {"title": title, "country": country, "category": category}
+    score, label = _market_event_impact(row)
+    if event_dt.tzinfo is None:
+        event_dt = event_dt.replace(tzinfo=IST)
+    event_dt = event_dt.astimezone(IST)
+    return {
+        "event_time": event_dt.isoformat(timespec="minutes"), "country": country,
+        "category": category, "title": title, "reference_period": reference_period,
+        "actual": None, "previous_value": None, "forecast": None,
+        "importance": 3 if label == "HIGH" else 2 if label == "MEDIUM" else 1,
+        "impact_score": score, "impact_label": label, "currency": "",
+        "source": source, "source_url": source_url, "status": "SCHEDULED",
+        "time_known": 1 if time_known else 0,
+    }
+
+
+def _fetch_text(url, accept="text/plain, text/html, text/calendar, */*"):
+    req = urllib.request.Request(url, headers={"User-Agent": "Finandata Market Events/1.0 (official calendar reader)", "Accept": accept})
+    with urllib.request.urlopen(req, timeout=22) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def _parse_bls_ics(text):
+    """Parse BLS's official iCalendar feed; convert US Eastern releases to IST."""
+    rows = []
+    eastern = ZoneInfo("America/New_York")
+    for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", text, flags=re.S | re.I):
+        sm = re.search(r"^SUMMARY(?:;[^:]*)?:(.*)$", block, flags=re.M | re.I)
+        dm = re.search(r"^DTSTART(?:;TZID=([^:;]+))?(?:;[^:]*)?:(\d{8}(?:T\d{6}Z?)?)$", block, flags=re.M | re.I)
+        if not sm or not dm:
+            continue
+        title = sm.group(1).strip().replace(r"\,", ",").replace(r"\;", ";").replace(r"\n", " ")
+        raw, tzid = dm.group(2), dm.group(1)
+        try:
+            if len(raw) == 8:
+                dt = datetime.strptime(raw, "%Y%m%d").replace(tzinfo=eastern)
+                known = False
+            elif raw.endswith("Z"):
+                dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=ZoneInfo("UTC"))
+                known = True
+            else:
+                dt = datetime.strptime(raw, "%Y%m%dT%H%M%S").replace(tzinfo=ZoneInfo(tzid) if tzid else eastern)
+                known = True
+            if dt.date() >= datetime.now(IST).date() - timedelta(days=1):
+                rows.append(_event_record(title, dt, "United States", "Economic data", "BLS (US)", _EVENT_SOURCES["BLS (US)"], known))
+        except Exception:
+            continue
+    return rows
+
+
+def _parse_rbi_mpc(html):
+    """Read meeting date ranges from RBI's published MPC schedule page."""
+    from bs4 import BeautifulSoup
+    text = " ".join(BeautifulSoup(html, "html.parser").get_text(" ").split())
+    rows = []
+    pattern = re.compile(r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s*(?:,\s*(\d{1,2}))?\s*(?:and\s*(\d{1,2}))?\s*,?\s*(20\d{2})", re.I)
+    for m in pattern.finditer(text):
+        month, d1, d2, d3, year = m.groups()
+        around = text[max(0, m.start()-90):m.end()+90].lower()
+        if "meeting" not in around and "monetary policy" not in around:
+            continue
+        day = int(d3 or d2 or d1)
+        try:
+            dt = datetime(int(year), datetime.strptime(month, "%B").month, day, 0, 0, tzinfo=IST)
+            if dt.date() >= datetime.now(IST).date():
+                rows.append(_event_record("RBI Monetary Policy Committee decision window (final scheduled day)", dt,
+                    "India", "Central bank policy", "RBI", _EVENT_SOURCES["RBI"], False,
+                    f"MPC meeting dates: {d1}" + (f"-{d3 or d2}" if (d3 or d2) else "") + f" {month} {year}"))
+        except ValueError:
+            continue
+    # Deduplicate repeated references to the same schedule in the page.
+    return list({x["event_time"]: x for x in rows}.values())
+
+
+def _parse_fed_calendar(html):
+    """Read FOMC date ranges from the Federal Reserve's official calendar."""
+    from bs4 import BeautifulSoup
+    text = " ".join(BeautifulSoup(html, "html.parser").get_text(" ").split())
+    rows = []
+    # The page groups each meeting under a year heading, then month/day ranges.
+    for ym in re.finditer(r"(202[6-9])\s+FOMC Meetings", text, re.I):
+        year = int(ym.group(1))
+        segment = text[ym.end(): min(len(text), ym.end()+2600)]
+        for mm in re.finditer(r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s*[-–]\s*(\d{1,2})", segment, re.I):
+            month, first, last = mm.groups()
+            try:
+                dt = datetime(year, datetime.strptime(month, "%B").month, int(last), 0, 0, tzinfo=IST)
+                if dt.date() >= datetime.now(IST).date():
+                    rows.append(_event_record("Federal Reserve FOMC rate decision (scheduled meeting final day)", dt,
+                        "United States", "Central bank policy", "Federal Reserve", _EVENT_SOURCES["Federal Reserve"], False,
+                        f"FOMC meeting: {month} {first}-{last}, {year}; decision time not specified here"))
+            except ValueError:
+                continue
+    return list({x["event_time"]: x for x in rows}.values())
+
+
+def _refresh_market_events(days_ahead=90):
+    today = datetime.now(IST).date()
+    end = today + timedelta(days=max(7, min(int(days_ahead), 180)))
+    sources, all_rows = [], []
+    adapters = [
+        ("BLS (US)", lambda: _parse_bls_ics(_fetch_text(_EVENT_SOURCES["BLS (US)"], "text/calendar"))),
+        ("Federal Reserve", lambda: _parse_fed_calendar(_fetch_text(_EVENT_SOURCES["Federal Reserve"]))),
+        ("RBI", lambda: _parse_rbi_mpc(_fetch_text(_EVENT_SOURCES["RBI"]))),
+    ]
+    for name, fetcher in adapters:
+        try:
+            rows = fetcher()
+            rows = [r for r in rows if today <= datetime.fromisoformat(r["event_time"]).date() <= end]
+            all_rows.extend(rows)
+            sources.append({"source": name, "status": "OK", "events": len(rows), "url": _EVENT_SOURCES[name]})
+        except Exception as exc:
+            sources.append({"source": name, "status": "ERROR", "events": 0, "url": _EVENT_SOURCES[name], "error": str(exc)[:180]})
+    updated = datetime.now(IST).isoformat(timespec="seconds")
+    saved = 0
+    with _db() as c:
+        for row in all_rows:
+            key_material = "|".join((row["event_time"], row["country"].lower(), row["title"].lower(), row["source"]))
+            event_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+            c.execute("""INSERT INTO market_events(event_key,event_time,country,category,title,reference_period,
+                actual,previous_value,forecast,importance,impact_score,impact_label,currency,source,source_url,status,updated_at,raw_json,time_known)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(event_key) DO UPDATE SET event_time=excluded.event_time,source_url=excluded.source_url,
+                impact_score=excluded.impact_score,impact_label=excluded.impact_label,updated_at=excluded.updated_at,
+                raw_json=excluded.raw_json,time_known=excluded.time_known""",
+                (event_key,row["event_time"],row["country"],row["category"],row["title"],row["reference_period"],
+                 None,None,None,row["importance"],row["impact_score"],row["impact_label"],row["currency"],row["source"],
+                 row["source_url"],row["status"],updated,json.dumps(row,ensure_ascii=False),row["time_known"]))
+            saved += 1
+        # Remove stale events only from these official-source adapters.
+        c.execute("DELETE FROM market_events WHERE event_time < ? AND source IN ('BLS (US)','Federal Reserve','RBI')",
+                  ((today-timedelta(days=7)).isoformat(),))
+    _EVENT_SOURCE_STATUS.update({"checked_at": updated, "sources": sources,
+                                 "last_error": "; ".join(x.get("error", "") for x in sources if x.get("error")) or None})
+    if not all_rows and all(x["status"] == "ERROR" for x in sources):
+        raise RuntimeError("All official calendar sources failed: " + (_EVENT_SOURCE_STATUS["last_error"] or "unknown error"))
+    return {"saved": saved, "from": today.isoformat(), "to": end.isoformat(), "updated_at": updated, "sources": sources}
+
+
+def _market_event_refresh_loop():
+    time.sleep(20)
+    while True:
+        try:
+            if _EVENT_REFRESH_LOCK.acquire(blocking=False):
+                try:
+                    _refresh_market_events(90)
+                finally:
+                    _EVENT_REFRESH_LOCK.release()
+        except Exception as exc:
+            _EVENT_SOURCE_STATUS["last_error"] = str(exc)[:240]
+        time.sleep(6 * 60 * 60)
+
+
+@app.get("/api/events")
+def market_events(days: int = 45, impact: str = "all", country: str = "all", _: str = Depends(_auth)):
+    _ensure_market_events_schema()
+    days = max(1, min(int(days), 180))
+    impact = impact.upper().strip()
+    if impact not in ("ALL", "HIGH", "MEDIUM", "LOW"):
+        raise HTTPException(status_code=400, detail="impact must be all, high, medium or low.")
+    cutoff = datetime.now(IST).date().isoformat()
+    end = (datetime.now(IST).date() + timedelta(days=days)).isoformat()
+    where = "substr(event_time,1,10) BETWEEN ? AND ?"
+    params = [cutoff, end]
+    if impact != "ALL":
+        where += " AND impact_label=?"; params.append(impact)
+    if country.lower().strip() not in ("", "all"):
+        where += " AND LOWER(country)=LOWER(?)"; params.append(country.strip())
+    with _db() as c:
+        rows = c.execute(f"SELECT event_key,event_time,country,category,title,reference_period,actual,previous_value,forecast,importance,impact_score,impact_label,currency,source,source_url,status,updated_at,time_known FROM market_events WHERE {where} ORDER BY event_time ASC, impact_score DESC LIMIT 500", params).fetchall()
+        meta = c.execute("SELECT MAX(updated_at) AS updated_at,COUNT(*) AS total FROM market_events").fetchone()
+    return {"events": [dict(row) for row in rows], "count": len(rows), "total_stored": int(meta["total"] or 0),
+            "updated_at": _EVENT_SOURCE_STATUS.get("checked_at") or meta["updated_at"], "days": days,
+            "configured": True, "sources": _EVENT_SOURCE_STATUS.get("sources", []),
+            "note": "Free official calendars: BLS, Federal Reserve and RBI. Event impact is a Finandata heuristic, not a directional forecast. Dates without an official release time are shown as Time TBA. Source coverage is not exhaustive; verify important events with the issuing institution."}
+
+
+@app.post("/api/events/refresh", dependencies=[Depends(_write_guard)])
+def refresh_market_events(_: str = Depends(_auth)):
+    _ensure_market_events_schema()
+    if not _EVENT_REFRESH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Calendar refresh is already running. Please wait and retry.")
+    try:
+        result = _refresh_market_events(90)
+        return {"ok": True, **result}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:300])
+    finally:
+        _EVENT_REFRESH_LOCK.release()
+
 @app.get("/api/news")
 def news(limit: int = 100, sort: str = "latest", hours: int = 48, scope: str = "all", _: str = Depends(_auth)):
     _ensure_news_epoch_schema()
@@ -3844,6 +4095,10 @@ def start_background(db_path: str | None = None):
     global DB_PATH
     if db_path:
         DB_PATH = db_path
+    global _EVENT_REFRESH_THREAD
+    if _EVENT_REFRESH_THREAD is None or not _EVENT_REFRESH_THREAD.is_alive():
+        _EVENT_REFRESH_THREAD = threading.Thread(target=_market_event_refresh_loop, name="finandata-market-events", daemon=True)
+        _EVENT_REFRESH_THREAD.start()
     import uvicorn
     port = int(os.getenv("PORT", "10000"))
     config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level=os.getenv("LOG_LEVEL", "info").lower(), access_log=False)

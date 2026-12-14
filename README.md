@@ -822,3 +822,16 @@ The manual order desk supports LIMIT and MARKET orders. LIMIT prices are passed 
 
 ### Global index ticker
 The web header displays NIFTY 50, BANK NIFTY and India VIX on every page. It requests a combined Upstox quote snapshot every 5 seconds while the browser tab is visible. Configure `NIFTY_INSTRUMENT_KEY`, `BANKNIFTY_INSTRUMENT_KEY`, and optionally `INDIA_VIX_INSTRUMENT_KEY` (default `NSE_INDEX|India VIX`). The displayed percentage is calculated against the quote's previous close. This is a broker snapshot polling display, not an exchange tick-by-tick feed; actual update frequency depends on broker data and market hours.
+
+
+## 12. Important Market Events Tracker — Free Official Sources
+
+The authenticated Admin Terminal includes a **Market Events** page. It aggregates public schedules from the official US Bureau of Labor Statistics (BLS) iCalendar feed, Federal Reserve FOMC calendar, and RBI MPC schedule. No Trading Economics subscription or API key is used.
+
+- Refresh manually from the Market Events page, or allow the background refresh to run every six hours.
+- Events are stored in the existing SQLite database and displayed in IST.
+- Official calendars do not always publish a release time; those events display **Time TBA** rather than an invented time.
+- The initial source set is intentionally conservative and is not an exhaustive global economic calendar. Forecast/previous/actual values are left blank unless a source provides them.
+- HIGH / MEDIUM / LOW is a Finandata heuristic for likely market relevance, not a prediction of direction or volatility.
+
+Official sources: [BLS release calendar](https://www.bls.gov/schedule/news_release/bls.ics), [Federal Reserve FOMC calendar](https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm), and [RBI MPC schedule](https://www.rbi.org.in/scripts/FS_Overview.aspx?fn=2752). This page is read-only and does not place or modify broker orders.
