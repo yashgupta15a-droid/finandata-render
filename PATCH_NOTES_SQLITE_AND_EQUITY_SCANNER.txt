@@ -1,0 +1,26 @@
+FINANDATA PATCH — 14 DEC 2026
+
+1. Fixed SQLite syntax error in _customer_broker_tables():
+   portal_customer_paper_positions CREATE TABLE statement now closes correctly.
+2. Added updated_at to the new-table schema because paper-position insert/update/close
+   endpoints use that column.
+3. Added backward-compatible PRAGMA table_info checks and ALTER TABLE migrations
+   for updated_at and realised_pnl when an older table already exists.
+4. Existing Equity Research / Stock Scanner and Customer Strategy Backtesting
+   pages and routes from the supplied project have been retained.
+
+Validation:
+- web_ui.py compiles successfully.
+- JavaScript syntax checks pass for equity_research.html, customer_backtest.html,
+  customer.html and index.html.
+- SQLite CREATE TABLE and legacy-column migration smoke tests pass.
+
+Deployment:
+- Back up the Render repository/database before deployment.
+- Replace the repository with this patched project, commit and push.
+- Deploy the existing Render Web Service.
+- Verify /api/customer/paper-positions and /api/customer/broker-positions after
+  signing in as a customer.
+- Open /equity as admin and /customer/equity as customer.
+- Confirm live provider availability from Render logs. No Render deployment or
+  live Upstox/NSE/Yahoo request was performed here.

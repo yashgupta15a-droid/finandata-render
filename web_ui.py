@@ -1321,8 +1321,15 @@ def _customer_broker_tables():
             status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
             realised_pnl REAL,
             created_at TEXT NOT NULL,
+            updated_at TEXT,
             FOREIGN KEY(customer_id) REFERENCES portal_customers(customer_id)
-        """)
+        )""")
+        # Backward-compatible migration for databases created by earlier releases.
+        paper_cols = {row[1] for row in c.execute("PRAGMA table_info(portal_customer_paper_positions)").fetchall()}
+        if "updated_at" not in paper_cols:
+            c.execute("ALTER TABLE portal_customer_paper_positions ADD COLUMN updated_at TEXT")
+        if "realised_pnl" not in paper_cols:
+            c.execute("ALTER TABLE portal_customer_paper_positions ADD COLUMN realised_pnl REAL")
         c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_paper_orders(
             paper_order_id TEXT PRIMARY KEY,
             customer_id INTEGER NOT NULL,
