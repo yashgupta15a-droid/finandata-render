@@ -3306,9 +3306,17 @@ def positions(_: str = Depends(_auth)):
         realised["note"] = str(realised.get("note") or "") + " Today's manually reconciled Zerodha P&L is included once."
     open_value = combined_open if all_accounts_ok and len(accounts) == 4 else None
     total_value = (float(realised["known_net"]) + float(open_value)) if realised.get("known_net") is not None and open_value is not None else None
+    # Today's total is distinct from lifetime total: combine today's known
+    # realised value with current open-position MTM. Preserve partial values
+    # while clearly marking incomplete broker coverage.
+    today_realised_value = day_known if day_value_count else None
+    today_total_value = (float(today_realised_value) + float(open_value)) if today_realised_value is not None and open_value is not None else None
+    today_total_complete = bool(day_rows) and not day_incomplete and all_accounts_ok and len(accounts) == 4
     return {"updated_at": snap.get("updated_at"), "accounts": accounts,
             "combined_open_pnl": open_value,
             "open_pnl_complete": all_accounts_ok and len(accounts) == 4,
+            "today_total_pnl": {"value": today_total_value, "complete": today_total_complete,
+                                "note": "Today's known realised P&L + current open-position unrealised MTM. A partial value is shown when realised broker coverage is incomplete."},
             "daily_realised": {"trade_date": trade_day, "known_net": day_known if day_value_count else None,
                                "known_value": day_known if day_value_count else None,
                                "complete": bool(day_rows) and not day_incomplete, "gross_only": day_gross_only, "rows": day_rows,
