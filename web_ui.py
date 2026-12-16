@@ -4572,8 +4572,9 @@ def start_background(db_path: str | None = None):
 
 _EQUITY_LOCK = threading.RLock()
 _EQUITY_INSTRUMENT_LOAD_LOCK = threading.Lock()
+_NIFTY500_LOAD_LOCK = threading.Lock()
 
-_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "scan": {}, "stock": {}, "chart": {}, "fundamentals": {}, "intelligence": {}}
+_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "nifty500_at": 0.0, "nifty500": [], "scan": {}, "stock": {}, "chart": {}, "fundamentals": {}, "intelligence": {}}
 
 _EQUITY_SEED = [
  "RELIANCE","HDFCBANK","ICICIBANK","SBIN","INFY","TCS","BHARTIARTL","ITC","LT","AXISBANK",
@@ -5104,7 +5105,71 @@ def _equity_yahoo_fundamentals(symbol):
     return {"provider": "Yahoo Finance", "source": "Yahoo Finance quoteSummary returned no usable fundamentals"}
 
 
+# Official NIFTY 500 constituent directory for Equity Research autocomplete.
+def _equity_nifty500_universe(force=False):
+    now = time.time()
+    with _EQUITY_LOCK:
+        cached = list(_EQUITY_CACHE.get("nifty500") or [])
+        cached_at = float(_EQUITY_CACHE.get("nifty500_at") or 0)
+        if cached and not force and now - cached_at < 21600:
+            return cached, "Nifty Indices official NIFTY 500 constituent CSV", cached_at
+    with _NIFTY500_LOAD_LOCK:
+        with _EQUITY_LOCK:
+            cached = list(_EQUITY_CACHE.get("nifty500") or [])
+            cached_at = float(_EQUITY_CACHE.get("nifty500_at") or 0)
+            if cached and not force and now - cached_at < 21600:
+                return cached, "Nifty Indices official NIFTY 500 constituent CSV", cached_at
+        urls = (
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+            "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+        )
+        last_error = None
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0 Finandata Equity Research",
+                    "Accept": "text/csv,*/*",
+                    "Referer": "https://www.niftyindices.com/",
+                    "Connection": "close",
+                })
+                with urllib.request.urlopen(req, timeout=8) as response:
+                    raw = response.read().decode("utf-8-sig", "replace")
+                reader = csv.DictReader(raw.splitlines())
+                parsed = []
+                for row in reader:
+                    clean = {str(k or "").strip().lower(): str(v or "").strip() for k, v in row.items()}
+                    symbol = (clean.get("symbol") or clean.get("ticker") or "").upper()
+                    name = clean.get("company name") or clean.get("companyname") or clean.get("name") or symbol
+                    sector = clean.get("industry") or clean.get("sector") or "Unclassified"
+                    series = (clean.get("series") or "EQ").upper()
+                    isin = clean.get("isin code") or clean.get("isin") or ""
+                    if symbol and re.fullmatch(r"[A-Z0-9&._-]{1,30}", symbol):
+                        parsed.append({"symbol": symbol, "name": name, "sector": sector, "series": series, "isin": isin or None, "index": "NIFTY 500"})
+                unique = {x["symbol"]: x for x in parsed}
+                rows = sorted(unique.values(), key=lambda x: x["symbol"])
+                # Avoid silently presenting an incomplete/incorrect file as NIFTY 500.
+                if not 450 <= len(rows) <= 550:
+                    raise RuntimeError(f"Unexpected NIFTY 500 constituent count: {len(rows)}")
+                with _EQUITY_LOCK:
+                    _EQUITY_CACHE.update({"nifty500": rows, "nifty500_at": now})
+                return rows, "Nifty Indices official NIFTY 500 constituent CSV", now
+            except Exception as exc:
+                last_error = exc
+        if cached:
+            return cached, "Cached Nifty Indices official NIFTY 500 constituent CSV (refresh unavailable)", cached_at
+        raise HTTPException(status_code=503, detail=f"NIFTY 500 directory is temporarily unavailable from Nifty Indices: {str(last_error)[:180] if last_error else 'source unavailable'}")
+
+
 # Equity Research — shared read-only scanner for Admin and Customer workspaces.
+@app.get("/api/customer/equity/nifty500")
+def customer_equity_nifty500(q: str = "", limit: int = 500, _: dict = Depends(_customer_auth)):
+    rows, source, as_of = _equity_nifty500_universe()
+    query = str(q or "").strip().casefold()
+    if query:
+        rows = [x for x in rows if query in x.get("symbol", "").casefold() or query in x.get("name", "").casefold() or query in x.get("sector", "").casefold()]
+    cap = max(1, min(int(limit), 500))
+    return {"count": len(rows), "source": source, "as_of": datetime.fromtimestamp(as_of, IST).isoformat() if as_of else None, "rows": rows[:cap]}
+
 @app.get("/api/customer/equity/universe")
 def customer_equity_universe(q: str = "", limit: int = 150, _: dict = Depends(_customer_auth)):
     rows=_equity_universe()
@@ -5178,6 +5243,9 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
     return payload
 
 # Admin equivalents use the same read-only data engine and admin session authentication.
+@app.get("/api/equity/nifty500")
+def admin_equity_nifty500(q: str = "", limit: int = 500, _: str = Depends(_auth)):
+    return customer_equity_nifty500(q, limit, {})
 @app.get("/api/equity/universe")
 def admin_equity_universe(q: str="", limit: int=150, _: str=Depends(_auth)):
     return customer_equity_universe(q,limit,{})
