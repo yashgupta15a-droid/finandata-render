@@ -211,17 +211,35 @@ document.querySelectorAll('.nav button[data-page]').forEach(b=>b.addEventListene
 function fmt(v,d=2){return v===null||v===undefined||v===''?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:d,minimumFractionDigits:d})}function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function friendlyOptionInstrument(raw){
  const value=String(raw??'').trim().toUpperCase().replace(/\s+/g,'');
- // NSE compact option symbol: UNDERLYING + YY + month code + DD + STRIKE + CE/PE.
- // Month codes are 1-9 for Jan-Sep, O=Oct, N=Nov and D=Dec.
- const m=value.match(/^(NIFTY|BANKNIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$/);
- if(!m) return {name:String(raw??'').trim()||'Unknown instrument',expiry:'Expiry unavailable'};
- const monthCode=m[3];
- const month= /^\d$/.test(monthCode) ? Number(monthCode) : ({O:10,N:11,D:12}[monthCode]);
- const year=2000+Number(m[2]), day=Number(m[4]);
+ const months={JAN:1,FEB:2,MAR:3,APR:4,MAY:5,JUN:6,JUL:7,AUG:8,SEP:9,OCT:10,NOV:11,DEC:12};
+ let underlying='',year=0,month=0,day=null,strike='',side='';
+ // Three-letter month symbols, e.g. NIFTY26DEC25300PE (monthly contract).
+ let m=value.match(/^(NIFTY|BANKNIFTY)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{4,6})(CE|PE)$/);
+ if(m){
+   underlying=m[1]; year=2000+Number(m[2]); month=months[m[3]]; strike=m[4]; side=m[5];
+   // NSE index monthly contracts expire on the last Tuesday of the expiry month.
+   const lastDay=new Date(Date.UTC(year,month,0)).getUTCDate();
+   const lastDate=new Date(Date.UTC(year,month-1,lastDay));
+   day=lastDay-((lastDate.getUTCDay()-2+7)%7);
+ } else {
+   // Three-letter month with an explicit day, e.g. NIFTY26DEC2925300PE.
+   m=value.match(/^(NIFTY|BANKNIFTY)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(\d{4,6})(CE|PE)$/);
+   if(m){
+     underlying=m[1]; year=2000+Number(m[2]); month=months[m[3]]; day=Number(m[4]); strike=m[5]; side=m[6];
+   } else {
+     // Legacy compact format: NIFTY26D29 25300PE or NIFTY26D2925300PE.
+     m=value.match(/^(NIFTY|BANKNIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$/);
+     if(!m) return {name:String(raw??'').trim()||'Unknown instrument',expiry:'Expiry unavailable'};
+     const monthCode=m[3];
+     underlying=m[1]; year=2000+Number(m[2]);
+     month=/^\d$/.test(monthCode)?Number(monthCode):({O:10,N:11,D:12}[monthCode]);
+     day=Number(m[4]); strike=m[5]; side=m[6];
+   }
+ }
  const date=new Date(Date.UTC(year,month-1,day));
- const valid=date.getUTCFullYear()===year && date.getUTCMonth()===month-1 && date.getUTCDate()===day;
+ const valid=month>=1&&month<=12&&date.getUTCFullYear()===year&&date.getUTCMonth()===month-1&&date.getUTCDate()===day;
  const expiry=valid?new Intl.DateTimeFormat('en-IN',{day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'}).format(date):'Expiry unavailable';
- return {name:`${m[1]} ${Number(m[5]).toLocaleString('en-IN')} ${m[6]}`,expiry};
+ return {name:`${underlying} ${Number(strike).toLocaleString('en-IN')} ${side}`,expiry};
 }
 
 function accountCards(list){return list.map(a=>`<div class="account"><strong>${esc(a.label)}</strong><small>${esc(a.broker)} · ${esc(a.role)}</small><div style="margin-top:8px"><span class="dot ${a.configured?'':'off'}"></span><span class="${a.configured?'positive':'muted'}" style="font-size:10px">${a.configured?'Credentials configured':'Not configured'}</span></div></div>`).join('')}
