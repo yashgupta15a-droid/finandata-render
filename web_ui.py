@@ -4856,7 +4856,8 @@ def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
         chart=_equity_chart(symbol,"1y"); candles=chart["candles"]
         tech=_equity_indicators(candles)
         fundamentals=_equity_fundamentals(symbol,chart.get("last_price") or candles[-1]["close"])
-        payload={"symbol":symbol,"name":universe[symbol].get("name",symbol),"sector":universe[symbol].get("sector","Unclassified"),"last_price":chart.get("last_price"),"previous_close":chart.get("previous_close"),"change_pct":((chart.get("last_price")/chart.get("previous_close")-1)*100 if chart.get("last_price") and chart.get("previous_close") else None),"candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,"source":chart.get("source"),"as_of":candles[-1].get("time")}
+        intelligence = _equity_intelligence_score({**tech, "last_price": chart.get("last_price")}, fundamentals)
+        payload={"symbol":symbol,"name":universe[symbol].get("name",symbol),"sector":universe[symbol].get("sector","Unclassified"),"last_price":chart.get("last_price"),"previous_close":chart.get("previous_close"),"change_pct":((chart.get("last_price")/chart.get("previous_close")-1)*100 if chart.get("last_price") and chart.get("previous_close") else None),"candles":candles[-260:],"technicals":tech,"fundamentals":fundamentals,"intelligence":intelligence,"source":chart.get("source"),"as_of":candles[-1].get("time")}
         with _EQUITY_LOCK: _EQUITY_CACHE["stock"][key]=(now,payload)
         return payload
     except Exception as exc: raise HTTPException(status_code=502,detail=f"Stock research unavailable: {str(exc)[:260]}")
@@ -4883,7 +4884,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         rv=tech.get("relative_volume20")
         if rv is not None: score+=max(-5,min(15,(rv-1)*10))
         if ret is not None: score+=max(-25,min(25,ret*2))
-        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":ch.get("last_price"),"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source")}
+        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":ch.get("last_price"),"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source")}
     rows=[]; errors=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         futures={pool.submit(one,s):s for s in candidates}
@@ -4906,6 +4907,339 @@ def admin_equity_scan(period: str="next_day", sector: str="all", refresh: bool=F
 @app.get("/api/equity/stock/{symbol}")
 def admin_equity_stock(symbol: str, _: str=Depends(_auth)):
     return customer_equity_stock(symbol,{})
+
+
+
+
+# ---------------------------------------------------------------------------
+# Equity Intelligence Phase 1 — explainable score and historical research log.
+# Scores are heuristic research indicators, not investment recommendations.
+# ---------------------------------------------------------------------------
+_EQUITY_SCORE_WEIGHTS = {
+    "fundamental_quality": 30,
+    "growth_earnings": 20,
+    "technical_momentum": 20,
+    "valuation": 15,
+    "institutional_activity": 10,
+    "risk_volatility": 5,
+}
+
+def _equity_num(*values):
+    for value in values:
+        if value in (None, "", "—", "N/A", "NA"):
+            continue
+        try:
+            number = float(str(value).replace(",", "").replace("%", "").strip())
+            if math.isfinite(number):
+                return number
+        except (TypeError, ValueError):
+            continue
+    return None
+
+def _equity_percent(value):
+    value = _equity_num(value)
+    if value is None:
+        return None
+    return value * 100.0 if abs(value) <= 1.5 else value
+
+def _equity_band_score(value, bands):
+    if value is None:
+        return None
+    for upper, score in bands:
+        if upper is None or value < upper:
+            return float(score)
+    return float(bands[-1][1])
+
+def _equity_intelligence_score(technicals, fundamentals):
+    t = technicals or {}
+    f = fundamentals or {}
+    components = {}
+    metric_counts = {}
+
+    # Fundamental quality: ROE, operating margin and leverage.
+    quality = []
+    roe = _equity_percent(f.get("roe"))
+    if roe is not None:
+        quality.append(_equity_band_score(roe, [(0, 10), (5, 30), (10, 55), (15, 75), (22, 90), (None, 98)]))
+    op_margin = _equity_percent(f.get("operating_margin", f.get("operatingMargins")))
+    if op_margin is not None:
+        quality.append(_equity_band_score(op_margin, [(0, 10), (5, 35), (10, 60), (18, 80), (None, 95)]))
+    debt = _equity_num(f.get("debt_to_equity", f.get("debtToEquity")))
+    if debt is not None:
+        # Yahoo quoteSummary expresses this ratio as a percentage; some sources
+        # provide a conventional multiple. Normalize only the common percent form.
+        debt_ratio = debt / 100.0 if debt > 10 else debt
+        quality.append(_equity_band_score(debt_ratio, [(0.25, 95), (0.5, 85), (1.0, 65), (2.0, 40), (None, 15)]))
+    current_ratio = _equity_num(f.get("current_ratio", f.get("currentRatio")))
+    if current_ratio is not None:
+        quality.append(_equity_band_score(current_ratio, [(0.75, 20), (1.0, 45), (1.5, 70), (2.0, 85), (None, 90)]))
+    if quality:
+        components["fundamental_quality"] = round(sum(quality) / len(quality), 1)
+        metric_counts["fundamental_quality"] = len(quality)
+
+    # Growth: use provider-reported growth fields only; no extrapolation.
+    growth = []
+    for key in ("revenue_growth", "earnings_growth", "eps_growth"):
+        value = _equity_percent(f.get(key))
+        if value is not None:
+            growth.append(_equity_band_score(value, [(-10, 10), (0, 25), (5, 45), (10, 65), (20, 82), (35, 93), (None, 98)]))
+    if growth:
+        components["growth_earnings"] = round(sum(growth) / len(growth), 1)
+        metric_counts["growth_earnings"] = len(growth)
+
+    # Technical momentum: trend alignment, RSI, MACD and relative volume.
+    momentum = []
+    price = _equity_num(t.get("last_price"))
+    ema20 = _equity_num(t.get("ema20"))
+    ema50 = _equity_num(t.get("ema50"))
+    ema200 = _equity_num(t.get("ema200"))
+    if ema20 is not None and ema50 is not None:
+        if price is not None and ema200 is not None:
+            momentum.append(95 if price > ema20 > ema50 > ema200 else 75 if price > ema20 > ema50 else 20 if price < ema20 < ema50 < ema200 else 45)
+        elif price is not None:
+            momentum.append(85 if price > ema20 > ema50 else 25 if price < ema20 < ema50 else 55)
+        else:
+            momentum.append(75 if ema20 > ema50 else 30)
+    rsi = _equity_num(t.get("rsi14", t.get("rsi")))
+    if rsi is not None:
+        momentum.append(90 if 52 <= rsi <= 68 else 75 if 45 <= rsi < 52 or 68 < rsi <= 75 else 45 if 35 <= rsi < 45 or 75 < rsi <= 82 else 20)
+    macd_hist = _equity_num(t.get("macd_histogram"))
+    if macd_hist is not None:
+        momentum.append(80 if macd_hist > 0 else 30)
+    relvol = _equity_num(t.get("relative_volume20", t.get("relative_volume")))
+    if relvol is not None:
+        momentum.append(90 if 1.5 <= relvol <= 3.0 else 75 if 1.0 <= relvol < 1.5 else 55 if 0.8 <= relvol < 1.0 else 35 if relvol < 0.8 else 65)
+    if momentum:
+        components["technical_momentum"] = round(sum(momentum) / len(momentum), 1)
+        metric_counts["technical_momentum"] = len(momentum)
+
+    # Valuation is a broad screening heuristic, not sector-adjusted fair value.
+    valuation = []
+    pe = _equity_num(f.get("trailing_pe", f.get("pe", f.get("trailingPE"))))
+    forward_pe = _equity_num(f.get("forward_pe", f.get("forwardPE")))
+    if pe is not None and pe > 0:
+        valuation.append(_equity_band_score(pe, [(12, 95), (20, 85), (30, 70), (45, 50), (65, 30), (None, 15)]))
+    if forward_pe is not None and forward_pe > 0 and pe is not None and pe > 0:
+        valuation.append(85 if forward_pe < pe * 0.9 else 65 if forward_pe <= pe * 1.05 else 35)
+    if valuation:
+        components["valuation"] = round(sum(valuation) / len(valuation), 1)
+        metric_counts["valuation"] = len(valuation)
+
+    # Risk: lower realised range and beta are generally scored more favourably.
+    risk = []
+    atr_pct = _equity_num(t.get("atr_pct"))
+    if atr_pct is not None:
+        risk.append(_equity_band_score(atr_pct, [(1, 90), (2, 80), (3.5, 65), (5, 45), (None, 20)]))
+    beta = _equity_num(f.get("beta"))
+    if beta is not None:
+        risk.append(_equity_band_score(beta, [(0.6, 90), (0.9, 80), (1.2, 65), (1.5, 45), (None, 25)]))
+    if risk:
+        components["risk_volatility"] = round(sum(risk) / len(risk), 1)
+        metric_counts["risk_volatility"] = len(risk)
+
+    # Institutional ownership changes are not available in the current provider
+    # pipeline. Keep the component explicitly unavailable rather than guessing.
+    available_weight = sum(_EQUITY_SCORE_WEIGHTS[k] for k in components)
+    score = None
+    if available_weight:
+        score = round(sum(components[k] * _EQUITY_SCORE_WEIGHTS[k] for k in components) / available_weight, 1)
+    label = ("Strong" if score >= 80 else "Positive" if score >= 65 else
+             "Neutral" if score >= 50 else "Weak" if score >= 35 else "Very weak") if score is not None else "Insufficient data"
+    expected_metrics = {
+        "fundamental_quality": 4, "growth_earnings": 3, "technical_momentum": 4,
+        "valuation": 2, "institutional_activity": 1, "risk_volatility": 2,
+    }
+    coverage_pct = sum(
+        _EQUITY_SCORE_WEIGHTS[key] * min(metric_counts.get(key, 0) / expected_metrics[key], 1.0)
+        for key in _EQUITY_SCORE_WEIGHTS
+    )
+    return {
+        "score": score,
+        "classification": label,
+        "coverage_pct": round(coverage_pct, 1),
+        "available_component_weight_pct": round(available_weight, 1),
+        "components": {
+            key: {"score": components.get(key), "weight_pct": weight,
+                  "metrics_available": metric_counts.get(key, 0),
+                  "metrics_expected": expected_metrics[key],
+                  "status": "Available" if key in components else "Unavailable"}
+            for key, weight in _EQUITY_SCORE_WEIGHTS.items()
+        },
+        "methodology_note": "Available components are reweighted to 100%. Missing components are excluded, not scored as zero. Institutional activity is not yet integrated. Valuation is a broad PE heuristic, not sector-adjusted.",
+        "confidence": "Higher" if coverage_pct >= 70 else "Moderate" if coverage_pct >= 45 else "Limited",
+    }
+
+def _equity_research_tables():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS equity_signal_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot_date TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            horizon TEXT NOT NULL,
+            intelligence_score REAL,
+            coverage_pct REAL NOT NULL DEFAULT 0,
+            last_price REAL,
+            classification TEXT,
+            components_json TEXT NOT NULL,
+            source TEXT,
+            as_of TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(snapshot_date, symbol, horizon)
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_equity_signal_symbol_date ON equity_signal_history(symbol, snapshot_date DESC)")
+
+def _equity_save_signal(symbol, horizon, row, intelligence):
+    try:
+        _equity_research_tables()
+        now = datetime.now(IST)
+        with _db() as c:
+            c.execute("""INSERT INTO equity_signal_history
+                (snapshot_date,symbol,horizon,intelligence_score,coverage_pct,last_price,
+                 classification,components_json,source,as_of,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(snapshot_date,symbol,horizon) DO UPDATE SET
+                 intelligence_score=excluded.intelligence_score,
+                 coverage_pct=excluded.coverage_pct,last_price=excluded.last_price,
+                 classification=excluded.classification,components_json=excluded.components_json,
+                 source=excluded.source,as_of=excluded.as_of,created_at=excluded.created_at""",
+                (now.date().isoformat(), symbol, horizon, intelligence.get("score"),
+                 intelligence.get("coverage_pct", 0), row.get("last_price"),
+                 intelligence.get("classification"), json.dumps(intelligence.get("components", {})),
+                 row.get("source"), row.get("as_of"), now.isoformat()))
+    except Exception as exc:
+        # Research display must remain available if the optional history table
+        # cannot be written; surface the issue through application logs.
+        print(f"[equity-intelligence] signal history write failed: {type(exc).__name__}: {str(exc)[:160]}")
+
+def _equity_fundamentals_cached(symbol, last_price=None, force=False):
+    now = time.time()
+    with _EQUITY_LOCK:
+        cache = _EQUITY_CACHE.setdefault("fundamentals", {})
+        item = cache.get(symbol)
+        if item and not force and now - item[0] < 3600:
+            return item[1]
+    try:
+        result = _equity_fundamentals(symbol, last_price)
+    except Exception as exc:
+        result = {"provider_status": "Unavailable", "provider_error": str(exc)[:180]}
+    with _EQUITY_LOCK:
+        _EQUITY_CACHE.setdefault("fundamentals", {})[symbol] = (now, result)
+    return result
+
+def _equity_intelligence_payload(period="next_day", sector="all", refresh=False):
+    period = str(period or "next_day").lower()
+    sector = str(sector or "all")
+    cache_key = f"{period}:{sector.lower()}"
+    now = time.time()
+    with _EQUITY_LOCK:
+        cache = _EQUITY_CACHE.setdefault("intelligence", {})
+        cached = cache.get(cache_key)
+        if cached and not refresh and now - cached[0] < 1800:
+            return cached[1]
+
+    base = customer_equity_scan(period, sector, refresh, {})
+    candidates = list(base.get("rows") or [])[:18]
+    def enrich(row):
+        symbol = row["symbol"]
+        fundamentals = _equity_fundamentals_cached(symbol, row.get("last_price"), force=refresh)
+        technicals = {
+            "last_price": row.get("last_price"), "trend": row.get("trend"),
+            "rsi14": row.get("rsi"), "relative_volume20": row.get("relative_volume"),
+            "ema20": row.get("ema20"), "ema50": row.get("ema50"),
+            "ema200": row.get("ema200"), "macd_histogram": row.get("macd_histogram"),
+            "atr_pct": row.get("atr_pct"),
+        }
+        # Scanner rows contain the summary indicators; fetch a stock payload only
+        # when the stock detail cache is not already populated.
+        with _EQUITY_LOCK:
+            stock_cached = _EQUITY_CACHE.get("stock", {}).get(symbol)
+        if stock_cached and stock_cached[0] and isinstance(stock_cached[1], dict):
+            technicals = stock_cached[1].get("technicals") or technicals
+            technicals["last_price"] = row.get("last_price")
+        intelligence = _equity_intelligence_score(technicals, fundamentals)
+        enriched = dict(row)
+        enriched.update({
+            "intelligence_score": intelligence.get("score"),
+            "intelligence_classification": intelligence.get("classification"),
+            "data_coverage_pct": intelligence.get("coverage_pct"),
+            "score_components": intelligence.get("components"),
+            "score_confidence": intelligence.get("confidence"),
+            "fundamentals_status": fundamentals.get("provider_status", fundamentals.get("source", "Unknown")),
+        })
+        _equity_save_signal(symbol, period, enriched, intelligence)
+        return enriched
+
+    rows = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(enrich, row): row.get("symbol") for row in candidates}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                rows.append(future.result())
+            except Exception as exc:
+                errors.append(f"{futures[future]}: {type(exc).__name__}: {str(exc)[:100]}")
+    rows.sort(key=lambda x: (x.get("intelligence_score") is not None,
+                             x.get("intelligence_score") if x.get("intelligence_score") is not None else -1),
+              reverse=True)
+    payload = dict(base)
+    payload.update({
+        "rows": rows,
+        "intelligence_method": "Technical preselection followed by fundamental enrichment of up to 18 candidates",
+        "research_coverage_note": "The current release enriches the top 18 technical candidates. The institutional-activity component is unavailable until a verified shareholding data source is integrated.",
+        "enrichment_failed": len(errors),
+        "enrichment_errors": errors[:5],
+        "score_weights": _EQUITY_SCORE_WEIGHTS,
+    })
+    with _EQUITY_LOCK:
+        _EQUITY_CACHE.setdefault("intelligence", {})[cache_key] = (now, payload)
+    return payload
+
+def _equity_signal_history(symbol, limit=30):
+    symbol = str(symbol or "").upper().strip()
+    _equity_research_tables()
+    limit = max(1, min(int(limit), 100))
+    with _db() as c:
+        rows = c.execute("""SELECT snapshot_date,symbol,horizon,intelligence_score,coverage_pct,
+            last_price,classification,components_json,source,as_of
+            FROM equity_signal_history WHERE symbol=? ORDER BY snapshot_date DESC LIMIT ?""",
+            (symbol, limit)).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try: item["components"] = json.loads(item.pop("components_json") or "{}")
+        except Exception: item["components"] = {}
+        result.append(item)
+    return {"symbol": symbol, "count": len(result), "rows": result}
+
+@app.get("/api/customer/equity/intelligence")
+def customer_equity_intelligence(period: str="next_day", sector: str="all", refresh: bool=False,
+                                 _: dict=Depends(_customer_auth)):
+    try:
+        return _equity_intelligence_payload(period, sector, refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Equity intelligence unavailable: {str(exc)[:240]}")
+
+@app.get("/api/equity/intelligence")
+def admin_equity_intelligence(period: str="next_day", sector: str="all", refresh: bool=False,
+                              _: str=Depends(_auth)):
+    try:
+        return _equity_intelligence_payload(period, sector, refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Equity intelligence unavailable: {str(exc)[:240]}")
+
+@app.get("/api/customer/equity/history/{symbol}")
+def customer_equity_history(symbol: str, limit: int=30, _: dict=Depends(_customer_auth)):
+    try:
+        return _equity_signal_history(symbol, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Equity signal history unavailable: {str(exc)[:180]}")
+
+@app.get("/api/equity/history/{symbol}")
+def admin_equity_history(symbol: str, limit: int=30, _: str=Depends(_auth)):
+    try:
+        return _equity_signal_history(symbol, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Equity signal history unavailable: {str(exc)[:180]}")
 
 
 # ---------------------------------------------------------------------------
