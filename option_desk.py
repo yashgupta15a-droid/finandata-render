@@ -14,6 +14,7 @@ import copy_trading
 IST = ZoneInfo("Asia/Kolkata")
 NIFTY_KEY = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50")
 BANKNIFTY_KEY = os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+SENSEX_KEY = os.getenv("SENSEX_INSTRUMENT_KEY", "BSE_INDEX|SENSEX")
 GOLDM_SYMBOL = "GOLDM"
 MAX_LOTS = max(1, int(os.getenv("MANUAL_TRADE_MAX_LOTS", "1")))
 PREVIEW_SECONDS = max(30, int(os.getenv("MANUAL_TRADE_PREVIEW_SECONDS", "90")))
@@ -69,9 +70,11 @@ def _underlying(symbol):
         return "NIFTY", NIFTY_KEY
     if s in ("BANKNIFTY", "BANKNIFTY50", "BANKNIFTYINDEX"):
         return "BANKNIFTY", BANKNIFTY_KEY
+    if s in ("SENSEX", "BSESENSEX"):
+        return "SENSEX", SENSEX_KEY
     if s in ("GOLDM", "GOLDMINI", "GOLDMINI FUT"):
         return GOLDM_SYMBOL, "MCX_FO|GOLDM"
-    raise DeskError("Supported underlyings are NIFTY, BANKNIFTY and GOLDM (MCX Gold Mini).")
+    raise DeskError("Supported underlyings are NIFTY, BANKNIFTY, SENSEX and GOLDM (MCX Gold Mini).")
 
 
 def _up_get(path, params=None):

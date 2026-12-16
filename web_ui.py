@@ -754,8 +754,8 @@ def customer_ticker(_: dict = Depends(_customer_auth)):
 def customer_chain(symbol: str = "NIFTY", expiry: str = "",
                    _: dict = Depends(_customer_auth)):
     symbol = str(symbol or "NIFTY").upper().replace(" ", "")
-    if symbol not in ("NIFTY", "BANKNIFTY"):
-        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
+    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY, BANKNIFTY and SENSEX.")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry or ""):
         raise HTTPException(status_code=400, detail="Choose a valid expiry date first.")
     sym, _key, _contracts, rows = option_desk._chain(symbol, expiry)
@@ -2521,15 +2521,17 @@ def _customer_technical_indicators(candles, volume_candles=None):
 
 @app.get("/api/market")
 def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth)):
-    """Read-only NIFTY/BANK NIFTY chart, LTP and expanded technical indicators from Upstox."""
+    """Read-only NIFTY/BANK NIFTY/SENSEX chart, LTP and technical indicators from Upstox."""
     symbol = symbol.upper().replace(" ", "")
-    if symbol not in ("NIFTY", "BANKNIFTY"):
-        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY and BANKNIFTY.")
+    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY, BANKNIFTY and SENSEX.")
     if interval not in (1, 5, 15):
         raise HTTPException(status_code=400, detail="Chart interval must be 1, 5 or 15 minutes.")
     try:
         import main as market_service
-        key = os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank")
+        key = (os.getenv("NIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50") if symbol == "NIFTY" else
+               os.getenv("BANKNIFTY_INSTRUMENT_KEY", "NSE_INDEX|Nifty Bank") if symbol == "BANKNIFTY" else
+               os.getenv("SENSEX_INSTRUMENT_KEY", "BSE_INDEX|SENSEX"))
         intraday_raw = market_service.fetch_candles(key, interval) or []
         # Pull recent historical minute candles as well as today's intraday feed.
         # This gives longer lookbacks for EMA-200/ADX without changing the chart interval.
@@ -2564,11 +2566,13 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
         # NIFTY index candles generally carry zero volume. Fetch matching futures
         # candles and align volume by timestamp. Spot OHLC remains the price series.
-        futures_key = (getattr(market_service, "NIFTY_FUT_KEY", "") if symbol == "NIFTY"
-                       else getattr(market_service, "BANKNIFTY_FUT_KEY", ""))
+        futures_key = (getattr(market_service, "NIFTY_FUT_KEY", "") if symbol == "NIFTY" else
+                       getattr(market_service, "BANKNIFTY_FUT_KEY", "") if symbol == "BANKNIFTY" else
+                       os.getenv("SENSEX_FUTURES_INSTRUMENT_KEY", "").strip())
         if not futures_key:
-            futures_key = os.getenv("NIFTY_FUTURES_INSTRUMENT_KEY" if symbol == "NIFTY"
-                                    else "BANKNIFTY_FUTURES_INSTRUMENT_KEY", "").strip()
+            futures_key = os.getenv("NIFTY_FUTURES_INSTRUMENT_KEY" if symbol == "NIFTY" else
+                                    "BANKNIFTY_FUTURES_INSTRUMENT_KEY" if symbol == "BANKNIFTY" else
+                                    "SENSEX_FUTURES_INSTRUMENT_KEY", "").strip()
         volume_lookup = {}
         futures_candle_count = 0
         if futures_key:
@@ -2619,6 +2623,230 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
     except Exception as exc:
         return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                 "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
+
+
+# Public market-only derivatives intelligence. Participant reports are NSE EOD
+# snapshots; option-chain values are live broker snapshots. No account positions
+# or customer-specific broker data are used by these endpoints.
+_PARTICIPANT_CACHE = {"at": 0.0, "payload": None}
+_PARTICIPANT_LOCK = threading.Lock()
+
+
+def _participant_number(row, *names):
+    normal = {re.sub(r"[^a-z0-9]", "", str(k).lower()): v for k, v in row.items()}
+    for name in names:
+        key = re.sub(r"[^a-z0-9]", "", name.lower())
+        if key in normal:
+            try:
+                return float(str(normal[key]).replace(",", "").strip() or 0)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
+def _parse_participant_csv(raw, report_date):
+    text = raw.decode("utf-8-sig", errors="replace") if isinstance(raw, bytes) else str(raw)
+    rows = list(csv.reader(text.splitlines()))
+    header_at = None
+    for i, row in enumerate(rows):
+        compact = {re.sub(r"[^a-z0-9]", "", x.lower()) for x in row}
+        if "clienttype" in compact and "futureindexlong" in compact:
+            header_at = i
+            break
+    if header_at is None:
+        raise ValueError("NSE participant report did not contain the expected participant-wise OI columns.")
+    headers = [x.strip().lstrip("\ufeff") for x in rows[header_at]]
+    parsed = []
+    for values in rows[header_at + 1:]:
+        if not values or not any(str(v).strip() for v in values):
+            continue
+        item = dict(zip(headers, values))
+        label = str(item.get("Client Type", "")).strip().upper()
+        aliases = {"FII": ("FII", "FII/FPI", "FOREIGN INSTITUTIONAL INVESTORS"),
+                   "PRO": ("PRO", "PROPRIETARY"),
+                   "CLIENT": ("CLIENT", "CLIENTS", "RETAIL")}
+        category = next((key for key, vals in aliases.items() if label in vals), None)
+        if not category:
+            continue
+        fi_l = _participant_number(item, "Future Index Long")
+        fi_s = _participant_number(item, "Future Index Short")
+        call_l = _participant_number(item, "Option Index Call Long")
+        put_l = _participant_number(item, "Option Index Put Long")
+        call_s = _participant_number(item, "Option Index Call Short")
+        put_s = _participant_number(item, "Option Index Put Short")
+        parsed.append({
+            "participant": category,
+            "label": "Client / Retail proxy" if category == "CLIENT" else category,
+            "future_index_long": fi_l, "future_index_short": fi_s,
+            "future_index_net": fi_l - fi_s,
+            "option_index_call_long": call_l, "option_index_put_long": put_l,
+            "option_index_call_short": call_s, "option_index_put_short": put_s,
+            "option_index_bullish": call_l + put_s,
+            "option_index_bearish": put_l + call_s,
+            "option_index_net_bias": (call_l + put_s) - (put_l + call_s),
+            "option_index_total_long": call_l + put_l,
+            "option_index_total_short": call_s + put_s,
+            "future_stock_long": _participant_number(item, "Future Stock Long"),
+            "future_stock_short": _participant_number(item, "Future Stock Short"),
+        })
+    if not parsed:
+        raise ValueError("NSE participant report was downloaded but FII, PRO and Client rows were not found.")
+    return {"report_date": report_date, "rows": parsed,
+            "source": "NSE participant-wise open-interest report",
+            "note": "Daily exchange-reported positions. Client is a broad client category and only a retail proxy; it is not a pure retail-only classification."}
+
+
+def _participant_report(force=False):
+    now_ts = time.time()
+    with _PARTICIPANT_LOCK:
+        cached = _PARTICIPANT_CACHE.get("payload")
+        if cached and not force and now_ts - _PARTICIPANT_CACHE.get("at", 0) < 900:
+            return cached
+        errors = []
+        today = datetime.now(IST).date()
+        report = None
+        # Probe recent report dates concurrently so an unpublished weekend/holiday
+        # file cannot make the dashboard wait through a sequence of network timeouts.
+        report_days = [today - timedelta(days=offset) for offset in range(0, 8)]
+        report_days = [day for day in report_days if day.weekday() < 5]
+        def _download_participant_day(day):
+            stamp = day.strftime("%d%m%Y")
+            url = f"https://archives.nseindia.com/content/nsccl/fao_participant_oi_{stamp}.csv"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                "Accept": "text/csv,text/plain,*/*", "Referer": "https://www.nseindia.com/market-data/participant-wise-open-interest"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                raw = response.read()
+            return _parse_participant_csv(raw, day.isoformat())
+        successes = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            futures = {pool.submit(_download_participant_day, day): day for day in report_days}
+            for future in concurrent.futures.as_completed(futures):
+                day = futures[future]
+                try:
+                    successes.append(future.result())
+                except Exception as exc:
+                    errors.append(f"{day.isoformat()}: {type(exc).__name__}")
+        if successes:
+            report = max(successes, key=lambda x: x["report_date"])
+        if report is None:
+            report = {"report_date": None, "rows": [], "source": "NSE participant-wise open-interest report",
+                      "error": "Latest NSE participant-wise report could not be retrieved. " + "; ".join(errors[-3:]),
+                      "note": "FII / PRO / Client positioning is an end-of-day exchange report, not live intraday data."}
+        else:
+            with _db() as c:
+                c.execute("""CREATE TABLE IF NOT EXISTS market_participant_daily (
+                    report_date TEXT NOT NULL, participant TEXT NOT NULL, payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, PRIMARY KEY(report_date, participant))""")
+                for row in report["rows"]:
+                    c.execute("INSERT OR REPLACE INTO market_participant_daily(report_date,participant,payload,updated_at) VALUES(?,?,?,?)",
+                              (report["report_date"], row["participant"], json.dumps(row), datetime.now(IST).isoformat()))
+        with _db() as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS market_participant_daily (
+                report_date TEXT NOT NULL, participant TEXT NOT NULL, payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL, PRIMARY KEY(report_date, participant))""")
+            hist = c.execute("SELECT report_date,participant,payload FROM market_participant_daily ORDER BY report_date DESC LIMIT 180").fetchall()
+        history = {}
+        for item in hist:
+            history.setdefault(item["report_date"], {})[item["participant"]] = json.loads(item["payload"])
+        report["history"] = [{"date": d, "rows": list(v.values())} for d, v in sorted(history.items())]
+        report["as_of"] = datetime.now(IST).isoformat()
+        _PARTICIPANT_CACHE.update({"at": now_ts, "payload": report})
+        return report
+
+
+def _market_intelligence_payload(symbol="NIFTY", expiry="", force=False):
+    symbol = str(symbol or "NIFTY").upper().replace(" ", "")
+    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        raise HTTPException(status_code=400, detail="Supported symbols: NIFTY, BANKNIFTY and SENSEX.")
+    participant = _participant_report(force=force)
+    market = market_data(symbol=symbol, interval=15, _=None)
+    if market.get("error"):
+        market = {**market, "market_data_status": "UNAVAILABLE"}
+    else:
+        market["market_data_status"] = "OK"
+    chain_payload = None
+    chain_error = None
+    selected_expiry = expiry
+    try:
+        _sym, _key, expiry_dates, _contracts = option_desk.expiries(symbol)
+        if selected_expiry not in expiry_dates:
+            selected_expiry = expiry_dates[0]
+        chain_payload = customer_chain(symbol=symbol, expiry=selected_expiry, _={})
+    except Exception as exc:
+        chain_error = f"{type(exc).__name__}: {str(exc)[:220]}"
+    chain = []
+    totals = {"call_oi": 0.0, "put_oi": 0.0, "call_volume": 0.0, "put_volume": 0.0,
+              "call_oi_change": None, "put_oi_change": None}
+    spot = (chain_payload or {}).get("spot") or market.get("ltp")
+    if chain_payload:
+        for item in chain_payload.get("rows", []):
+            ce, pe = item.get("ce") or {}, item.get("pe") or {}
+            strike = float(item.get("strike") or 0)
+            row = {"strike": strike, "call_oi": float(ce.get("oi") or ce.get("open_interest") or 0),
+                   "put_oi": float(pe.get("oi") or pe.get("open_interest") or 0),
+                   "call_volume": float(ce.get("volume") or 0), "put_volume": float(pe.get("volume") or 0),
+                   "call_oi_change": ce.get("oi_change"), "put_oi_change": pe.get("oi_change"),
+                   "call_ltp": ce.get("ltp", ce.get("last_price")), "put_ltp": pe.get("ltp", pe.get("last_price"))}
+            for k in totals:
+                if row[k] is not None:
+                    totals[k] = (float(totals[k] or 0) + float(row[k] or 0)) if "change" in k else float(totals[k] or 0) + float(row[k] or 0)
+            chain.append(row)
+    pcr = totals["put_oi"] / totals["call_oi"] if totals["call_oi"] else None
+    max_call = max(chain, key=lambda x: x["call_oi"], default=None)
+    max_put = max(chain, key=lambda x: x["put_oi"], default=None)
+    if max_call and max_call["call_oi"] <= 0:
+        max_call = None
+    if max_put and max_put["put_oi"] <= 0:
+        max_put = None
+    max_pain = None
+    if chain and sum(x["call_oi"] + x["put_oi"] for x in chain) > 0:
+        payouts = []
+        for candidate in chain:
+            settlement = candidate["strike"]
+            payout = sum(x["call_oi"] * max(settlement - x["strike"], 0) +
+                         x["put_oi"] * max(x["strike"] - settlement, 0) for x in chain)
+            payouts.append((payout, settlement))
+        max_pain = min(payouts)[1]
+    support = max((x for x in chain if spot and x["strike"] <= float(spot) and x["put_oi"] > 0), key=lambda x: x["put_oi"], default=None)
+    resistance = max((x for x in chain if spot and x["strike"] >= float(spot) and x["call_oi"] > 0), key=lambda x: x["call_oi"], default=None)
+    levels = market.get("levels") or {}
+    tech = market.get("technicals") or {}
+    bullish_trigger = (resistance or {}).get("strike") or levels.get("r1")
+    bearish_trigger = (support or {}).get("strike") or levels.get("s1")
+    scenarios = {
+        "bullish": {"condition": f"Sustain above {bullish_trigger:,.2f}" if bullish_trigger else "Break and sustain above the next confirmed resistance",
+                    "targets": [levels.get("r1"), levels.get("r2")],
+                    "invalidation": bearish_trigger,
+                    "basis": "Upside confirmation requires price acceptance above resistance with supportive futures/option positioning."},
+        "bearish": {"condition": f"Break and sustain below {bearish_trigger:,.2f}" if bearish_trigger else "Break below the next confirmed support",
+                    "targets": [levels.get("s1"), levels.get("s2")],
+                    "invalidation": bullish_trigger,
+                    "basis": "Downside confirmation requires price acceptance below support with supportive futures/option positioning."}}
+    return {"symbol": symbol, "expiry": selected_expiry, "spot": spot, "market": market,
+            "participant": participant, "option": {"rows": chain, **totals, "pcr": pcr,
+            "max_call_oi_strike": (max_call or {}).get("strike"),
+            "max_put_oi_strike": (max_put or {}).get("strike"), "max_pain": max_pain,
+            "support_by_put_oi": (support or {}).get("strike"),
+            "resistance_by_call_oi": (resistance or {}).get("strike"),
+            "status": "OK" if chain else "UNAVAILABLE", "error": chain_error,
+            "as_of": (chain_payload or {}).get("as_of")},
+            "levels": levels, "technicals": tech, "scenarios": scenarios,
+            "next_session_note": "Next-session levels are derived from the latest completed daily candle and current option-chain OI snapshot. Recheck after the next market open; these are scenarios, not predictions.",
+            "as_of": datetime.now(IST).isoformat()}
+
+
+@app.get("/api/market-intelligence")
+def market_intelligence(symbol: str = "NIFTY", expiry: str = "", refresh: bool = False,
+                        _: str = Depends(_auth)):
+    return _market_intelligence_payload(symbol, expiry, refresh)
+
+
+@app.get("/api/customer/market-intelligence")
+def customer_market_intelligence(symbol: str = "NIFTY", expiry: str = "", refresh: bool = False,
+                                 _: dict = Depends(_customer_auth)):
+    # Market-only allowlist: no account, broker, margin, P&L or position data.
+    return _market_intelligence_payload(symbol, expiry, refresh)
 
 
 @app.get("/api/risk")
@@ -5651,6 +5879,21 @@ def customer_nifty_daily_history(symbol: str = "NIFTY", customer: dict = Depends
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)[:500])
+
+
+
+@app.get("/derivatives")
+def admin_derivatives_intelligence_page(request: Request):
+    token = request.cookies.get("finandata_session")
+    if not _mobile_username_from_token(token):
+        return RedirectResponse("/login", status_code=303)
+    return FileResponse(STATIC_DIR / "derivatives_intelligence.html", media_type="text/html",
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
+
+@app.get("/customer/derivatives")
+def customer_derivatives_intelligence_page(_: dict = Depends(_customer_auth)):
+    return FileResponse(STATIC_DIR / "derivatives_intelligence.html", media_type="text/html",
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
 
 @app.get("/customer/backtest")
