@@ -104,6 +104,39 @@
 </div><span class="chart-help">Mouse wheel or Zoom buttons: zoom · Drag: pan · Horizontal line / Trendline: draw · Undo/Clear: edit annotations</span>
 </div>
 <div class="chartbox" id="niftyChart"><div class="empty">Loading NIFTY candles…</div></div><div class="footerhint" id="niftyChartTime">Market data is broker-sourced; last update pending.</div></div>
+
+<div class="card" id="finandataTradingViewNifty-card" style="margin-top:14px">
+  <div class="sectiontitle">
+    <div><h3>TradingView · NIFTY 50</h3><small class="muted">Independent TradingView chart · NSE:NIFTY · Candlesticks · Read-only</small></div>
+    <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer" class="btn">Open in TradingView ↗</a>
+  </div>
+  <div class="tradingview-widget-container" style="width:100%;height:520px;min-height:420px">
+    <div class="tradingview-widget-container__widget" style="width:100%;height:calc(100% - 32px)"></div>
+    <div class="tradingview-widget-copyright" style="font-size:11px;text-align:center;padding:5px">
+      <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer">NIFTY 50 chart</a> by TradingView
+    </div>
+    <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
+    {
+      "autosize": true,
+      "symbol": "NSE:NIFTY",
+      "interval": "5",
+      "timezone": "Asia/Kolkata",
+      "theme": "dark",
+      "style": "1",
+      "locale": "en",
+      "withdateranges": true,
+      "hide_side_toolbar": false,
+      "allow_symbol_change": true,
+      "save_image": true,
+      "details": true,
+      "hotlist": false,
+      "calendar": false,
+      "support_host": "https://www.tradingview.com"
+    }
+    </script>
+  </div>
+  <div class="footerhint">This is a separate TradingView embed. Your existing Finandata / Upstox chart remains unchanged. TradingView data availability, delay and intraday intervals depend on TradingView's exchange entitlements.</div>
+</div>
 <div class="card"><div class="sectiontitle"><h3>NIFTY technical snapshot</h3><span class="badge" id="niftyTrend">—</span></div>
 <div class="metricgrid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
 <div class="metric"><small>EMA 20</small><b id="niftyEma20">—</b></div><div class="metric"><small>EMA 50</small><b id="niftyEma50">—</b></div><div class="metric"><small>EMA 200</small><b id="niftyEma200">—</b></div><div class="metric"><small>RSI 14</small><b id="niftyRsi">—</b></div><div class="metric"><small>VWAP</small><b id="niftyVwap">—</b></div><div class="metric"><small>ADX 14</small><b id="niftyAdx">—</b></div><div class="metric"><small>ATR 14</small><b id="niftyAtr">—</b></div><div class="metric"><small>Relative volume</small><b id="niftyRelVol">—</b></div></div>

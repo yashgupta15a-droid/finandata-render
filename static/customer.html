@@ -218,7 +218,40 @@ body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),v
 </div>
 <div class="card customer-oi-link"><div class="sectiontitle"><div><h3>Options market analysis</h3><small class="muted">Live CE/PE option chain, Greeks, OI and volume</small></div><button class="btn" data-goto="chain">Open Option Chain →</button></div><div class="footerhint">Open the Option Chain workspace to inspect available expiries, strikes, CE/PE quotes, open interest and Greeks. OI change history is shown only where the customer data service provides it.</div></div>
 </section>
-<section class="page" id="page-charts"><div class="heading"><div><h1>Market Charts & Technicals</h1><p>Read-only price charts and technical indicators.</p></div><div class="controls"><select class="select" id="chartSymbol"><option value="NIFTY">NIFTY 50</option><option value="BANKNIFTY">BANK NIFTY</option></select><select class="select" id="chartInterval"><option value="5">5 min</option><option value="1">1 min</option><option value="15">15 min</option></select><button class="btn" id="loadChart">Update chart</button></div></div><div class="grid"><div class="card span-12"><div class="row"><h3 id="chartTitle">NIFTY 50</h3><div class="metric gold" id="chartLtp">—</div></div><svg id="mainChart" class="chart" viewBox="0 0 1100 300" preserveAspectRatio="none"></svg><div class="sub" id="chartStamp"></div></div><div class="card span-12"><div class="sectiontitle"><div><h3>NIFTY · 10-Year Daily History</h3><div class="sub">10 years of daily OHLC, opening gap, intraday range and close-to-close return from your Upstox Master account.</div></div><div class="controls"><select class="select" id="customerNiftyHistSymbol"><option value="NIFTY">NIFTY 50</option><option value="BANKNIFTY">BANK NIFTY</option></select><button class="btn" id="customerNiftyHistLoad">Load history</button><button class="btn" id="customerNiftyHistCsv">Download CSV</button></div></div><div class="statgrid" id="customerNiftyHistStats"><div class="stat"><label>Trading sessions</label><b>—</b></div><div class="stat"><label>Latest close</label><b>—</b></div><div class="stat"><label>10Y high</label><b>—</b></div><div class="stat"><label>10Y low</label><b>—</b></div></div><div class="sub" id="customerNiftyHistMeta" style="margin:12px 0">Load ten years of daily history.</div><svg id="customerNiftyHistChart" viewBox="0 0 1200 260" style="width:100%;height:260px;display:block"></svg><div class="history-filters" id="customerNfhFilters"><div style="grid-column:1/-1;font-weight:800;letter-spacing:.08em;font-size:12px;color:#d8b56d">FILTER DAILY STATISTICS</div>
+<section class="page" id="page-charts"><div class="heading"><div><h1>Market Charts & Technicals</h1><p>Read-only price charts and technical indicators.</p></div><div class="controls"><select class="select" id="chartSymbol"><option value="NIFTY">NIFTY 50</option><option value="BANKNIFTY">BANK NIFTY</option></select><select class="select" id="chartInterval"><option value="5">5 min</option><option value="1">1 min</option><option value="15">15 min</option></select><button class="btn" id="loadChart">Update chart</button></div></div><div class="grid"><div class="card span-12"><div class="row"><h3 id="chartTitle">NIFTY 50</h3><div class="metric gold" id="chartLtp">—</div></div><svg id="mainChart" class="chart" viewBox="0 0 1100 300" preserveAspectRatio="none"></svg><div class="sub" id="chartStamp"></div></div>
+<div class="card" id="finandataTradingViewCustomerNifty-card" style="margin-top:14px">
+  <div class="sectiontitle">
+    <div><h3>TradingView · NIFTY 50</h3><small class="muted">Independent TradingView chart · NSE:NIFTY · Candlesticks · Read-only</small></div>
+    <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer" class="btn">Open in TradingView ↗</a>
+  </div>
+  <div class="tradingview-widget-container" style="width:100%;height:520px;min-height:420px">
+    <div class="tradingview-widget-container__widget" style="width:100%;height:calc(100% - 32px)"></div>
+    <div class="tradingview-widget-copyright" style="font-size:11px;text-align:center;padding:5px">
+      <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer">NIFTY 50 chart</a> by TradingView
+    </div>
+    <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
+    {
+      "autosize": true,
+      "symbol": "NSE:NIFTY",
+      "interval": "5",
+      "timezone": "Asia/Kolkata",
+      "theme": "dark",
+      "style": "1",
+      "locale": "en",
+      "withdateranges": true,
+      "hide_side_toolbar": false,
+      "allow_symbol_change": true,
+      "save_image": true,
+      "details": true,
+      "hotlist": false,
+      "calendar": false,
+      "support_host": "https://www.tradingview.com"
+    }
+    </script>
+  </div>
+  <div class="footerhint">This is a separate TradingView embed. Your existing Finandata / Upstox chart remains unchanged. TradingView data availability, delay and intraday intervals depend on TradingView's exchange entitlements.</div>
+</div>
+<div class="card span-12"><div class="sectiontitle"><div><h3>NIFTY · 10-Year Daily History</h3><div class="sub">10 years of daily OHLC, opening gap, intraday range and close-to-close return from your Upstox Master account.</div></div><div class="controls"><select class="select" id="customerNiftyHistSymbol"><option value="NIFTY">NIFTY 50</option><option value="BANKNIFTY">BANK NIFTY</option></select><button class="btn" id="customerNiftyHistLoad">Load history</button><button class="btn" id="customerNiftyHistCsv">Download CSV</button></div></div><div class="statgrid" id="customerNiftyHistStats"><div class="stat"><label>Trading sessions</label><b>—</b></div><div class="stat"><label>Latest close</label><b>—</b></div><div class="stat"><label>10Y high</label><b>—</b></div><div class="stat"><label>10Y low</label><b>—</b></div></div><div class="sub" id="customerNiftyHistMeta" style="margin:12px 0">Load ten years of daily history.</div><svg id="customerNiftyHistChart" viewBox="0 0 1200 260" style="width:100%;height:260px;display:block"></svg><div class="history-filters" id="customerNfhFilters"><div style="grid-column:1/-1;font-weight:800;letter-spacing:.08em;font-size:12px;color:#d8b56d">FILTER DAILY STATISTICS</div>
  <div class="history-filter-field"><label for="cnfhFrom">From date</label><input type="date" id="cnfhFrom"></div>
  <div class="history-filter-field"><label for="cnfhTo">To date</label><input type="date" id="cnfhTo"></div>
  <div class="history-filter-field"><label for="cnfhGap">Opening gap</label><select id="cnfhGap"><option value="all">All sessions</option><option value="up">Gap up</option><option value="down">Gap down</option><option value="flat">Near flat (±0.10%)</option></select></div> <div class="history-filter-field"><label for="cnfhGapOp">Opening gap condition</label><select id="cnfhGapOp"><option value="any">Any gap</option><option value="gt">Greater than (&gt;)</option><option value="gte">Greater than or equal (≥)</option><option value="lt">Less than (&lt;)</option><option value="lte">Less than or equal (≤)</option><option value="between">Between</option></select></div>
