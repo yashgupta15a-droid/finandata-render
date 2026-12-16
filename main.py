@@ -157,11 +157,11 @@ def authorized(chat_id):
     except Exception:
         return False
 
-def up_get(path, params=None):
+def up_get(path, params=None, timeout=20):
     if not UPSTOX_TOKEN:
         raise RuntimeError("UPSTOX_ACCESS_TOKEN is not configured.")
     r = upstox_transport.request("GET", UP + path, headers={"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept":"application/json"},
-                                 params=params, timeout=20)
+                                 params=params, timeout=timeout)
     r.raise_for_status()
     j = r.json()
     if j.get("status") == "error":

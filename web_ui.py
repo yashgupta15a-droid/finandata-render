@@ -4343,8 +4343,9 @@ def start_background(db_path: str | None = None):
 
 
 _EQUITY_LOCK = threading.RLock()
+_EQUITY_INSTRUMENT_LOAD_LOCK = threading.Lock()
 
-_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "scan": {}, "stock": {}}
+_EQUITY_CACHE = {"universe_at": 0.0, "universe": [], "scan": {}, "stock": {}, "chart": {}, "fundamentals": {}, "intelligence": {}}
 
 _EQUITY_SEED = [
  "RELIANCE","HDFCBANK","ICICIBANK","SBIN","INFY","TCS","BHARTIARTL","ITC","LT","AXISBANK",
@@ -4405,7 +4406,7 @@ def _equity_universe(force=False):
     for url in urls:
         try:
             req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0 Finandata/10.0","Accept":"text/csv,*/*","Referer":"https://www.nseindia.com/"})
-            with urllib.request.urlopen(req, timeout=12) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 raw = r.read().decode("utf-8-sig", "replace")
             reader = csv.DictReader(raw.splitlines())
             for row in reader:
@@ -4435,27 +4436,38 @@ def _equity_universe(force=False):
     return result
 
 def _equity_upstox_instrument(symbol):
-    now=time.time()
+    """Load the large NSE instrument master once, even during concurrent scans."""
+    now = time.time()
     with _EQUITY_LOCK:
-        cached=_EQUITY_CACHE.get("instruments")
-        if cached and now-cached[0]<86400:
+        cached = _EQUITY_CACHE.get("instruments")
+        if cached and now - cached[0] < 86400:
             return cached[1].get(symbol)
-    url="https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
-    req=urllib.request.Request(url,headers={"User-Agent":"Finandata/10.0 equity-research"})
-    with urllib.request.urlopen(req,timeout=15) as response:
-        raw=gzip.decompress(response.read())
-    data=json.loads(raw.decode("utf-8","replace"))
-    rows=data if isinstance(data,list) else data.get("data",[])
-    mapped={}
-    for row in rows:
-        if not isinstance(row,dict): continue
-        ts=str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
-        seg=str(row.get("segment") or "").upper()
-        typ=str(row.get("instrument_type") or "").upper()
-        if ts and row.get("instrument_key") and (seg=="NSE_EQ" or typ in ("EQ","EQUITY")):
-            mapped[ts]=row
-    with _EQUITY_LOCK: _EQUITY_CACHE["instruments"]=(now,mapped)
-    return mapped.get(symbol)
+    # Without this lock, every scanner worker can download/decompress the full
+    # instrument master simultaneously when the cache is cold.
+    with _EQUITY_INSTRUMENT_LOAD_LOCK:
+        now = time.time()
+        with _EQUITY_LOCK:
+            cached = _EQUITY_CACHE.get("instruments")
+            if cached and now - cached[0] < 86400:
+                return cached[1].get(symbol)
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+        req = urllib.request.Request(url, headers={"User-Agent": "Finandata/10.0 equity-research"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            raw = gzip.decompress(response.read())
+        data = json.loads(raw.decode("utf-8", "replace"))
+        rows = data if isinstance(data, list) else data.get("data", [])
+        mapped = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ts = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").upper()
+            seg = str(row.get("segment") or "").upper()
+            typ = str(row.get("instrument_type") or "").upper()
+            if ts and row.get("instrument_key") and (seg == "NSE_EQ" or typ in ("EQ", "EQUITY")):
+                mapped[ts] = row
+        with _EQUITY_LOCK:
+            _EQUITY_CACHE["instruments"] = (now, mapped)
+        return mapped.get(symbol)
 
 def _equity_upstox_chart(symbol, range_value="1y"):
     import main as market_service
@@ -4466,7 +4478,7 @@ def _equity_upstox_chart(symbol, range_value="1y"):
     start=end-timedelta(days=370 if range_value=="1y" else 190)
     encoded=urllib.parse.quote(key,safe="")
     path=f"/v3/historical-candle/{encoded}/days/1/{end.isoformat()}/{start.isoformat()}"
-    payload=market_service.up_get(path)
+    payload=market_service.up_get(path, timeout=5)
     raw=payload.get("candles",[]) if isinstance(payload,dict) else []
     rows=[]
     for row in reversed(raw):
@@ -4482,42 +4494,72 @@ def _equity_upstox_chart(symbol, range_value="1y"):
         "last_price":rows[-1]["close"],"previous_close":rows[-2]["close"],
         "source":"Upstox historical daily candles"}
 
-def _equity_chart(symbol, range_value="1y"):
-    ticker = urllib.parse.quote(str(symbol).upper()+".NS", safe="")
-    errors=[]
-    for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
-        url=f"https://{host}/v8/finance/chart/{ticker}?range={range_value}&interval=1d&events=div%2Csplits"
+def _equity_chart(symbol, range_value="1y", force=False):
+    """Fetch and cache daily OHLCV so scanner and research reuse one price request."""
+    symbol = str(symbol or "").upper().strip()
+    cache_key = f"{symbol}:{range_value}"
+    now = time.time()
+    with _EQUITY_LOCK:
+        cached = _EQUITY_CACHE.setdefault("chart", {}).get(cache_key)
+        if cached and not force and now - cached[0] < 900:
+            return cached[1]
+
+    ticker = urllib.parse.quote(symbol + ".NS", safe="")
+    errors = []
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{ticker}?range={range_value}&interval=1d&events=div%2Csplits"
         try:
-            payload=_equity_fetch_json(url, timeout=12)
-            chart=payload.get("chart") or {}
-            if chart.get("error"): raise RuntimeError(str(chart["error"])[:140])
-            result=(chart.get("result") or [None])[0]
-            if not result: raise RuntimeError("No chart result returned")
-            stamps=result.get("timestamp") or []
-            quote=((result.get("indicators") or {}).get("quote") or [{}])[0]
-            adj=((result.get("indicators") or {}).get("adjclose") or [{}])
-            closes=quote.get("close") or []
-            rows=[]
-            for i,ts in enumerate(stamps):
-                vals={k:(quote.get(k) or [None]*len(stamps))[i] for k in ("open","high","low","close","volume")}
-                if vals["close"] is None: continue
+            payload = _equity_fetch_json(url, timeout=4)
+            chart = payload.get("chart") or {}
+            if chart.get("error"):
+                raise RuntimeError(str(chart["error"])[:140])
+            result = (chart.get("result") or [None])[0]
+            if not result:
+                raise RuntimeError("No chart result returned")
+            stamps = result.get("timestamp") or []
+            quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+            rows = []
+            for i, ts in enumerate(stamps):
+                vals = {k: (quote.get(k) or [None] * len(stamps))[i] for k in ("open", "high", "low", "close", "volume")}
+                if vals["close"] is None:
+                    continue
                 try:
-                    rows.append({"date":datetime.fromtimestamp(int(ts),IST).date().isoformat(),
-                        "time":datetime.fromtimestamp(int(ts),IST).isoformat(),
-                        "open":float(vals["open"] or vals["close"]),"high":float(vals["high"] or vals["close"]),
-                        "low":float(vals["low"] or vals["close"]),"close":float(vals["close"]),
-                        "volume":float(vals["volume"] or 0)})
-                except (TypeError,ValueError,OverflowError): continue
-            if len(rows)<2: raise RuntimeError("Insufficient daily candles returned")
-            meta=result.get("meta") or {}
-            return {"candles":rows,"meta":meta,"last_price":meta.get("regularMarketPrice") or rows[-1]["close"],
-                    "previous_close":meta.get("chartPreviousClose") or (rows[-2]["close"] if len(rows)>1 else None),
-                    "source":"Yahoo Finance chart · delayed/indicative"}
-        except Exception as exc: errors.append(f"{host}: {type(exc).__name__}: {str(exc)[:120]}")
+                    dt = datetime.fromtimestamp(int(ts), IST)
+                    rows.append({"date": dt.date().isoformat(), "time": dt.isoformat(),
+                        "open": float(vals["open"] or vals["close"]), "high": float(vals["high"] or vals["close"]),
+                        "low": float(vals["low"] or vals["close"]), "close": float(vals["close"]),
+                        "volume": float(vals["volume"] or 0)})
+                except (TypeError, ValueError, OverflowError, IndexError):
+                    continue
+            if len(rows) < 2:
+                raise RuntimeError("Insufficient daily candles returned")
+            meta = result.get("meta") or {}
+            result_payload = {"candles": rows, "meta": meta,
+                "last_price": meta.get("regularMarketPrice") or rows[-1]["close"],
+                "previous_close": meta.get("chartPreviousClose") or rows[-2]["close"],
+                "source": "Yahoo Finance chart · delayed/indicative"}
+            with _EQUITY_LOCK:
+                _EQUITY_CACHE.setdefault("chart", {})[cache_key] = (time.time(), result_payload)
+            return result_payload
+        except Exception as exc:
+            errors.append(f"{host}: {type(exc).__name__}: {str(exc)[:100]}")
+
     try:
-        return _equity_upstox_chart(symbol,range_value)
+        result_payload = _equity_upstox_chart(symbol, range_value)
+        with _EQUITY_LOCK:
+            _EQUITY_CACHE.setdefault("chart", {})[cache_key] = (time.time(), result_payload)
+        return result_payload
     except Exception as exc:
-        errors.append(f"Upstox fallback: {type(exc).__name__}: {str(exc)[:140]}")
+        errors.append(f"Upstox fallback: {type(exc).__name__}: {str(exc)[:120]}")
+
+    # Serve a recent stale cache rather than returning an empty page during a
+    # temporary provider outage. The timestamp is explicitly exposed to callers.
+    with _EQUITY_LOCK:
+        stale = _EQUITY_CACHE.setdefault("chart", {}).get(cache_key)
+    if stale:
+        fallback = dict(stale[1])
+        fallback["source"] = str(fallback.get("source") or "") + " · cached fallback"
+        return fallback
     raise RuntimeError("; ".join(errors))
 
 def _equity_rsi(values, period=14):
@@ -4596,7 +4638,7 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
         if query:
             path += "?" + query
         try:
-            return market_service.up_get(path)
+            return market_service.up_get(path, timeout=5)
         except Exception as exc:
             endpoint_errors.append(f"{endpoint}: {type(exc).__name__}: {str(exc)[:130]}")
             return {} if endpoint != "key-ratios" else []
@@ -4873,8 +4915,12 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
     universe={x["symbol"]:x for x in _equity_universe()}
     candidates=[s for s in _EQUITY_SEED if s in universe]
     if sector.lower()!="all": candidates=[s for s in candidates if _EQUITY_SECTORS.get(s,"Unclassified").lower()==sector.lower()]
+    # Scan a diversified liquid basket first; the directory remains searchable.
+    # A bounded batch avoids a single web request waiting on ~100 external calls.
+    candidates = candidates[:16]
+    scan_started = time.time()
     def one(sym):
-        ch=_equity_chart(sym,"6mo"); candles=ch["candles"]; tech=_equity_indicators(candles); info=universe[sym]
+        ch=_equity_chart(sym,"6mo",force=refresh); candles=ch["candles"]; tech=_equity_indicators(candles); info=universe[sym]
         ret=tech.get({"next_day":"return_1d","next_week":"return_1w","next_month":"return_1m"}[period])
         score=0.0
         if tech.get("trend")=="Bullish": score+=30
@@ -4886,14 +4932,20 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         if ret is not None: score+=max(-25,min(25,ret*2))
         return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":ch.get("last_price"),"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source")}
     rows=[]; errors=[]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures={pool.submit(one,s):s for s in candidates}
         for fut in concurrent.futures.as_completed(futures):
             try: rows.append(fut.result())
             except Exception as exc: errors.append(f"{futures[fut]}: {str(exc)[:100]}")
     rows.sort(key=lambda x:x.get("score",-999),reverse=True)
     if not rows: raise HTTPException(status_code=503,detail="Equity market history is unavailable for this scan. "+("; ".join(errors[:3]) or "No valid symbols returned."))
-    payload={"period":period,"sector":sector,"rows":rows,"scanned":len(candidates),"failed":len(errors),"source":"Yahoo Finance chart with Upstox historical-candle fallback","as_of":datetime.now(IST).isoformat(),"coverage_note":"Scanner covers a diversified liquid NSE basket, not every listed share.","provider_note":"Historical technical ranking; not a price forecast or investment recommendation."}
+    payload={"period":period,"sector":sector,"rows":rows,"scanned":len(candidates),"failed":len(errors),
+        "scan_duration_seconds":round(time.time()-scan_started,2),
+        "provider_errors":errors[:8],
+        "source":"Yahoo Finance chart with Upstox historical-candle fallback",
+        "as_of":datetime.now(IST).isoformat(),
+        "coverage_note":"Scanner covers up to 16 stocks from a diversified liquid NSE basket, not every listed share. Search the NSE directory for individual stocks.",
+        "provider_note":"Historical technical ranking; not a price forecast or investment recommendation."}
     with _EQUITY_LOCK: _EQUITY_CACHE["scan"][cache_key]=(now,payload)
     return payload
 
@@ -5138,7 +5190,7 @@ def _equity_intelligence_payload(period="next_day", sector="all", refresh=False)
             return cached[1]
 
     base = customer_equity_scan(period, sector, refresh, {})
-    candidates = list(base.get("rows") or [])[:18]
+    candidates = list(base.get("rows") or [])[:4]
     def enrich(row):
         symbol = row["symbol"]
         fundamentals = _equity_fundamentals_cached(symbol, row.get("last_price"), force=refresh)
@@ -5184,8 +5236,8 @@ def _equity_intelligence_payload(period="next_day", sector="all", refresh=False)
     payload = dict(base)
     payload.update({
         "rows": rows,
-        "intelligence_method": "Technical preselection followed by fundamental enrichment of up to 18 candidates",
-        "research_coverage_note": "The current release enriches the top 18 technical candidates. The institutional-activity component is unavailable until a verified shareholding data source is integrated.",
+        "intelligence_method": "Technical preselection followed by fundamental enrichment of up to 4 candidates",
+        "research_coverage_note": "The current release enriches the top 4 technical candidates to keep scans responsive. The institutional-activity component is unavailable until a verified shareholding data source is integrated.",
         "enrichment_failed": len(errors),
         "enrichment_errors": errors[:5],
         "score_weights": _EQUITY_SCORE_WEIGHTS,
@@ -5216,6 +5268,8 @@ def customer_equity_intelligence(period: str="next_day", sector: str="all", refr
                                  _: dict=Depends(_customer_auth)):
     try:
         return _equity_intelligence_payload(period, sector, refresh)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Equity intelligence unavailable: {str(exc)[:240]}")
 
@@ -5224,6 +5278,8 @@ def admin_equity_intelligence(period: str="next_day", sector: str="all", refresh
                               _: str=Depends(_auth)):
     try:
         return _equity_intelligence_payload(period, sector, refresh)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Equity intelligence unavailable: {str(exc)[:240]}")
 
