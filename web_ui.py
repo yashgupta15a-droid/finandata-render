@@ -5,6 +5,7 @@ broker clients, SSH tunnel, risk engine and copy-trading state are reused.
 """
 from __future__ import annotations
 
+import calendar
 import hmac
 import csv
 import concurrent.futures
@@ -2746,40 +2747,84 @@ def _position_lot_greeks(enriched):
             out[key] = round(float(value), 6) if value is not None else None
         except (TypeError, ValueError):
             out[key] = None
-    return out
-
-
 def _parse_option_position(position):
+    """Parse open NIFTY/BANKNIFTY option positions without confusing strike digits for expiry.
+
+    Supported forms include:
+      NIFTY26DEC25300PE       (monthly: last Tuesday of Dec 2026)
+      NIFTY26DEC2925300PE     (explicit day: 29 Dec 2026)
+      NIFTY26D2224500PE       (compact weekly: 22 Dec 2026)
+      NIFTY-2026-12-29-25300-PE and 29DEC2026-style dated symbols.
+    """
     name = str(position.get("trading_symbol") or position.get("tradingsymbol") or position.get("symbol") or "").upper().replace("_", " ")
     name = re.sub(r"\s+", " ", name).strip()
-    underlying = "BANKNIFTY" if "BANKNIFTY" in name else ("NIFTY" if "NIFTY" in name else None)
-    side_match = re.search(r"(CE|PE)$", name)
-    strike_match = re.search(r"(\d{4,6}(?:\.\d+)?)\s*(?:CE|PE)$", name)
-    expiry_match = re.search(r"(\d{4}-\d{2}-\d{2}|\d{1,2}\s*[A-Z]{3}\s*\d{2,4}|\d{1,2}[A-Z]{3}\d{2,4})", name)
+    compact_name = re.sub(r"\s+", "", name).replace("-", "")
+    underlying = "BANKNIFTY" if "BANKNIFTY" in compact_name else ("NIFTY" if "NIFTY" in compact_name else None)
+    side_match = re.search(r"(CE|PE)$", compact_name)
+    if not underlying or not side_match:
+        return None
+
     expiry = None
-    # NSE compact monthly symbol, e.g. NIFTY26D1524500PE:
-    # YY + month code (1-9, O=Oct, N=Nov, D=Dec) + DD + strike + CE/PE.
-    compact = re.match(r"^(NIFTY|BANKNIFTY)(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", name.replace(" ", ""))
-    if compact:
-        month_code = compact.group(3)
-        month = int(month_code) if month_code.isdigit() else {"O": 10, "N": 11, "D": 12}[month_code]
-        try:
-            expiry = date(2000 + int(compact.group(2)), month, int(compact.group(4))).isoformat()
-        except ValueError:
-            return None
-        strike_value = float(compact.group(5))
+    strike_value = None
+    option_type = side_match.group(1)
+    root = r"^(NIFTY|BANKNIFTY)"
+    month_names = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+                   "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}
+
+    # Three-letter month symbols. Parse the tail by length so the first strike
+    # digits in a monthly symbol can never be mistaken for a day/year.
+    m = re.match(root + r"(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{4,6})(CE|PE)$", compact_name)
+    if m:
+        yy, month, strike = int(m.group(2)), month_names[m.group(3)], m.group(4)
+        year = 2000 + yy
+        # Monthly contract: expiry is the last Tuesday for NIFTY and last
+        # Wednesday for BANKNIFTY under the current index-expiry convention.
+        expiry_weekday = 1 if m.group(1) == "NIFTY" else 2
+        last_day = calendar.monthrange(year, month)[1]
+        last_date = date(year, month, last_day)
+        expiry_date = last_date - timedelta(days=(last_date.weekday() - expiry_weekday) % 7)
+        expiry = expiry_date.isoformat()
+        strike_value = float(strike)
     else:
-        if not (underlying and side_match and strike_match and expiry_match):
-            return None
-        raw_expiry = re.sub(r"\s+", "", expiry_match.group(1))
-        try:
-            if "-" in raw_expiry:
-                expiry = datetime.strptime(raw_expiry, "%Y-%m-%d").date().isoformat()
+        # Three-letter month with explicit day, e.g. NIFTY26DEC2925300PE.
+        m = re.match(root + r"(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{1,2})(\d{4,6})(CE|PE)$", compact_name)
+        if m:
+            year, month, day_num = 2000 + int(m.group(2)), month_names[m.group(3)], int(m.group(4))
+            try:
+                expiry = date(year, month, day_num).isoformat()
+            except ValueError:
+                return None
+            strike_value = float(m.group(5))
+        else:
+            # NSE compact weekly symbol: YY + month code + DD + strike.
+            # Month codes 1-9 represent Jan-Sep; O/N/D represent Oct-Dec.
+            m = re.match(root + r"(\d{2})([1-9OND])(\d{1,2})(\d{4,6})(CE|PE)$", compact_name)
+            if m:
+                month_code = m.group(3)
+                month = int(month_code) if month_code.isdigit() else {"O": 10, "N": 11, "D": 12}[month_code]
+                try:
+                    expiry = date(2000 + int(m.group(2)), month, int(m.group(4))).isoformat()
+                except ValueError:
+                    return None
+                strike_value = float(m.group(5))
             else:
-                expiry = datetime.strptime(raw_expiry, "%d%b%y" if len(raw_expiry) <= 7 else "%d%b%Y").date().isoformat()
-        except ValueError:
-            return None
-        strike_value = float(strike_match.group(1))
+                # Delimited ISO date or conventional 29DEC2026 / 29DEC26 symbol.
+                iso = re.search(r"(20\d{2}-\d{2}-\d{2})", name)
+                dated = re.search(r"(\d{1,2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2,4})", compact_name)
+                strike_match = re.search(r"(\d{4,6})(?:CE|PE)$", compact_name)
+                if not strike_match or not (iso or dated):
+                    return None
+                try:
+                    if iso:
+                        expiry = datetime.strptime(iso.group(1), "%Y-%m-%d").date().isoformat()
+                    else:
+                        yy = int(dated.group(3))
+                        year = yy if yy >= 100 else 2000 + yy
+                        expiry = date(year, month_names[dated.group(2)], int(dated.group(1))).isoformat()
+                except ValueError:
+                    return None
+                strike_value = float(strike_match.group(1))
+
     try:
         qty = float(position.get("quantity", position.get("net_quantity", 0)) or 0)
         avg_raw = position.get("average_price")
@@ -2788,12 +2833,10 @@ def _parse_option_position(position):
         avg = float(avg_raw or 0)
     except (TypeError, ValueError):
         return None
-    if qty == 0 or avg <= 0:
+    if qty == 0 or avg <= 0 or not strike_value or strike_value <= 0:
         return None
     return {"underlying": underlying, "expiry": expiry, "strike": strike_value,
-            "type": compact.group(6) if compact else side_match.group(1), "quantity": qty, "average_price": avg,
-}
-
+            "type": option_type, "quantity": qty, "average_price": avg}
 
 @app.post("/api/strategy/preview")
 def strategy_preview(body: dict, _: str = Depends(_auth)):
