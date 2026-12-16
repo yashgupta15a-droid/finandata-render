@@ -2854,16 +2854,29 @@ def _payoff_value_at(curve, underlying):
 
 
 def _positions_payoff_market_snapshot(underlying, expiry):
-    """Fetch spot and per-contract implied volatility from the matching Upstox chain."""
+    """Fetch spot and per-contract IVs; fall back to the direct index quote if
+    Upstox's option-chain rows omit underlying_spot_price.
+    """
+    ivs = {}
+    chain_error = None
+    spot = None
+    source = "Upstox option chain"
+    instrument_key = None
     try:
-        _symbol, _key, _contracts, rows = option_desk._chain(underlying, expiry)
-        spots = [float(row.get("underlying_spot_price")) for row in rows
-                 if row.get("underlying_spot_price") not in (None, "", 0, "0")]
-        ivs = {}
+        _symbol, instrument_key, _contracts, rows = option_desk._chain(underlying, expiry)
+        for row in rows:
+            raw_spot = row.get("underlying_spot_price")
+            try:
+                candidate = float(raw_spot) if raw_spot not in (None, "", 0, "0") else 0.0
+                if math.isfinite(candidate) and candidate > 0:
+                    spot = candidate
+                    break
+            except (TypeError, ValueError, OverflowError):
+                continue
         for row in rows:
             try:
                 strike = round(float(row.get("strike_price") or 0), 4)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if strike <= 0:
                 continue
@@ -2874,15 +2887,49 @@ def _positions_payoff_market_snapshot(underlying, expiry):
                     iv = float(raw_iv) if raw_iv not in (None, "") else 0.0
                     if iv > 3:
                         iv /= 100.0
-                    if 0.01 < iv <= 5:
+                    if math.isfinite(iv) and 0.01 < iv <= 5:
                         ivs[(strike, side)] = iv
-                except (TypeError, ValueError, AttributeError):
+                except (TypeError, ValueError, AttributeError, OverflowError):
                     continue
-        return {"spot": spots[0] if spots else None, "ivs": ivs,
-                "source": "Upstox option chain", "error": None}
     except Exception as exc:
-        return {"spot": None, "ivs": {}, "source": "Unavailable",
-                "error": f"{type(exc).__name__}: {exc}"}
+        chain_error = f"{type(exc).__name__}: {exc}"
+        try:
+            _symbol, instrument_key = option_desk._underlying(underlying)
+        except Exception:
+            instrument_key = None
+
+    quote_error = None
+    # Upstox option-chain rows can omit underlying_spot_price. Query the
+    # underlying index directly rather than failing the daily MTM calculation.
+    if not spot and instrument_key:
+        try:
+            quotes = option_desk._quote_rows([instrument_key])
+            quote = quotes.get(instrument_key) or {}
+            ohlc = quote.get("ohlc") if isinstance(quote.get("ohlc"), dict) else {}
+            for raw in (quote.get("last_price"), quote.get("ltp"), ohlc.get("close")):
+                try:
+                    candidate = float(raw) if raw not in (None, "") else 0.0
+                    if math.isfinite(candidate) and candidate > 0:
+                        spot = candidate
+                        source = "Upstox underlying index quote"
+                        break
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        except Exception as exc:
+            quote_error = f"{type(exc).__name__}: {exc}"
+
+    if spot:
+        return {"spot": spot, "ivs": ivs, "source": source, "error": None}
+
+    if chain_error and quote_error:
+        detail = f"Option-chain request failed: {chain_error}; direct index quote failed: {quote_error}"
+    elif chain_error:
+        detail = f"Option-chain request failed: {chain_error}; direct index quote returned no valid spot."
+    elif quote_error:
+        detail = f"Option chain returned no spot; direct index quote failed: {quote_error}"
+    else:
+        detail = "Upstox option chain and direct index quote returned no valid spot."
+    return {"spot": None, "ivs": ivs, "source": "Unavailable", "error": detail}
 
 
 def _positions_daily_time_scenarios(legs, spot, expiry, iv_shift=0.0, points=121):
@@ -3096,6 +3143,10 @@ def positions_payoff(iv_shift: float = 0.0, _: str = Depends(_auth)):
     for item in series:
         item["daily_scenarios"], item["daily_model_note"] = _positions_daily_time_scenarios(
             item.get("legs") or [], item.get("spot"), item.get("expiry"), iv_shift=float(iv_shift), points=121)
+        if not item.get("spot"):
+            diagnostic = market_snapshot(item.get("underlying"), item.get("expiry")).get("error")
+            if diagnostic:
+                item["daily_model_note"] += " Market-data diagnostic: " + diagnostic
 
     return {
         "groups": results, "series": series, "unmatched": unmatched,
