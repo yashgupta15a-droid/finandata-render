@@ -91,6 +91,7 @@
 <div class="card"><div class="sectiontitle"><h3>NIFTY technical snapshot</h3><span class="badge" id="niftyTrend">—</span></div>
 <div class="metricgrid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
 <div class="metric"><small>EMA 20</small><b id="niftyEma20">—</b></div><div class="metric"><small>EMA 50</small><b id="niftyEma50">—</b></div><div class="metric"><small>EMA 200</small><b id="niftyEma200">—</b></div><div class="metric"><small>RSI 14</small><b id="niftyRsi">—</b></div><div class="metric"><small>VWAP</small><b id="niftyVwap">—</b></div><div class="metric"><small>ADX 14</small><b id="niftyAdx">—</b></div><div class="metric"><small>ATR 14</small><b id="niftyAtr">—</b></div><div class="metric"><small>Relative volume</small><b id="niftyRelVol">—</b></div></div>
+<div class="summarytext" id="niftyRegime" style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:10px">Market regime score: waiting for technical data.</div>
 <div class="sectiontitle" style="margin-top:15px"><h3>NIFTY expected range · India VIX based</h3><small class="muted">Indicative volatility range</small></div>
 <div class="summarytext" id="niftyVixRangeMeta">Waiting for live NIFTY and India VIX quotes…</div>
 <div class="metricgrid" id="niftyVixRanges" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-top:8px"><div class="metric"><small>1 trading day</small><b>—</b><small>Expected range</small></div><div class="metric"><small>1 trading week</small><b>—</b><small>Expected range</small></div><div class="metric"><small>1 trading month</small><b>—</b><small>Expected range</small></div></div>
@@ -554,14 +555,15 @@ async function loadMarket(){
   const interval=Number($('marketInterval')?.value||5),symbol=$('marketSymbol')?.value||'NIFTY',chartType=$('marketChartType')?.value||'candles';
   const d=await api('/api/market?symbol='+encodeURIComponent(symbol)+'&interval='+interval);
   if(d.error)throw Error(d.error);
-  const t=d.technicals||{},m=t.macd||{},bb=t.bollinger||{},prev=d.previous_session||{},op=d.opening_range_15m||{};
+  const t=d.technicals||{},prev=d.previous_session||{},op=d.opening_range_15m||{};
   $('niftyLtp').textContent=fmt(d.ltp);
   $('niftyQuoteMeta').textContent=(d.quote_source||'Quote unavailable')+' · '+new Date(d.as_of).toLocaleTimeString('en-IN');
   $('niftyEma20').textContent=fmt(t.ema20);$('niftyEma50').textContent=fmt(t.ema50);$('niftyEma200').textContent=fmt(t.ema200);
   $('niftyRsi').textContent=fmt(t.rsi14);$('niftyVwap').textContent=fmt(t.vwap);$('niftyAdx').textContent=fmt(t.adx14);$('niftyAtr').textContent=fmt(t.atr14);
-  $('niftyRelVol').textContent=t.relative_volume==null?'—':t.relative_volume.toFixed(2)+'x';
-  $('niftyTrend').textContent=(t.market_bias||t.trend||'—')+' · '+(t.trend||'');
-  $('niftyMomentum').innerHTML=`MACD ${fmt(m.line)} · Signal ${fmt(m.signal)} · Histogram ${fmt(m.histogram)}<br>Bollinger upper ${fmt(bb.upper)} · Middle ${fmt(bb.middle)} · Lower ${fmt(bb.lower)}<br>${esc(t.vwap_position||'VWAP unavailable')} · ${t.adx14==null?'ADX unavailable':(t.adx14>=25?'Trend strength: strong':'Trend strength: weak / developing')}<br>Volume source: ${esc(t.volume_source||'Unavailable')} · Indicator candles: ${fmt(d.history_candles,0)}`;
+  $('niftyRelVol').textContent=t.relative_volume20==null?'—':Number(t.relative_volume20).toFixed(2)+'x';
+  $('niftyTrend').textContent=(t.market_regime||t.market_bias||t.trend||'—')+' · '+(t.trend||'');
+  $('niftyRegime').innerHTML=`<b>Market regime: ${esc(t.market_regime||'Insufficient data')}</b> · Score <b>${t.market_regime_score==null?'—':fmt(t.market_regime_score)+'/100'}</b><br><span class="muted">Signals: ${(t.market_regime_components||[]).map(x=>esc(x.signal)+' '+esc(x.direction)).join(' · ')||'Not enough indicator inputs'}</span><br><span class="muted">VWAP: ${esc(t.vwap_source||'Unavailable')}</span>`;
+  $('niftyMomentum').innerHTML=`MACD ${fmt(t.macd)} · Signal ${fmt(t.macd_signal)} · Histogram ${fmt(t.macd_histogram)}<br>Bollinger upper ${fmt(t.bb_upper)} · Middle ${fmt(t.bb_middle)} · Lower ${fmt(t.bb_lower)}<br>${esc(t.vwap_position||'VWAP unavailable')} · ${t.adx14==null?'ADX unavailable':(t.adx14>=25?'Trend strength: strong':'Trend strength: weak / developing')}<br>Volume source: ${esc(t.volume_source||'Unavailable')} · Indicator candles: ${fmt(d.history_candles,0)}`;
   $('niftyMajorSupport').innerHTML=zoneText(d.major_levels?.support);
   $('niftyMajorResistance').innerHTML=zoneText(d.major_levels?.resistance);
   $('niftyPrevLevels').innerHTML=`Previous day high ${fmt(prev.pdh)} · low ${fmt(prev.pdl)} · close ${fmt(prev.pdc)}<br>Previous week high ${fmt(prev.pwh)} · low ${fmt(prev.pwl)}<br>15-minute opening range high ${fmt(op.high)} · low ${fmt(op.low)}`;

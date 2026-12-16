@@ -2268,13 +2268,24 @@ def index_ticker(_: str = Depends(_auth)):
     return result
 
 
-def _customer_technical_indicators(candles):
-    """Calculate read-only OHLCV indicators from chronological candles."""
+def _customer_technical_indicators(candles, volume_candles=None):
+    """Calculate OHLCV indicators; use aligned futures volume for index VWAP proxy."""
     closes = [float(x["close"]) for x in candles]
     highs = [float(x["high"]) for x in candles]
     lows = [float(x["low"]) for x in candles]
     opens = [float(x["open"]) for x in candles]
-    volumes = [max(0.0, float(x.get("volume") or 0)) for x in candles]
+    raw_volumes = [max(0.0, float(x.get("volume") or 0)) for x in candles]
+    proxy_volumes = ([max(0.0, float(x.get("volume") or 0)) for x in volume_candles]
+                     if volume_candles and len(volume_candles) == len(candles) else [])
+    if proxy_volumes and sum(proxy_volumes) > 0:
+        volumes = proxy_volumes
+        volume_source = "Upstox index-futures volume proxy"
+    elif sum(raw_volumes) > 0:
+        volumes = raw_volumes
+        volume_source = "Upstox index candle volume"
+    else:
+        volumes = raw_volumes
+        volume_source = "Unavailable: index candles report zero volume; configure the current futures instrument key"
     n = len(closes)
 
     def sma(values, period):
@@ -2417,11 +2428,16 @@ def _customer_technical_indicators(candles):
     avg_vol=sma(volumes[:-1],20) if len(volumes)>20 else None
     relative_volume=volumes[-1]/avg_vol if avg_vol and avg_vol>0 else None
 
-    # Session VWAP: index feeds can report zero volume, in which case show N/A.
+    # Session VWAP: spot typical prices weighted by timestamp-matched futures volume.
     latest_session=str(candles[-1]["time"])[:10]
-    session=[x for x in candles if str(x["time"])[:10] == latest_session]
-    vwap_den=sum(float(x.get("volume") or 0) for x in session)
-    vwap=(sum(((x["high"]+x["low"]+x["close"])/3)*float(x.get("volume") or 0) for x in session)/vwap_den) if vwap_den else None
+    session_indices=[i for i,x in enumerate(candles) if str(x["time"])[:10] == latest_session]
+    vwap_den=sum(volumes[i] for i in session_indices)
+    vwap=(sum(((highs[i]+lows[i]+closes[i])/3)*volumes[i] for i in session_indices)/vwap_den) if vwap_den else None
+    vwap_source=("NIFTY spot price weighted by matching futures volume (proxy)"
+                 if vwap is not None and volume_source.startswith("Upstox index-futures")
+                 else "Index candle volume" if vwap is not None
+                 else "Unavailable: index feed volume is zero and no matching futures volume was returned")
+    vwap_position=("Above VWAP" if closes[-1] > vwap else "Below VWAP" if closes[-1] < vwap else "At VWAP") if vwap is not None else "VWAP unavailable"
 
     # Supertrend(10, 3), final direction and line.
     supertrend=supertrend_direction=None
@@ -2442,9 +2458,45 @@ def _customer_technical_indicators(candles):
                 supertrend_direction="Bullish" if closes[-1] >= (prev_lower+prev_upper)/2 else "Bearish"
                 supertrend=basic_lower if supertrend_direction=="Bullish" else basic_upper
 
+    rsi14 = rsi_value(closes,14)
+    # Composite market-regime score, normalised across signals actually available.
+    regime_points = 0.0
+    regime_weight = 0.0
+    regime_parts = []
+    def add_regime(name, direction, points):
+        nonlocal regime_points, regime_weight
+        if direction is None:
+            return
+        regime_points += float(direction) * points
+        regime_weight += points
+        regime_parts.append({"signal": name, "direction": "Bullish" if direction > 0 else "Bearish" if direction < 0 else "Neutral"})
+    e20, e50, e200 = ema_values.get(20), ema_values.get(50), ema_values.get(200)
+    if e20 is not None and e50 is not None:
+        add_regime("EMA20 vs EMA50", 1 if e20 > e50 else -1 if e20 < e50 else 0, 12)
+    if e50 is not None and e200 is not None:
+        add_regime("EMA50 vs EMA200", 1 if e50 > e200 else -1 if e50 < e200 else 0, 10)
+    if e20 is not None:
+        add_regime("Price vs EMA20", 1 if closes[-1] > e20 else -1 if closes[-1] < e20 else 0, 8)
+    if rsi14 is not None:
+        add_regime("RSI momentum", 1 if rsi14 > 55 else -1 if rsi14 < 45 else 0, 10)
+    if macd_hist is not None:
+        add_regime("MACD histogram", 1 if macd_hist > 0 else -1 if macd_hist < 0 else 0, 8)
+    if adx is not None and adx >= 20 and plus_di is not None and minus_di is not None:
+        add_regime("ADX directional confirmation", 1 if plus_di > minus_di else -1 if minus_di > plus_di else 0, 14)
+    if vwap is not None:
+        add_regime("Price vs VWAP", 1 if closes[-1] > vwap else -1 if closes[-1] < vwap else 0, 8)
+    if supertrend_direction:
+        add_regime("Supertrend", 1 if supertrend_direction == "Bullish" else -1, 8)
+    if relative_volume is not None and relative_volume >= 1.2 and n >= 2:
+        add_regime("High relative-volume direction", 1 if closes[-1] > closes[-2] else -1 if closes[-1] < closes[-2] else 0, 5)
+    regime_score = round(100.0 * regime_points / regime_weight, 1) if regime_weight >= 20 else None
+    regime = ("Bullish" if regime_score is not None and regime_score >= 20 else
+              "Bearish" if regime_score is not None and regime_score <= -20 else
+              "Sideways" if regime_score is not None else "Insufficient data")
+
     return {
         **trend,
-        "rsi14": rsi_value(closes,14),
+        "rsi14": rsi14,
         "macd": macd_line, "macd_signal": macd_signal, "macd_histogram": macd_hist,
         "stochastic_k": stoch_k, "stochastic_d": stoch_d,
         "cci20": cci, "williams_r14": williams, "roc12": roc, "mfi14": mfi,
@@ -2454,11 +2506,16 @@ def _customer_technical_indicators(candles):
         "bb_percent_b": bb_percent_b, "bb_width_pct": bb_width_pct,
         "obv": obv if n >= 2 else None, "relative_volume20": relative_volume,
         "last_volume": volumes[-1] if volumes else None,
-        "vwap": vwap, "supertrend": supertrend, "supertrend_direction": supertrend_direction,
+        "vwap": vwap, "vwap_source": vwap_source, "vwap_position": vwap_position,
+        "volume_source": volume_source,
+        "supertrend": supertrend, "supertrend_direction": supertrend_direction,
         "trend": ("Bullish" if ema_values.get(20) is not None and ema_values.get(50) is not None and ema_values[20] > ema_values[50]
                   else "Bearish" if ema_values.get(20) is not None and ema_values.get(50) is not None else "Insufficient history"),
+        "market_regime": regime, "market_regime_score": regime_score,
+        "market_regime_confidence": abs(regime_score) if regime_score is not None else None,
+        "market_regime_components": regime_parts, "market_bias": regime,
         "bars_used": n,
-        "note": "Indicators are calculated from available OHLCV candles. Values remain unavailable until sufficient history or usable volume is returned by the provider."
+        "note": "VWAP is a spot-price proxy weighted by matching futures volume. Source: " + vwap_source + ". Relative volume uses " + volume_source + ". Regime score is normalised across available signals."
     }
 
 
@@ -2505,8 +2562,32 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
         if not candles_all:
             return {"symbol": symbol, "error": "No candles returned by the market-data provider.",
                     "candles": [], "ltp": None, "as_of": datetime.now(IST).isoformat()}
-        # Keep the indicator history intact; only the visible chart is capped.
-        technicals = _customer_technical_indicators(candles_all)
+        # NIFTY index candles generally carry zero volume. Fetch matching futures
+        # candles and align volume by timestamp. Spot OHLC remains the price series.
+        futures_key = (getattr(market_service, "NIFTY_FUT_KEY", "") if symbol == "NIFTY"
+                       else getattr(market_service, "BANKNIFTY_FUT_KEY", ""))
+        if not futures_key:
+            futures_key = os.getenv("NIFTY_FUTURES_INSTRUMENT_KEY" if symbol == "NIFTY"
+                                    else "BANKNIFTY_FUTURES_INSTRUMENT_KEY", "").strip()
+        volume_lookup = {}
+        futures_candle_count = 0
+        if futures_key:
+            try:
+                futures_raw = market_service.fetch_candles(futures_key, interval) or []
+                for row in reversed(futures_raw):
+                    try:
+                        volume_lookup[str(row[0])] = max(0.0, float(row[5] or 0))
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                futures_candle_count = len(volume_lookup)
+            except Exception as volume_exc:
+                volume_lookup = {}
+                log.warning("Futures volume feed unavailable for %s: %s", symbol, type(volume_exc).__name__)
+        aligned_volume = ([{"time": item["time"], "volume": volume_lookup.get(item["time"], 0.0)}
+                           for item in candles_all] if volume_lookup else None)
+        technicals = _customer_technical_indicators(candles_all, aligned_volume)
+        technicals["futures_volume_candles"] = futures_candle_count
+        technicals["futures_instrument_configured"] = bool(futures_key)
         candles = candles_all[-180:]
         closes = [x["close"] for x in candles_all]
         ltp, quote_source, quote_error = None, "last candle close", None
@@ -2533,6 +2614,7 @@ def market_data(symbol: str = "NIFTY", interval: int = 5, _: str = Depends(_auth
         return {"symbol": symbol, "instrument_key": key, "ltp": ltp, "quote_source": quote_source,
                 "quote_error": quote_error, "interval": interval, "candles": candles,
                 "technicals": technicals, "levels": daily_levels,
+                "history_candles": len(candles_all), "volume_source": technicals.get("volume_source"),
                 "as_of": datetime.now(IST).isoformat(), "candle_time": candles[-1]["time"]}
     except Exception as exc:
         return {"symbol": symbol, "error": f"{type(exc).__name__}: {str(exc)[:240]}",
