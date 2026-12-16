@@ -330,7 +330,24 @@ def _lot_and_meta(contracts, expiry, strike, opt_type):
     return int(row["lot_size"]), row
 
 
-def _delta_candidate(symbol, expiry, lots=1):
+def _delta_candidate(symbol, expiry, lots=1, delta_min=0.10, delta_max=0.25,
+                     allow_naked=False, leg_side=None):
+    """Build a defined-risk iron-condor candidate using a configurable absolute-delta band.
+
+    The strategy preview currently supports defined-risk iron condors only. The
+    allow_naked flag is accepted for API compatibility but does not remove the
+    protective wings. Single-leg previews are rejected explicitly rather than
+    silently returning a different strategy.
+    """
+    try:
+        delta_min = float(delta_min)
+        delta_max = float(delta_max)
+    except (TypeError, ValueError):
+        raise DeskError("Delta limits must be numeric.")
+    if not (0 < delta_min <= delta_max <= 1):
+        raise DeskError("Delta range must satisfy 0 < delta_min <= delta_max <= 1.")
+    if leg_side:
+        raise DeskError("Single-leg strategy preview is not supported yet; select a defined-risk iron condor.")
     sym, _, contracts, rows = _chain(symbol, expiry)
     if lots < 1 or lots > MAX_LOTS:
         raise DeskError(f"Strategy size must be between 1 and configured MANUAL_TRADE_MAX_LOTS={MAX_LOTS} lots.")
@@ -351,12 +368,15 @@ def _delta_candidate(symbol, expiry, lots=1):
             except DeskError:
                 continue
             opt["lot_size"] = lot; opt["meta"] = meta
-            if side == "CE" and opt["strike"] > spot and 0.10 <= opt["delta"] <= 0.25:
+            if side == "CE" and opt["strike"] > spot and delta_min <= opt["delta"] <= delta_max:
                 dest.append(opt)
-            if side == "PE" and opt["strike"] < spot and 0.10 <= abs(opt["delta"]) <= 0.25:
+            if side == "PE" and opt["strike"] < spot and delta_min <= abs(opt["delta"]) <= delta_max:
                 dest.append(opt)
     if not calls or not puts:
-        raise DeskError("No sufficiently liquid OTM CE/PE pair found in 0.10–0.25 absolute delta band. No strategy suggested.")
+        raise DeskError(
+            f"No sufficiently liquid OTM CE/PE pair found in {delta_min:.2f}–{delta_max:.2f} "
+            "absolute delta band. No strategy suggested."
+        )
     ce = min(calls, key=lambda x: abs(x["delta"] - 0.16))
     pe = min(puts, key=lambda x: abs(abs(x["delta"]) - 0.16))
     if ce["lot_size"] != pe["lot_size"]: raise DeskError("Call and put lot sizes differ; strategy preview blocked.")
