@@ -556,4 +556,24 @@ function resetCustomerNiftyHistoryFilters(){['cnfhFrom','cnfhTo'].forEach(id=>do
 document.getElementById('cnfhApply').addEventListener('click',applyCustomerNiftyHistoryFilters);document.getElementById('cnfhReset').addEventListener('click',resetCustomerNiftyHistoryFilters);['cnfhFrom','cnfhTo','cnfhGap','cnfhReturn','cnfhMove'].forEach(id=>document.getElementById(id).addEventListener('change',applyCustomerNiftyHistoryFilters));
 document.getElementById('customerNiftyHistLoad').addEventListener('click',loadCustomerNiftyHistory);document.getElementById('customerNiftyHistSymbol').addEventListener('change',loadCustomerNiftyHistory);document.getElementById('customerNiftyHistCsv').addEventListener('click',()=>{if(!customerNiftyDailyCache)return;const visible=new Set([...document.querySelectorAll('#customerNiftyHistRows tr[data-date]:not([hidden])')].map(tr=>tr.dataset.date)),rows=customerNiftyDailyCache.rows.filter(r=>visible.has(r.date)),cols=['date','open','high','low','close','gap_pct','intraday_movement_pct','daily_return_pct','volume'],csv=[cols.join(','),...rows.map(r=>cols.map(k=>r[k]??'').join(','))].join('\n'),a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=customerNiftyDailyCache.symbol.toLowerCase()+'_ten_year_daily_ohlc_filtered.csv';a.click();URL.revokeObjectURL(a.href)});
 </script>
+
+<script id="finandata-market-intelligence-dom-repair">
+/* Keep every Market Intelligence panel inside its own navigable page.
+   Some older markup versions close the page wrapper before these panels. */
+(function(){
+  function repairMarketIntelligencePage(){
+    const page=document.getElementById('page-news');
+    if(!page) return;
+    const research=document.querySelector('main > .intel-research-grid');
+    const events=document.getElementById('intelEventList')?.closest('article.intel-panel');
+    const news=document.querySelector('main > .intel-news-card');
+    const disclaimer=document.querySelector('main > .intel-disclaimer');
+    [research,events,news,disclaimer].forEach(node=>{
+      if(node && !page.contains(node)) page.appendChild(node);
+    });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',repairMarketIntelligencePage,{once:true});
+  else repairMarketIntelligencePage();
+})();
+</script>
 </body></html>
