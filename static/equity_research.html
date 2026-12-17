@@ -3,7 +3,27 @@
 </style></head><body><div class="wrap"><div class="top"><div><div class="brand">FINANDATA / RESEARCH</div><h1>Equity Research & Stock Watchlist</h1><p>Discover NSE research candidates using explainable fundamental, growth, technical, valuation and risk factors. Missing data is excluded and disclosed.</p></div><div class="nav"><a href="/customer">Customer workspace</a><a href="/">Admin terminal</a></div></div>
 <div class="card"><div class="controls"><select id="period"><option value="next_day">Next trading day</option><option value="next_week">Next week</option><option value="next_month">Next month</option></select><select id="sector"><option value="all">All sectors</option><option>Financial Services</option><option>Technology</option><option>Consumer Cyclical</option><option>Consumer Defensive</option><option>Healthcare</option><option>Energy</option><option>Utilities</option><option>Industrials</option><option>Basic Materials</option><option>Real Estate</option><option>Communication Services</option></select><button class="btn" id="scan">Run intelligence scan</button><select id="minScore"><option value="0">All scores</option><option value="50">Score ≥ 50</option><option value="65">Score ≥ 65</option><option value="80">Score ≥ 80</option></select><select id="trendFilter"><option value="all">All trends</option><option value="Bullish">Bullish</option><option value="Mixed">Mixed</option><option value="Bearish">Bearish</option></select><input id="search" placeholder="Search NSE symbol / company"><button id="find">Find stock</button><button id="refresh">Force refresh</button></div><div id="status" class="status">Run the scanner to rank the current NSE coverage basket. Rankings are research indicators, not predictions.</div><div class="stats"><div class="stat"><small>Stocks scanned</small><b id="scanned">—</b></div><div class="stat"><small>Bullish trend</small><b id="bullish">—</b></div><div class="stat"><small>Average relative volume</small><b id="rv">—</b></div><div class="stat"><small>Top score</small><b id="score">—</b></div></div></div>
 <div class="card"><h3>Top stocks to watch</h3><div class="tablewrap"><table><thead><tr><th>Rank / Symbol</th><th>Sector</th><th>Last price</th><th>Day %</th><th>Week %</th><th>Month %</th><th>RSI</th><th>Rel. volume</th><th>Trend</th><th>Intelligence</th><th>Coverage</th></tr></thead><tbody id="rows"><tr><td colspan="11">No scan run yet.</td></tr></tbody></table></div><small id="coverage"></small></div>
-<div class="card"><h3>Single-stock research</h3><div id="detail" class="status">Select a stock from the scanner or search by symbol.</div><div id="signalHistory"></div></div><div class="card"><h3>NSE stock directory · NIFTY 500</h3><p>Search and select any constituent from the full NIFTY 500 list. This directory is separate from the smaller Top Stocks to Watch ranking basket.</p><div class="controls"><input id="directory" list="nifty500Suggestions" autocomplete="off" placeholder="Start typing company name or NSE symbol (e.g. RELIANCE, INFY)"><datalist id="nifty500Suggestions"></datalist><button id="directoryBtn">Find stock</button></div><div id="directoryRows" class="status">Loading the official NIFTY 500 stock directory…</div></div><p>Data may be delayed and provider coverage varies. Scanner coverage is a diversified liquid NSE basket, not all NSE-listed shares. Historical indicators do not guarantee future returns. Research only; no orders are placed.</p></div>
+<div class="card"><h3>Single-stock research</h3><div id="detail" class="status">Select a stock from the scanner or search by symbol.</div><div id="signalHistory"></div></div>
+<div class="card" id="equityTradingViewCard">
+  <div class="top">
+    <div><h3>TradingView · Technical Chart</h3><small id="tvChartCaption" class="muted">NSE:NIFTY · Interactive candlestick chart</small></div>
+    <div class="controls" style="margin:0">
+      <label for="tvInterval" class="muted">Timeframe</label>
+      <select id="tvInterval" aria-label="TradingView chart timeframe">
+        <option value="1">1 minute</option><option value="5">5 minutes</option>
+        <option value="15">15 minutes</option><option value="60">1 hour</option>
+        <option value="D" selected>1 day</option><option value="W">1 week</option>
+        <option value="M">1 month</option>
+      </select>
+      <a id="tvOpenLink" class="btn" href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer">Open in TradingView ↗</a>
+    </div>
+  </div>
+  <div style="width:100%;height:560px;min-height:420px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#0a192a">
+    <iframe id="equityTradingViewFrame" title="TradingView technical chart" src="https://www.tradingview.com/widgetembed/?symbol=NSE%3ANIFTY&interval=D&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&hide_side_toolbar=0&allow_symbol_change=1&save_image=0&details=1&hotlist=0&calendar=0&locale=en" style="width:100%;height:100%;border:0" loading="lazy" allowfullscreen></iframe>
+  </div>
+  <small class="muted">Chart updates when you select a stock from Top Stocks to Watch, Single-stock Research or the NIFTY 500 directory. TradingView data may be delayed and depends on exchange entitlements.</small>
+</div>
+<div class="card"><h3>NSE stock directory · NIFTY 500</h3><p>Search and select any constituent from the full NIFTY 500 list. This directory is separate from the smaller Top Stocks to Watch ranking basket.</p><div class="controls"><input id="directory" list="nifty500Suggestions" autocomplete="off" placeholder="Start typing company name or NSE symbol (e.g. RELIANCE, INFY)"><datalist id="nifty500Suggestions"></datalist><button id="directoryBtn">Find stock</button></div><div id="directoryRows" class="status">Loading the official NIFTY 500 stock directory…</div></div><p>Data may be delayed and provider coverage varies. Scanner coverage is a diversified liquid NSE basket, not all NSE-listed shares. Historical indicators do not guarantee future returns. Research only; no orders are placed.</p></div>
 <script>
 const customer=location.pathname.startsWith('/customer/'),prefix=customer?'/api/customer/equity':'/api/equity';
 const $=id=>document.getElementById(id);
@@ -35,7 +55,25 @@ $('coverage').textContent=(d.coverage_note||'')+' '+(d.research_coverage_note||'
 }catch(e){$('status').textContent=e.message}finally{$('scan').disabled=false}}
 function componentCards(intel){let c=intel?.components||{};let labels={fundamental_quality:'Fundamental quality',growth_earnings:'Growth & earnings',technical_momentum:'Technical momentum',valuation:'Valuation',institutional_activity:'Institutional activity',risk_volatility:'Risk & volatility'};
 return Object.entries(labels).map(([k,label])=>{let x=c[k]||{};return `<div><small>${label} · ${x.weight_pct??0}% weight</small><b>${x.score==null?'Unavailable':fmt(x.score,1)+'/100'}</b><small>${esc(x.status||'Unavailable')} · ${x.metrics_available??0}/${x.metrics_expected??0} metrics</small></div>`}).join('')}
-async function stock(s){$('detail').textContent='Loading '+s+' research…';$('signalHistory').innerHTML='';
+
+function updateTradingViewChart(symbol){
+  const clean=String(symbol||'NIFTY').trim().toUpperCase();
+  if(!/^[A-Z0-9&._-]+$/.test(clean))return;
+  const tvSymbol='NSE:'+clean;
+  const interval=$('tvInterval')?.value||'D';
+  const params=new URLSearchParams({
+    symbol:tvSymbol, interval, theme:'dark', style:'1',
+    timezone:'Asia/Kolkata', withdateranges:'1',
+    hide_side_toolbar:'0', allow_symbol_change:'1',
+    save_image:'0', details:'1', hotlist:'0',
+    calendar:'0', locale:'en'
+  });
+  $('equityTradingViewFrame').src='https://www.tradingview.com/widgetembed/?'+params.toString();
+  $('tvChartCaption').textContent=tvSymbol+' · Interactive candlestick chart';
+  $('tvOpenLink').href='https://www.tradingview.com/symbols/'+encodeURIComponent('NSE-'+clean)+'/';
+}
+
+async function stock(s){s=String(s||'').trim().toUpperCase();if(!s)return;updateTradingViewChart(s);$('detail').textContent='Loading '+s+' research…';$('signalHistory').innerHTML='';
 try{let d=await api(`${prefix}/stock/${encodeURIComponent(s)}`);let t=d.technicals||{},f=d.fundamentals||{},intel=d.intelligence||{};
 $('detail').innerHTML=`<h2>${esc(d.symbol)} · ${esc(d.name)}</h2><p>${esc(d.sector||'—')} · ₹${fmt(d.last_price)} · ${pct(d.change_pct)} · ${esc(d.source||'')}</p>
 <div class="stat"><small>Finandata Stock Intelligence Score</small><b>${fmt(intel.score,1)} / 100 · ${esc(intel.classification||'Insufficient data')}</b><small>Data coverage: ${fmt(intel.coverage_pct,0)}% · Confidence: ${esc(intel.confidence||'Limited')}</small></div>
@@ -54,5 +92,6 @@ function renderDirectory(){let q=$('directory').value.trim().toLowerCase();let m
 async function loadNifty500Directory(){try{let d=await api(`${prefix}/nifty500?limit=500`);nifty500Rows=d.rows||[];$('directoryRows').textContent=`${nifty500Rows.length} NIFTY 500 constituents loaded · ${d.source||'Official index directory'} · ${d.as_of||''}. Type a company name or symbol to see suggestions.`;renderDirectory()}catch(e){$('directoryRows').textContent='NIFTY 500 directory unavailable: '+e.message}}
 async function directory(){let q=$('directory').value.trim();if(!q){$('directory').focus();renderDirectory();return}let hit=nifty500Rows.find(x=>x.symbol.toLowerCase()===q.toLowerCase()||x.name.toLowerCase()===q.toLowerCase());if(!hit){renderDirectory();return}stock(hit.symbol)}
 $('scan').onclick=()=>scan(false);$('refresh').onclick=()=>scan(true);$('find').onclick=()=>stock($('search').value.trim().toUpperCase());$('directoryBtn').onclick=directory;$('directory').addEventListener('input',renderDirectory);$('directory').addEventListener('keydown',e=>{if(e.key==='Enter')directory()});
-$('search').addEventListener('keydown',e=>{if(e.key==='Enter')$('find').click()});$('minScore').onchange=render;$('trendFilter').onchange=render;loadNifty500Directory();scan(false);
+$('tvInterval').addEventListener('change',()=>{const current=($('tvChartCaption').textContent.match(/NSE:([A-Z0-9&._-]+)/)||[])[1]||'NIFTY';updateTradingViewChart(current)});
+$('search').addEventListener('keydown',e=>{if(e.key==='Enter')$('find').click()});$('minScore').onchange=render;$('trendFilter').onchange=render;updateTradingViewChart('NIFTY');loadNifty500Directory();scan(false);
 </script></body></html>
