@@ -46,6 +46,8 @@ const customer=location.pathname.startsWith('/customer/'),prefix=customer?'/api/
 const $=id=>document.getElementById(id);
 const fmt=(v,d=2)=>v==null||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:d});
 const pct=v=>v==null?'—':(v>=0?'+':'')+fmt(v)+'%';
+const pctRatio=v=>v==null?'—':(v>=0?'+':'')+fmt(Number(v)*100)+'%';
+const crore=v=>v==null||!Number.isFinite(Number(v))?'—':'₹'+fmt(Number(v)/1e7,2)+' Cr';
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function statementBlock(fs,key,label){
   let rows=fs?.[key];if(!Array.isArray(rows)||!rows.length||!rows.some(x=>x&&x.period))return '';
@@ -87,6 +89,12 @@ function populateCompareSelectors(){
 function compareMetricRows(items){
   const metricDefs=[
     ['Last price',d=>d.last_price==null?'—':'₹'+fmt(d.last_price)],
+    ['Market capitalisation',d=>crore(d.fundamentals?.market_cap)],
+    ['Revenue',d=>crore(d.fundamentals?.revenue)],
+    ['Revenue growth',d=>pctRatio(d.fundamentals?.revenue_growth)],
+    ['Profit after tax (PAT)',d=>crore(d.fundamentals?.profit_after_tax)],
+    ['Growth in profit',d=>pctRatio(d.fundamentals?.earnings_growth)],
+    ['Net cash flow',d=>crore(d.fundamentals?.net_cash_flow)],
     ['Day change',d=>pct(d.change_pct)],
     ['Intelligence score',d=>d.intelligence?.score==null?'—':fmt(d.intelligence.score,1)+'/100'],
     ['Classification',d=>d.intelligence?.classification||'—'],
@@ -100,10 +108,8 @@ function compareMetricRows(items){
     ['Relative volume',d=>d.technicals?.relative_volume20==null?'—':fmt(d.technicals.relative_volume20)+'x'],
     ['P/E',d=>fmt(d.fundamentals?.trailing_pe??d.fundamentals?.pe)],
     ['P/B',d=>fmt(d.fundamentals?.price_to_book??d.fundamentals?.pb)],
-    ['ROE',d=>pct(d.fundamentals?.roe)],
-    ['Operating margin',d=>pct(d.fundamentals?.operating_margin)],
-    ['Revenue growth',d=>pct(d.fundamentals?.revenue_growth)],
-    ['Earnings growth',d=>pct(d.fundamentals?.earnings_growth)],
+    ['ROE',d=>pctRatio(d.fundamentals?.roe)],
+    ['Operating margin',d=>pctRatio(d.fundamentals?.operating_margin)],
     ['Debt / equity',d=>fmt(d.fundamentals?.debt_to_equity)],
     ['Sector',d=>d.sector||'—'],
     ['Data source',d=>d.source||'—'],

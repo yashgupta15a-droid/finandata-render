@@ -4969,6 +4969,16 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
             # FCF = operating cash flow less capital expenditure; capex is normally reported as a negative outflow.
             free_cash_flow = operating_cash + capex if capex < 0 else operating_cash - capex
 
+    # Net movement in cash during the reported period (INR crore in Upstox statements).
+    _, net_cash_values = find_line(
+        cash_rows,
+        "net increase decrease in cash and cash equivalents",
+        "net increase decrease in cash",
+        "net change in cash and cash equivalents",
+        "net cash flow"
+    )
+    net_cash_flow = next(iter(net_cash_values.values()), None) if net_cash_values else None
+
     _, current_assets = find_line(balance_rows, "current assets", "total current assets")
     _, current_liabilities = find_line(balance_rows, "current liabilities", "total current liabilities")
     current_ratio = None
@@ -5022,8 +5032,10 @@ def _equity_upstox_fundamentals(symbol, last_price=None):
         "dividend_yield": None,
         "beta": None,
         "revenue": latest_rev * 10000000 if latest_rev is not None else None,
+        "profit_after_tax": latest_profit * 10000000 if latest_profit is not None else None,
         "revenue_growth": rev_growth,
         "earnings_growth": earnings_growth,
+        "net_cash_flow": net_cash_flow * 10000000 if net_cash_flow is not None else None,
         "gross_margin": None,
         "operating_margin": (latest_op/latest_rev if latest_op is not None and latest_rev else None),
         "profit_margin": (latest_profit/latest_rev if latest_profit is not None and latest_rev else None),
@@ -5092,7 +5104,8 @@ def _equity_yahoo_fundamentals(symbol):
               "eps":val("defaultKeyStatistics","trailingEps"),"book_value":val("defaultKeyStatistics","bookValue"),
               "dividend_yield":val("summaryDetail","dividendYield"),"beta":val("defaultKeyStatistics","beta"),
               "revenue":val("financialData","totalRevenue"),"revenue_growth":val("financialData","revenueGrowth"),
-              "earnings_growth":val("financialData","earningsGrowth"),"gross_margin":val("financialData","grossMargins"),
+              "profit_after_tax":val("defaultKeyStatistics","netIncomeToCommon"),
+              "earnings_growth":val("financialData","earningsGrowth"),"net_cash_flow":None,"gross_margin":val("financialData","grossMargins"),
               "operating_margin":val("financialData","operatingMargins"),"profit_margin":val("financialData","profitMargins"),
               "roe":val("financialData","returnOnEquity"),"roa":val("financialData","returnOnAssets"),
               "debt_to_equity":val("financialData","debtToEquity"),"current_ratio":val("financialData","currentRatio"),
@@ -5197,6 +5210,38 @@ def customer_equity_stock(symbol: str, _: dict = Depends(_customer_auth)):
         return payload
     except Exception as exc: raise HTTPException(status_code=502,detail=f"Stock research unavailable: {str(exc)[:260]}")
 
+def _equity_trade_plan(last_price, ema20, atr14, trend, period="next_day"):
+    """Indicative long-only research levels using EMA 20 and ATR."""
+    try:
+        price, ema, atr = float(last_price), float(ema20), float(atr14)
+    except (TypeError, ValueError):
+        return {"entry_low": None, "entry_high": None, "target_1": None,
+                "target_2": None, "stop_loss": None, "setup_status": "Unavailable",
+                "setup_note": "EMA 20 or ATR data is unavailable."}
+    if price <= 0 or ema <= 0 or atr <= 0:
+        return {"entry_low": None, "entry_high": None, "target_1": None,
+                "target_2": None, "stop_loss": None, "setup_status": "Unavailable",
+                "setup_note": "Valid price, EMA 20 and ATR data are required."}
+    if str(trend or "").lower() != "bullish":
+        return {"entry_low": None, "entry_high": None, "target_1": None,
+                "target_2": None, "stop_loss": None, "setup_status": "Wait",
+                "setup_note": "No confirmed bullish EMA 20 / EMA 50 alignment; wait for confirmation."}
+    horizon = {"next_day": (1.0, 1.5, 0.8),
+               "next_week": (1.5, 2.5, 1.0),
+               "next_month": (2.5, 4.0, 1.5)}
+    t1, t2, sl = horizon.get(str(period), horizon["next_day"])
+    low, high = max(0.01, ema - 0.20 * atr), ema + 0.20 * atr
+    if price > high + 0.50 * atr:
+        status, note = "Wait for pullback", "Price is extended above the EMA 20 entry zone; avoid chasing."
+    else:
+        status, note = "Entry zone active", "Price is near the planned EMA 20 / ATR zone; confirm price action and volume."
+    return {"entry_low": round(low, 2), "entry_high": round(high, 2),
+            "target_1": round(ema + t1 * atr, 2), "target_2": round(ema + t2 * atr, 2),
+            "stop_loss": round(max(0.01, ema - sl * atr), 2),
+            "setup_status": status, "setup_note": note,
+            "method": "EMA 20 pullback zone with ATR-based targets and stop-loss"}
+
+
 @app.get("/api/customer/equity/scan")
 def customer_equity_scan(period: str="next_day", sector: str="all", refresh: bool=False, _: dict = Depends(_customer_auth)):
     period=str(period or "next_day").lower(); sector=str(sector or "all")
@@ -5223,7 +5268,9 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         rv=tech.get("relative_volume20")
         if rv is not None: score+=max(-5,min(15,(rv-1)*10))
         if ret is not None: score+=max(-25,min(25,ret*2))
-        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":ch.get("last_price"),"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source")}
+        last_price = ch.get("last_price")
+        trade_plan = _equity_trade_plan(last_price, tech.get("ema20"), tech.get("atr14"), tech.get("trend"), period)
+        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":last_price,"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"atr14":tech.get("atr14"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source"),**trade_plan}
     rows=[]; errors=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures={pool.submit(one,s):s for s in candidates}
