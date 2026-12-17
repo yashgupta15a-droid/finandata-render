@@ -4398,6 +4398,31 @@ def market_events(days: int = 45, impact: str = "all", country: str = "all", _: 
             "note": "Free official calendars: BLS, Federal Reserve and RBI. Event impact is a Finandata heuristic, not a directional forecast. Dates without an official release time are shown as Time TBA. Source coverage is not exhaustive; verify important events with the issuing institution."}
 
 
+@app.get("/api/customer/events")
+def customer_market_events(days: int = 45, impact: str = "all", country: str = "all", _: dict = Depends(_customer_auth)):
+    """Read-only, customer-safe view of the official-source economic event calendar."""
+    _ensure_market_events_schema()
+    days = max(1, min(int(days), 180))
+    impact = impact.upper().strip()
+    if impact not in ("ALL", "HIGH", "MEDIUM", "LOW"):
+        raise HTTPException(status_code=400, detail="impact must be all, high, medium or low.")
+    cutoff = datetime.now(IST).date().isoformat()
+    end = (datetime.now(IST).date() + timedelta(days=days)).isoformat()
+    where = "substr(event_time,1,10) BETWEEN ? AND ?"
+    params = [cutoff, end]
+    if impact != "ALL":
+        where += " AND impact_label=?"; params.append(impact)
+    if country.lower().strip() not in ("", "all"):
+        where += " AND LOWER(country)=LOWER(?)"; params.append(country.strip())
+    with _db() as c:
+        rows = c.execute(f"SELECT event_key,event_time,country,category,title,reference_period,actual,previous_value,forecast,importance,impact_score,impact_label,currency,source,source_url,status,updated_at,time_known FROM market_events WHERE {where} ORDER BY event_time ASC, impact_score DESC LIMIT 500", params).fetchall()
+        meta = c.execute("SELECT MAX(updated_at) AS updated_at,COUNT(*) AS total FROM market_events").fetchone()
+    return {"events": [dict(row) for row in rows], "count": len(rows), "total_stored": int(meta["total"] or 0),
+            "updated_at": _EVENT_SOURCE_STATUS.get("checked_at") or meta["updated_at"], "days": days,
+            "configured": True, "sources": _EVENT_SOURCE_STATUS.get("sources", []),
+            "note": "Official-source coverage currently includes BLS (US), Federal Reserve and RBI. This is not an exhaustive India/global economic calendar. Impact labels are Finandata heuristics, not directional forecasts. Dates without an official release time are shown as Time TBA."}
+
+
 @app.post("/api/events/refresh", dependencies=[Depends(_write_guard)])
 def refresh_market_events(_: str = Depends(_auth)):
     _ensure_market_events_schema()
@@ -5289,6 +5314,35 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         "provider_note":"Historical technical ranking; not a price forecast or investment recommendation."}
     with _EQUITY_LOCK: _EQUITY_CACHE["scan"][cache_key]=(now,payload)
     return payload
+
+@app.get("/api/customer/market-intelligence/research")
+def customer_market_intelligence_research(period: str = "next_day", refresh: bool = False, _: dict = Depends(_customer_auth)):
+    """Customer-safe sector breadth and stock watchlist built from the existing equity scanner."""
+    scan = customer_equity_scan(period, "all", refresh, {})
+    rows = scan.get("rows", [])
+    grouped = {}
+    for row in rows:
+        sector = str(row.get("sector") or "Unclassified")
+        grouped.setdefault(sector, []).append(row)
+    sectors = []
+    for name, members in grouped.items():
+        changes = [float(x["change_pct"]) for x in members if isinstance(x.get("change_pct"), (int, float))]
+        week = [float(x["week_pct"]) for x in members if isinstance(x.get("week_pct"), (int, float))]
+        sectors.append({
+            "sector": name, "stocks": len(members),
+            "avg_change_pct": round(sum(changes) / len(changes), 2) if changes else None,
+            "avg_week_pct": round(sum(week) / len(week), 2) if week else None,
+            "leaders": sorted(members, key=lambda x: x.get("change_pct") if isinstance(x.get("change_pct"), (int, float)) else -999, reverse=True)[:3],
+            "laggards": sorted(members, key=lambda x: x.get("change_pct") if isinstance(x.get("change_pct"), (int, float)) else 999)[:3],
+        })
+    sectors.sort(key=lambda x: x.get("avg_change_pct") if x.get("avg_change_pct") is not None else -999, reverse=True)
+    return {
+        "period": period, "sectors": sectors, "stocks": rows,
+        "scanned": scan.get("scanned", len(rows)), "failed": scan.get("failed", 0),
+        "as_of": scan.get("as_of"), "source": scan.get("source"),
+        "coverage_note": scan.get("coverage_note"), "provider_note": scan.get("provider_note"),
+    }
+
 
 # Admin equivalents use the same read-only data engine and admin session authentication.
 @app.get("/api/equity/nifty500")
