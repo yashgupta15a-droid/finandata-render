@@ -213,30 +213,8 @@ body{background:radial-gradient(ellipse at 20% -10%,#1b3554 0,transparent 35%),v
     <div><h3>TradingView · NIFTY 50</h3><small class="muted">Independent TradingView chart · NSE:NIFTY · Candlesticks · Read-only</small></div>
     <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer" class="btn">Open in TradingView ↗</a>
   </div>
-  <div class="tradingview-widget-container" style="width:100%;height:520px;min-height:420px">
-    <div class="tradingview-widget-container__widget" style="width:100%;height:calc(100% - 32px)"></div>
-    <div class="tradingview-widget-copyright" style="font-size:11px;text-align:center;padding:5px">
-      <a href="https://www.tradingview.com/symbols/NSE-NIFTY/" target="_blank" rel="noopener noreferrer">NIFTY 50 chart</a> by TradingView
-    </div>
-    <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
-    {
-      "autosize": true,
-      "symbol": "NSE:NIFTY",
-      "interval": "5",
-      "timezone": "Asia/Kolkata",
-      "theme": "dark",
-      "style": "1",
-      "locale": "en",
-      "withdateranges": true,
-      "hide_side_toolbar": false,
-      "allow_symbol_change": true,
-      "save_image": true,
-      "details": true,
-      "hotlist": false,
-      "calendar": false,
-      "support_host": "https://www.tradingview.com"
-    }
-    </script>
+  <div class="tradingview-frame-wrap" style="position:relative;width:100%;height:560px;min-height:440px;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:#0b1424">
+    <iframe id="finandataCustomerTradingViewFrame" title="TradingView NIFTY 50 candlestick chart" data-src="https://www.tradingview.com/widgetembed/?symbol=NSE%3ANIFTY&interval=5&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&hide_side_toolbar=0&allow_symbol_change=1&save_image=0&details=1&hotlist=0&calendar=0&locale=en" style="display:block;width:100%;height:100%;border:0" loading="lazy" allow="fullscreen" allowfullscreen></iframe>
   </div>
   <div class="footerhint">This is a separate TradingView embed. Your existing Finandata / Upstox chart remains unchanged. TradingView data availability, delay and intraday intervals depend on TradingView's exchange entitlements.</div>
 </div>
@@ -354,7 +332,8 @@ function tone(v){if(!hasNum(v)||Number(v)===0)return 'tone-flat';return Number(v
 function pct(v){return hasNum(v)?signed(v,2)+'%':'—'}
 function changeText(q){if(!q||q.error)return 'Quote unavailable';const x=q.net_change,p=q.percent_change;if(!hasNum(x)&&!hasNum(p))return 'Change unavailable';return `${hasNum(x)?signed(x,2):'—'} (${pct(p)})`}
 async function api(url){let r=await fetch(url,{credentials:'same-origin',cache:'no-store'});if(r.status===401||r.status===403){location.replace('/customer/login');throw Error('Sign-in required')}let d=await r.json();if(!r.ok)throw Error(d.detail||'Request failed');return d}
-function showPage(p){currentPage=p;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+p));document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x.dataset.page===p));$('crumb').textContent=({overview:'Overview',charts:'Market Charts',chain:'Option Chain',strategy:'Strategy Lab',positions:'Position P&L',desk:'Execution Workspace',profile:'Profile & Brokers',global:'Global Markets',news:'Market Intelligence'})[p];$('sidebar').classList.remove('open');if(p==='charts'){loadMarket();loadCustomerNiftyHistory();}if(p==='chain')loadExpiries();if(p==='global')loadGlobal();if(p==='news')loadNews();if(p==='positions')loadPositions();if(p==='profile')loadProfile();if(p==='desk')odInit()}
+function initCustomerTradingView(){const frame=document.getElementById('finandataCustomerTradingViewFrame');if(!frame||frame.dataset.loaded==='1')return;const url=frame.dataset.src;if(!url)return;requestAnimationFrame(()=>{const box=frame.parentElement;if(box&&box.getBoundingClientRect().width>0){frame.src=url;frame.dataset.loaded='1';}})}
+function showPage(p){currentPage=p;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+p));document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x.dataset.page===p));$('crumb').textContent=({overview:'Overview',charts:'Market Charts',chain:'Option Chain',strategy:'Strategy Lab',positions:'Position P&L',desk:'Execution Workspace',profile:'Profile & Brokers',global:'Global Markets',news:'Market Intelligence'})[p];$('sidebar').classList.remove('open');if(p==='charts'){loadMarket();loadCustomerNiftyHistory();initCustomerTradingView();}if(p==='chain')loadExpiries();if(p==='global')loadGlobal();if(p==='news')loadNews();if(p==='positions')loadPositions();if(p==='profile')loadProfile();if(p==='desk')odInit()}
 document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.page)));document.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>showPage(b.dataset.goto)));$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
 function drawChart(id,candles){
  const svg=$(id),w=id==='mainChart'?1100:900,h=id==='mainChart'?300:270;
