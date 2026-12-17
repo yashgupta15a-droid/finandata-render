@@ -2,7 +2,24 @@
 :root{color-scheme:dark;--bg:#081321;--panel:#101f32;--line:#263c55;--muted:#91a4bd;--gold:#e3bd72;--green:#50c49a;--red:#ed7d86}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e8eff8;font:14px Inter,system-ui,Arial}.wrap{max-width:1440px;margin:auto;padding:24px}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.brand{font-weight:900;letter-spacing:.12em;color:var(--gold)}h1{font-size:28px;margin:8px 0}p,.muted,small{color:var(--muted)}.card{background:linear-gradient(145deg,#13263d,#0d1a2b);border:1px solid var(--line);border-radius:13px;padding:16px;margin:14px 0}.controls{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0}.controls>*{background:#091727;color:#e8eff8;border:1px solid #354b65;border-radius:8px;padding:10px}.btn{background:#342a1a!important;border-color:#80663a!important;color:#f1d9a4!important;font-weight:800;cursor:pointer}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.stat{background:#0a192a;border:1px solid var(--line);padding:13px;border-radius:10px}.stat b{display:block;font-size:21px;margin-top:6px}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:850px}th,td{padding:11px 9px;border-bottom:1px solid #24384f;text-align:right;white-space:nowrap}th{color:var(--muted);font-size:10px;text-transform:uppercase}td:first-child,th:first-child{text-align:left}.symbol{color:var(--gold);font-weight:800;cursor:pointer}.pos{color:var(--green)}.neg{color:var(--red)}.status{padding:10px;background:#0a192a;border:1px solid var(--line);border-radius:8px;color:var(--muted)}.detailgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}.detailgrid div{padding:10px;background:#0a192a;border:1px solid var(--line);border-radius:8px}.detailgrid small{display:block}.detailgrid b{display:block;margin-top:5px}.nav a{color:var(--gold);text-decoration:none;margin-right:14px}@media(max-width:800px){.stats{grid-template-columns:repeat(2,1fr)}.detailgrid{grid-template-columns:repeat(2,1fr)}.wrap{padding:14px}}
 </style></head><body><div class="wrap"><div class="top"><div><div class="brand">FINANDATA / RESEARCH</div><h1>Equity Research & Stock Watchlist</h1><p>Discover NSE research candidates using explainable fundamental, growth, technical, valuation and risk factors. Missing data is excluded and disclosed.</p></div><div class="nav"><a href="/customer">Customer workspace</a><a href="/">Admin terminal</a></div></div>
 <div class="card"><div class="controls"><select id="period"><option value="next_day">Next trading day</option><option value="next_week">Next week</option><option value="next_month">Next month</option></select><select id="sector"><option value="all">All sectors</option><option>Financial Services</option><option>Technology</option><option>Consumer Cyclical</option><option>Consumer Defensive</option><option>Healthcare</option><option>Energy</option><option>Utilities</option><option>Industrials</option><option>Basic Materials</option><option>Real Estate</option><option>Communication Services</option></select><button class="btn" id="scan">Run intelligence scan</button><select id="minScore"><option value="0">All scores</option><option value="50">Score ≥ 50</option><option value="65">Score ≥ 65</option><option value="80">Score ≥ 80</option></select><select id="trendFilter"><option value="all">All trends</option><option value="Bullish">Bullish</option><option value="Mixed">Mixed</option><option value="Bearish">Bearish</option></select><input id="search" placeholder="Search NSE symbol / company"><button id="find">Find stock</button><button id="refresh">Force refresh</button></div><div id="status" class="status">Run the scanner to rank the current NSE coverage basket. Rankings are research indicators, not predictions.</div><div class="stats"><div class="stat"><small>Stocks scanned</small><b id="scanned">—</b></div><div class="stat"><small>Bullish trend</small><b id="bullish">—</b></div><div class="stat"><small>Average relative volume</small><b id="rv">—</b></div><div class="stat"><small>Top score</small><b id="score">—</b></div></div></div>
-<div class="card"><h3>Top stocks to watch</h3><div class="tablewrap"><table><thead><tr><th>Rank / Symbol</th><th>Sector</th><th>Last price</th><th>Day %</th><th>Week %</th><th>Month %</th><th>RSI</th><th>Rel. volume</th><th>Trend</th><th>Intelligence</th><th>Coverage</th></tr></thead><tbody id="rows"><tr><td colspan="11">No scan run yet.</td></tr></tbody></table></div><small id="coverage"></small></div>
+<div class="card"><h3>Top stocks to watch</h3><div class="tablewrap"><table><thead><tr><th>Rank / Symbol</th><th>Sector</th><th>Last price</th><th>Day %</th><th>Week %</th><th>Month %</th><th>RSI</th><th>Rel. volume</th><th>Trend</th><th>Intelligence</th><th>Coverage</th><th>Entry range</th><th>Target 1</th><th>Target 2</th><th>Stop-loss</th></tr></thead><tbody id="rows"><tr><td colspan="15">No scan run yet.</td></tr></tbody></table></div><small id="coverage"></small><small class="muted">Entry and target levels are indicative technical scenarios based on EMA 20 and ATR, not guaranteed prices. “Wait” means no confirmed bullish setup.</small></div>
+
+<div class="card" id="companyCompareCard">
+  <h3>Company Comparison</h3>
+  <p>Compare up to four NSE / NIFTY 500 companies side by side using the same research metrics and latest available data.</p>
+  <div class="controls" id="compareSelectors">
+    <select id="compare1" aria-label="First company"><option value="">Select company 1</option></select>
+    <select id="compare2" aria-label="Second company"><option value="">Select company 2</option></select>
+    <select id="compare3" aria-label="Third company"><option value="">Optional company 3</option></select>
+    <select id="compare4" aria-label="Fourth company"><option value="">Optional company 4</option></select>
+    <button class="btn" id="compareRun">Compare companies</button>
+    <button id="compareClear" type="button">Clear</button>
+  </div>
+  <div id="compareStatus" class="status">Load the NIFTY 500 directory, select at least two companies and click Compare companies.</div>
+  <div id="compareChart" style="margin-top:12px"></div>
+  <div id="compareTable" class="tablewrap"></div>
+  <small class="muted">Comparison uses latest available provider data. Missing metrics are shown as unavailable; values from different reporting periods may not be directly comparable.</small>
+</div>
 <div class="card"><h3>Single-stock research</h3><div id="detail" class="status">Select a stock from the scanner or search by symbol.</div><div id="signalHistory"></div></div>
 <div class="card" id="equityTradingViewCard">
   <div class="top">
@@ -41,7 +58,7 @@ function statementBlock(fs,key,label){
 async function api(url){let r=await fetch(url,{credentials:'same-origin'}),d={},raw='';try{raw=await r.text();d=raw?JSON.parse(raw):{}}catch{}if(r.status===401){location.href=customer?'/customer/login':'/login';throw Error('Session expired.')}if(!r.ok){let detail=d.detail||(raw?raw.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,220):'');throw Error(`HTTP ${r.status}${detail?': '+detail:''}`)}return d}
 let latest=[];
 function filteredRows(){let min=Number($('minScore').value||0),trend=$('trendFilter').value;return latest.filter(x=>(x.intelligence_score??-1)>=min&&(trend==='all'||x.trend===trend))}
-function render(){let rows=filteredRows();$('rows').innerHTML=rows.map((x,i)=>`<tr><td><b>${i+1}</b> · <span class="symbol" data-symbol="${esc(x.symbol)}">${esc(x.symbol)}</span></td><td>${esc(x.sector||'—')}</td><td>₹${fmt(x.last_price)}</td><td class="${(x.change_pct||0)>=0?'pos':'neg'}">${pct(x.change_pct)}</td><td>${pct(x.week_pct)}</td><td>${pct(x.month_pct)}</td><td>${fmt(x.rsi,1)}</td><td>${x.relative_volume==null?'—':fmt(x.relative_volume)+'x'}</td><td>${esc(x.trend||'—')}</td><td><b>${fmt(x.intelligence_score,1)}</b> <small>${esc(x.intelligence_classification||'')}</small></td><td>${fmt(x.data_coverage_pct,0)}%</td></tr>`).join('')||'<tr><td colspan="11">No stocks matched the filters or data was unavailable.</td></tr>';
+function render(){let rows=filteredRows();$('rows').innerHTML=rows.map((x,i)=>`<tr><td><b>${i+1}</b> · <span class="symbol" data-symbol="${esc(x.symbol)}">${esc(x.symbol)}</span></td><td>${esc(x.sector||'—')}</td><td>₹${fmt(x.last_price)}</td><td class="${(x.change_pct||0)>=0?'pos':'neg'}">${pct(x.change_pct)}</td><td>${pct(x.week_pct)}</td><td>${pct(x.month_pct)}</td><td>${fmt(x.rsi,1)}</td><td>${x.relative_volume==null?'—':fmt(x.relative_volume)+'x'}</td><td>${esc(x.trend||'—')}</td><td><b>${fmt(x.intelligence_score,1)}</b> <small>${esc(x.intelligence_classification||'')}</small></td><td>${fmt(x.data_coverage_pct,0)}%</td><td>${x.entry_low!=null&&x.entry_high!=null?'₹'+fmt(x.entry_low)+' – ₹'+fmt(x.entry_high):esc(x.setup_status||'—')}</td><td>${x.target_1!=null?'₹'+fmt(x.target_1):'—'}</td><td>${x.target_2!=null?'₹'+fmt(x.target_2):'—'}</td><td>${x.stop_loss!=null?'₹'+fmt(x.stop_loss):'—'}</td></tr>`).join('')||'<tr><td colspan="15">No stocks matched the filters or data was unavailable.</td></tr>';
 document.querySelectorAll('[data-symbol]').forEach(el=>el.onclick=()=>stock(el.dataset.symbol));
 $('bullish').textContent=latest.filter(x=>x.trend==='Bullish').length;
 let v=latest.map(x=>x.relative_volume).filter(x=>x!=null);$('rv').textContent=v.length?fmt(v.reduce((a,b)=>a+b,0)/v.length)+'x':'—';
@@ -55,6 +72,73 @@ $('coverage').textContent=(d.coverage_note||'')+' '+(d.research_coverage_note||'
 }catch(e){$('status').textContent=e.message}finally{$('scan').disabled=false}}
 function componentCards(intel){let c=intel?.components||{};let labels={fundamental_quality:'Fundamental quality',growth_earnings:'Growth & earnings',technical_momentum:'Technical momentum',valuation:'Valuation',institutional_activity:'Institutional activity',risk_volatility:'Risk & volatility'};
 return Object.entries(labels).map(([k,label])=>{let x=c[k]||{};return `<div><small>${label} · ${x.weight_pct??0}% weight</small><b>${x.score==null?'Unavailable':fmt(x.score,1)+'/100'}</b><small>${esc(x.status||'Unavailable')} · ${x.metrics_available??0}/${x.metrics_expected??0} metrics</small></div>`}).join('')}
+
+
+function populateCompareSelectors(){
+  const fields=['compare1','compare2','compare3','compare4'];
+  fields.forEach((id,i)=>{
+    const el=$(id); if(!el)return;
+    const chosen=el.value;
+    el.innerHTML=`<option value="">${i<2?`Select company ${i+1}`:`Optional company ${i+1}`}</option>`+
+      nifty500Rows.map(x=>`<option value="${esc(x.symbol)}">${esc(x.symbol)} — ${esc(x.name)}</option>`).join('');
+    el.value=chosen;
+  });
+}
+function compareMetricRows(items){
+  const metricDefs=[
+    ['Last price',d=>d.last_price==null?'—':'₹'+fmt(d.last_price)],
+    ['Day change',d=>pct(d.change_pct)],
+    ['Intelligence score',d=>d.intelligence?.score==null?'—':fmt(d.intelligence.score,1)+'/100'],
+    ['Classification',d=>d.intelligence?.classification||'—'],
+    ['Data coverage',d=>d.intelligence?.coverage_pct==null?'—':fmt(d.intelligence.coverage_pct,0)+'%'],
+    ['Trend',d=>d.technicals?.trend||'—'],
+    ['RSI 14',d=>fmt(d.technicals?.rsi14,1)],
+    ['EMA 20',d=>fmt(d.technicals?.ema20)],
+    ['EMA 50',d=>fmt(d.technicals?.ema50)],
+    ['EMA 200',d=>fmt(d.technicals?.ema200)],
+    ['ATR %',d=>pct(d.technicals?.atr_pct)],
+    ['Relative volume',d=>d.technicals?.relative_volume20==null?'—':fmt(d.technicals.relative_volume20)+'x'],
+    ['P/E',d=>fmt(d.fundamentals?.trailing_pe??d.fundamentals?.pe)],
+    ['P/B',d=>fmt(d.fundamentals?.price_to_book??d.fundamentals?.pb)],
+    ['ROE',d=>pct(d.fundamentals?.roe)],
+    ['Operating margin',d=>pct(d.fundamentals?.operating_margin)],
+    ['Revenue growth',d=>pct(d.fundamentals?.revenue_growth)],
+    ['Earnings growth',d=>pct(d.fundamentals?.earnings_growth)],
+    ['Debt / equity',d=>fmt(d.fundamentals?.debt_to_equity)],
+    ['Sector',d=>d.sector||'—'],
+    ['Data source',d=>d.source||'—'],
+    ['As of',d=>d.as_of||'—']
+  ];
+  return metricDefs.map(([label,get])=>`<tr><th>${esc(label)}</th>${items.map(x=>`<td>${esc(get(x))}</td>`).join('')}</tr>`).join('');
+}
+function renderCompareScoreChart(items){
+  const max=100;
+  return `<h4>Stock Intelligence Score comparison</h4><div style="display:grid;gap:10px">${items.map(d=>{
+    const score=Number(d.intelligence?.score),valid=Number.isFinite(score);
+    const width=valid?Math.max(0,Math.min(max,score)):0;
+    return `<div><div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(d.symbol)} · ${esc(d.name)}</b><span>${valid?fmt(score,1)+'/100':'Unavailable'}</span></div><div style="height:12px;background:#091727;border:1px solid #354b65;border-radius:20px;overflow:hidden"><div style="height:100%;width:${width}%;background:${score>=65?'#50c49a':score>=45?'#e3bd72':'#ed7d86'}"></div></div></div>`;
+  }).join('')}</div>`;
+}
+async function runCompanyComparison(){
+  const symbols=[...new Set(['compare1','compare2','compare3','compare4'].map(id=>$(id).value.trim().toUpperCase()).filter(Boolean))];
+  if(symbols.length<2){$('compareStatus').textContent='Please select at least two different companies.';return}
+  $('compareRun').disabled=true;$('compareStatus').textContent=`Loading research for ${symbols.join(', ')}…`;
+  $('compareTable').innerHTML='';$('compareChart').innerHTML='';
+  try{
+    const results=await Promise.allSettled(symbols.map(symbol=>api(`${prefix}/stock/${encodeURIComponent(symbol)}`)));
+    const good=results.filter(x=>x.status==='fulfilled').map(x=>x.value);
+    const failed=results.map((x,i)=>x.status==='rejected'?`${symbols[i]}: ${x.reason.message}`:null).filter(Boolean);
+    if(good.length>=2){
+      $('compareStatus').textContent=`Comparing ${good.length} companies${failed.length?` · ${failed.length} unavailable`:''}. Data is based on each provider's latest available report.`;
+      $('compareChart').innerHTML=renderCompareScoreChart(good);
+      $('compareTable').innerHTML=`<table style="min-width:900px"><thead><tr><th>Metric</th>${good.map(d=>`<th>${esc(d.symbol)}<br><small>${esc(d.name)}</small></th>`).join('')}</tr></thead><tbody>${compareMetricRows(good)}</tbody></table>`;
+    }else{
+      $('compareStatus').textContent='Comparison could not load at least two companies. '+failed.join(' | ');
+    }
+    if(failed.length)$('compareStatus').textContent+=' Failed: '+failed.join(' | ');
+  }catch(e){$('compareStatus').textContent='Comparison failed: '+e.message}
+  finally{$('compareRun').disabled=false}
+}
 
 function updateTradingViewChart(symbol){
   const clean=String(symbol||'NIFTY').trim().toUpperCase();
@@ -89,8 +173,10 @@ try{let hist=await api(`${prefix}/history/${encodeURIComponent(s)}?limit=20`);$(
 }catch(e){$('detail').textContent=e.message}}
 let nifty500Rows=[];
 function renderDirectory(){let q=$('directory').value.trim().toLowerCase();let matches=nifty500Rows.filter(x=>!q||x.symbol.toLowerCase().includes(q)||x.name.toLowerCase().includes(q)||String(x.sector||'').toLowerCase().includes(q)).slice(0,35);$('nifty500Suggestions').innerHTML=matches.map(x=>`<option value="${esc(x.symbol)}">${esc(x.name)} · ${esc(x.sector||'')}</option>`).join('');$('directoryRows').innerHTML=`<small>${matches.length} suggestions shown · ${nifty500Rows.length} NIFTY 500 constituents loaded</small>`+(matches.map(x=>`<div style="padding:7px 2px;border-bottom:1px solid #24384f"><span class="symbol" data-symbol="${esc(x.symbol)}">${esc(x.symbol)}</span> — ${esc(x.name)} · ${esc(x.sector||'Unclassified')}</div>`).join('')||'<div style="padding:8px 0">No matching NIFTY 500 stock.</div>');document.querySelectorAll('#directoryRows [data-symbol]').forEach(el=>el.onclick=()=>stock(el.dataset.symbol))}
-async function loadNifty500Directory(){try{let d=await api(`${prefix}/nifty500?limit=500`);nifty500Rows=d.rows||[];$('directoryRows').textContent=`${nifty500Rows.length} NIFTY 500 constituents loaded · ${d.source||'Official index directory'} · ${d.as_of||''}. Type a company name or symbol to see suggestions.`;renderDirectory()}catch(e){$('directoryRows').textContent='NIFTY 500 directory unavailable: '+e.message}}
+async function loadNifty500Directory(){try{let d=await api(`${prefix}/nifty500?limit=500`);nifty500Rows=d.rows||[];populateCompareSelectors();$('directoryRows').textContent=`${nifty500Rows.length} NIFTY 500 constituents loaded · ${d.source||'Official index directory'} · ${d.as_of||''}. Type a company name or symbol to see suggestions.`;renderDirectory()}catch(e){$('directoryRows').textContent='NIFTY 500 directory unavailable: '+e.message}}
 async function directory(){let q=$('directory').value.trim();if(!q){$('directory').focus();renderDirectory();return}let hit=nifty500Rows.find(x=>x.symbol.toLowerCase()===q.toLowerCase()||x.name.toLowerCase()===q.toLowerCase());if(!hit){renderDirectory();return}stock(hit.symbol)}
+$('compareRun').onclick=runCompanyComparison;
+$('compareClear').onclick=()=>{['compare1','compare2','compare3','compare4'].forEach(id=>$(id).value='');$('compareStatus').textContent='Select at least two companies to compare.';$('compareChart').innerHTML='';$('compareTable').innerHTML=''};
 $('scan').onclick=()=>scan(false);$('refresh').onclick=()=>scan(true);$('find').onclick=()=>stock($('search').value.trim().toUpperCase());$('directoryBtn').onclick=directory;$('directory').addEventListener('input',renderDirectory);$('directory').addEventListener('keydown',e=>{if(e.key==='Enter')directory()});
 $('tvInterval').addEventListener('change',()=>{const current=($('tvChartCaption').textContent.match(/NSE:([A-Z0-9&._-]+)/)||[])[1]||'NIFTY';updateTradingViewChart(current)});
 $('search').addEventListener('keydown',e=>{if(e.key==='Enter')$('find').click()});$('minScore').onchange=render;$('trendFilter').onchange=render;updateTradingViewChart('NIFTY');loadNifty500Directory();scan(false);
