@@ -4749,6 +4749,36 @@ def _equity_upstox_chart(symbol, range_value="1y"):
         "last_price":rows[-1]["close"],"previous_close":rows[-2]["close"],
         "source":"Upstox historical daily candles"}
 
+def _equity_daily_data_fresh(payload, max_age_days=7):
+    """Reject historical price payloads whose latest daily candle is too old.
+
+    A scan timestamp must never make stale market candles appear current. Seven
+    calendar days allows weekends and short exchange holidays while rejecting
+    materially outdated feeds. The candle date, not the fetch time, is used.
+    """
+    try:
+        candles = payload.get("candles") or []
+        if not candles:
+            return False, None, "No daily candles returned"
+        raw_date = candles[-1].get("date")
+        if not raw_date:
+            raw_time = candles[-1].get("time")
+            if raw_time:
+                raw_date = datetime.fromisoformat(str(raw_time).replace("Z", "+00:00")).astimezone(IST).date().isoformat()
+        candle_date = date.fromisoformat(str(raw_date)[:10]) if raw_date else None
+        if candle_date is None:
+            return False, None, "Latest candle has no usable date"
+        today = datetime.now(IST).date()
+        age_days = (today - candle_date).days
+        if age_days < -1:
+            return False, candle_date, f"Latest candle date {candle_date} is unexpectedly in the future"
+        if age_days > max_age_days:
+            return False, candle_date, f"Stale daily candles: latest session {candle_date} is {age_days} calendar days old"
+        return True, candle_date, None
+    except Exception as exc:
+        return False, None, f"Could not validate latest candle date: {type(exc).__name__}"
+
+
 def _equity_chart(symbol, range_value="1y", force=False):
     """Fetch and cache daily OHLCV so scanner and research reuse one price request."""
     symbol = str(symbol or "").upper().strip()
@@ -4757,7 +4787,9 @@ def _equity_chart(symbol, range_value="1y", force=False):
     with _EQUITY_LOCK:
         cached = _EQUITY_CACHE.setdefault("chart", {}).get(cache_key)
         if cached and not force and now - cached[0] < 900:
-            return cached[1]
+            fresh, _, _ = _equity_daily_data_fresh(cached[1])
+            if fresh:
+                return cached[1]
 
     ticker = urllib.parse.quote(symbol + ".NS", safe="")
     errors = []
@@ -4793,6 +4825,10 @@ def _equity_chart(symbol, range_value="1y", force=False):
                 "last_price": meta.get("regularMarketPrice") or rows[-1]["close"],
                 "previous_close": meta.get("chartPreviousClose") or rows[-2]["close"],
                 "source": "Yahoo Finance chart · delayed/indicative"}
+            fresh, candle_date, freshness_error = _equity_daily_data_fresh(result_payload)
+            if not fresh:
+                raise RuntimeError(freshness_error or "Yahoo Finance daily candles are stale")
+            result_payload["as_of"] = candle_date.isoformat()
             with _EQUITY_LOCK:
                 _EQUITY_CACHE.setdefault("chart", {})[cache_key] = (time.time(), result_payload)
             return result_payload
@@ -4801,20 +4837,17 @@ def _equity_chart(symbol, range_value="1y", force=False):
 
     try:
         result_payload = _equity_upstox_chart(symbol, range_value)
+        fresh, candle_date, freshness_error = _equity_daily_data_fresh(result_payload)
+        if not fresh:
+            raise RuntimeError(freshness_error or "Upstox daily candles are stale")
+        result_payload["as_of"] = candle_date.isoformat()
         with _EQUITY_LOCK:
             _EQUITY_CACHE.setdefault("chart", {})[cache_key] = (time.time(), result_payload)
         return result_payload
     except Exception as exc:
         errors.append(f"Upstox fallback: {type(exc).__name__}: {str(exc)[:120]}")
 
-    # Serve a recent stale cache rather than returning an empty page during a
-    # temporary provider outage. The timestamp is explicitly exposed to callers.
-    with _EQUITY_LOCK:
-        stale = _EQUITY_CACHE.setdefault("chart", {}).get(cache_key)
-    if stale:
-        fallback = dict(stale[1])
-        fallback["source"] = str(fallback.get("source") or "") + " · cached fallback"
-        return fallback
+    # Fail closed rather than returning stale prices as current research.
     raise RuntimeError("; ".join(errors))
 
 def _equity_rsi(values, period=14):
@@ -5275,7 +5308,14 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
     cache_key=f"{period}:{sector.lower()}"; now=time.time()
     with _EQUITY_LOCK:
         cached=_EQUITY_CACHE["scan"].get(cache_key)
-        if cached and not refresh and now-cached[0]<900: return cached[1]
+        if cached and not refresh and now-cached[0]<900:
+            cached_as_of = cached[1].get("as_of")
+            try:
+                cached_age = (datetime.now(IST).date() - date.fromisoformat(str(cached_as_of)[:10])).days
+            except Exception:
+                cached_age = 999
+            if 0 <= cached_age <= 7:
+                return cached[1]
     universe={x["symbol"]:x for x in _equity_universe()}
     candidates=[s for s in _EQUITY_SEED if s in universe]
     if sector.lower()!="all": candidates=[s for s in candidates if _EQUITY_SECTORS.get(s,"Unclassified").lower()==sector.lower()]
@@ -5296,7 +5336,7 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         if ret is not None: score+=max(-25,min(25,ret*2))
         last_price = ch.get("last_price")
         trade_plan = _equity_trade_plan(last_price, tech.get("ema20"), tech.get("atr14"), tech.get("trend"), period)
-        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":last_price,"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"atr14":tech.get("atr14"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":candles[-1].get("date"),"source":ch.get("source"),**trade_plan}
+        return {"symbol":sym,"name":info["name"],"sector":_EQUITY_SECTORS.get(sym,info.get("sector","Unclassified")),"last_price":last_price,"change_pct":tech.get("return_1d"),"week_pct":tech.get("return_1w"),"month_pct":tech.get("return_1m"),"rsi":rsi,"relative_volume":rv,"trend":tech.get("trend"),"ema20":tech.get("ema20"),"ema50":tech.get("ema50"),"ema200":tech.get("ema200"),"atr14":tech.get("atr14"),"macd_histogram":tech.get("macd_histogram"),"atr_pct":tech.get("atr_pct"),"score":round(score,2),"period_return":ret,"as_of":ch.get("as_of") or candles[-1].get("date"),"source":ch.get("source"),**trade_plan}
     rows=[]; errors=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures={pool.submit(one,s):s for s in candidates}
@@ -5309,7 +5349,9 @@ def customer_equity_scan(period: str="next_day", sector: str="all", refresh: boo
         "scan_duration_seconds":round(time.time()-scan_started,2),
         "provider_errors":errors[:8],
         "source":"Yahoo Finance chart with Upstox historical-candle fallback",
-        "as_of":datetime.now(IST).isoformat(),
+        "as_of":max((str(row.get("as_of")) for row in rows if row.get("as_of")), default=None),
+        "fetched_at":datetime.now(IST).isoformat(),
+        "data_age_days":max(((datetime.now(IST).date() - date.fromisoformat(str(row.get("as_of"))[:10])).days for row in rows if row.get("as_of")), default=None),
         "coverage_note":"Scanner covers up to 16 stocks from a diversified liquid NSE basket, not every listed share. Search the NSE directory for individual stocks.",
         "provider_note":"Historical technical ranking; not a price forecast or investment recommendation."}
     with _EQUITY_LOCK: _EQUITY_CACHE["scan"][cache_key]=(now,payload)
