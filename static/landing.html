@@ -86,11 +86,30 @@ body{background-color:var(--bg);background-image:linear-gradient(#18304a16 1px,t
 .indicator-note{font-size:10px;color:#7e94aa;margin-top:14px;line-height:1.6}
 @media(max-width:760px){.screen-gallery{gap:18px;margin-top:22px}.screen-card>a{padding:7px}.screen-meta{padding:14px}.screen-meta h3{font-size:16px}.screen-meta p{font-size:12px}.indicator-grid{grid-template-columns:1fr}}
 </style>
+
+<style>
+.equity-landing-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:34px}
+.equity-feature{position:relative;overflow:hidden;padding:25px;border:1px solid #29425c;border-radius:15px;background:linear-gradient(145deg,#10263d,#0a192a);min-height:210px}
+.equity-feature-main{grid-row:span 2;background:radial-gradient(circle at 90% 8%,#c39b4a22,transparent 34%),linear-gradient(145deg,#142e48,#0a192a)}
+.equity-icon{width:38px;height:38px;border:1px solid #8f7445;border-radius:11px;display:grid;place-items:center;color:#f0d69c;font-size:21px;margin-bottom:17px;background:#d9b66f12}
+.equity-kicker{font-size:10px;letter-spacing:1.4px;color:#d9b66f;font-weight:800}
+.equity-feature h3{font-size:20px;line-height:1.3;margin:8px 0;color:#edf3fb}
+.equity-feature p{font-size:13px;color:#aebed0;line-height:1.7;margin:0;max-width:560px}
+.equity-tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:22px}
+.equity-tags span{font-size:10px;color:#c6d4e3;border:1px solid #304b65;background:#0a1a2b;padding:6px 9px;border-radius:20px}
+.equity-landing-bottom{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:24px;padding:20px 22px;border:1px solid #5c4b2e;border-radius:13px;background:linear-gradient(100deg,#211f1a,#10243a)}
+.equity-landing-bottom strong,.equity-landing-bottom span{display:block}
+.equity-landing-bottom strong{font-size:15px;color:#f1dfb8}
+.equity-landing-bottom span{font-size:12px;color:#aebed0;margin-top:3px}
+.equity-disclaimer{font-size:10px;color:#8297ae;margin-top:15px}
+@media(max-width:760px){.equity-landing-grid{grid-template-columns:1fr}.equity-feature-main{grid-row:auto}.equity-landing-bottom{align-items:flex-start;flex-direction:column}}
+</style>
+
 </head>
 <body>
 <header class="top"><div class="wrap nav">
   <a class="brand" href="#home" aria-label="Finandata home"><span class="mark">F</span><span>FINANDATA</span></a>
-  <nav class="links" id="mainNav"><a href="#platform">Platform</a><a href="#algo">Algo Trading</a><a href="#analytics">Analytics</a><a href="#screens">Platform Screens</a><a href="#workflow">How it works</a><a href="#about">About</a></nav>
+  <nav class="links" id="mainNav"><a href="#platform">Platform</a><a href="#algo">Algo Trading</a><a href="#analytics">Analytics</a><a href="#equity-research">Equity Research</a><a href="#screens">Platform Screens</a><a href="#workflow">How it works</a><a href="#about">About</a></nav>
   <div class="actions"><a class="btn ghost" href="/login">Admin Login</a><a class="btn" href="/customer/login">Customer Login</a><a class="btn gold" href="/customer/register">Get Access</a><button class="mobile" id="menuBtn" aria-label="Open menu">☰</button></div>
 </div></header>
 <main id="home">
@@ -147,6 +166,49 @@ body{background-color:var(--bg);background-image:linear-gradient(#18304a16 1px,t
   <article class="indicator-panel"><div class="eyebrow">02 / Options indicators</div><h3>Option-chain positioning &amp; Greeks</h3><p>Study the option market beyond LTP: identify concentration, changing open interest and volatility conditions across selected expiries.</p><div class="indicator-chips"><span>Call / Put OI</span><span>OI Build-up</span><span>OI Unwinding</span><span>Max Call OI</span><span>Max Put OI</span><span>PCR</span><span>Implied Volatility</span><span>Delta</span><span>Gamma</span><span>Theta</span><span>Vega</span><span>IV Percentile</span><span>Support / Resistance</span><span>VIX-based ranges</span></div><div class="indicator-note">Review next expiry, next-to-next expiry and monthly expiry where data is available, including key OI strikes and volatility context.</div></article>
  </div>
 </div></section>
+
+<section class="section alt" id="equity-research">
+ <div class="wrap">
+  <div class="section-head">
+   <div class="eyebrow">Equity intelligence</div>
+   <h2>Research stocks with a clearer, data-led view.</h2>
+   <p>Discover, evaluate and compare NSE-listed companies with Finandata Equity Research — bringing fundamental quality, earnings growth, valuation and technical momentum into one research workflow.</p>
+  </div>
+  <div class="equity-landing-grid">
+   <article class="equity-feature equity-feature-main">
+    <div class="equity-icon">◈</div><div class="equity-kicker">01 · STOCK DISCOVERY</div>
+    <h3>Find opportunities across the market</h3>
+    <p>Screen stocks by sector, trend and Finandata Stock Intelligence Score. Explore ideas for the next trading day, week or month.</p>
+    <div class="equity-tags"><span>NSE stock scanner</span><span>Sector filters</span><span>Intelligence score</span></div>
+   </article>
+   <article class="equity-feature">
+    <div class="equity-icon">▤</div><div class="equity-kicker">02 · COMPANY RESEARCH</div>
+    <h3>Understand business fundamentals</h3>
+    <p>Review revenue, PAT, growth, ROE, operating margins, valuation ratios and available cash-flow information.</p>
+   </article>
+   <article class="equity-feature">
+    <div class="equity-icon">⇄</div><div class="equity-kicker">03 · COMPANY COMPARISON</div>
+    <h3>Compare companies side by side</h3>
+    <p>Compare up to four companies across market capitalisation, financial performance, growth, valuation and technical indicators.</p>
+   </article>
+   <article class="equity-feature">
+    <div class="equity-icon">⌁</div><div class="equity-kicker">04 · TECHNICAL RESEARCH</div>
+    <h3>Plan entries with market context</h3>
+    <p>Explore TradingView charts, trend indicators, support and resistance, and indicative entry, target and stop-loss levels when data is available.</p>
+   </article>
+   <article class="equity-feature">
+    <div class="equity-icon">◷</div><div class="equity-kicker">05 · RESEARCH HORIZONS</div>
+    <h3>Build a watchlist for your timeframe</h3>
+    <p>Organise stock ideas for tomorrow, the coming week or the month, with transparent data coverage and unavailable fields disclosed.</p>
+   </article>
+  </div>
+  <div class="equity-landing-bottom">
+   <div><strong>One workspace for equity research.</strong><span>Explore the research tools inside the Finandata customer workspace.</span></div>
+   <a class="btn gold" href="/customer/login">Explore Equity Research <span aria-hidden="true">→</span></a>
+  </div>
+  <p class="equity-disclaimer">For research and educational purposes only. Scores, screens and indicative price levels are analytical inputs, not assured outcomes or personalised investment advice. Market data may be delayed, incomplete or unavailable.</p>
+ </div>
+</section>
 <section class="section" id="screens"><div class="wrap">
  <div class="section-head"><div class="eyebrow">Inside the Finandata terminal</div><h2>Explore the screens behind the workflow.</h2><p>Preview the core workspace views for strategy analysis, order handling, portfolio monitoring and market intelligence.</p></div>
  <div class="screen-gallery">
