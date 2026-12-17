@@ -711,9 +711,10 @@ def customer_news(limit: int = 50, sort: str = "latest", hours: int = 48,
     for item in payload.get("items", []):
         safe_items.append({k: item.get(k) for k in (
             "published", "title", "category", "source", "summary", "sentiment_label",
-            "market_impact", "impact_direction", "importance", "impact_reason", "link") if k in item})
+            "market_impact", "impact_direction", "importance", "impact_reason", "link",
+            "age_minutes", "article_status") if k in item})
     return {"items": safe_items, "sort": payload.get("sort"), "scope": payload.get("scope"),
-            "freshness": payload.get("freshness")}
+            "hours": payload.get("hours"), "freshness": payload.get("freshness")}
 
 
 
@@ -4449,7 +4450,7 @@ def news(limit: int = 100, sort: str = "latest", hours: int = 48, scope: str = "
         epoch = item.get("published_epoch")
         item["age_minutes"] = max(0, int((current_epoch-float(epoch))/60)) if epoch is not None else None
         items.append(item)
-    latest_item = items[0] if items else None
+    latest_item = min(items, key=lambda x: x.get("age_minutes") if x.get("age_minutes") is not None else float("inf")) if items else None
     freshness = {
         "window_hours": hours, "latest_published_at": latest_item.get("published") if latest_item else None,
         "latest_age_minutes": latest_item.get("age_minutes") if latest_item else None,
