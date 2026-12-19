@@ -174,6 +174,57 @@ def _db():
     return c
 
 
+# Privacy-conscious website analytics: stores an irreversible IP hash, not raw IP.
+def _visitor_tables():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS portal_visitor_events(
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            path TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            visitor_hash TEXT,
+            customer_id INTEGER,
+            user_agent TEXT,
+            referrer TEXT
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_portal_visitor_events_time ON portal_visitor_events(occurred_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_portal_visitor_events_customer ON portal_visitor_events(customer_id)")
+
+
+def _record_visitor_event(request: Request, event_type: str, customer_id=None):
+    try:
+        _visitor_tables()
+        remote = request.client.host if request.client else "unknown"
+        # Salt with a deployment secret when available; never persist the raw address.
+        salt = os.getenv("FINANDATA_ANALYTICS_SALT", "finandata-visitor-v1")
+        visitor_hash = hashlib.sha256(f"{salt}|{remote}|{request.headers.get('user-agent','')}".encode()).hexdigest()[:24]
+        with _db() as c:
+            c.execute("""INSERT INTO portal_visitor_events
+                (event_type,path,occurred_at,visitor_hash,customer_id,user_agent,referrer)
+                VALUES(?,?,?,?,?,?,?)""",
+                (event_type, request.url.path[:300], datetime.now(IST).isoformat(), visitor_hash,
+                 customer_id, request.headers.get("user-agent", "")[:300], request.headers.get("referer", "")[:500]))
+    except Exception:
+        # Analytics must never make the website unavailable.
+        pass
+
+
+@app.middleware("http")
+async def finandata_visitor_tracking(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if request.method == "GET" and not path.startswith(("/api/", "/static/", "/assets/", "/favicon")):
+        customer = None
+        try:
+            token = request.cookies.get("finandata_customer_session")
+            if token:
+                customer = _customer_from_token(token)
+        except Exception:
+            customer = None
+        _record_visitor_event(request, "PAGE_VIEW", customer.get("customer_id") if customer else None)
+    return response
+
+
 def _mobile_session_table():
     with _db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS mobile_sessions(
@@ -348,6 +399,8 @@ def _customer_tables():
         c.execute("""CREATE TABLE IF NOT EXISTS portal_customer_registration_attempts(
             remote_addr TEXT NOT NULL, attempted_at REAL NOT NULL
         )""")
+        # Open registration: migrate previously pending signups to active accounts.
+        c.execute("UPDATE portal_customers SET status='APPROVED' WHERE status='PENDING'")
 
 
 def _customer_password_hash(password: str, salt: bytes | None = None):
@@ -470,16 +523,26 @@ def customer_register(body: dict, request: Request):
     password_hash, salt = _customer_password_hash(password)
     try:
         with _db() as c:
-            c.execute("""INSERT INTO portal_customers
+            cur = c.execute("""INSERT INTO portal_customers
                 (full_name,email,password_hash,password_salt,status,created_at)
-                VALUES(?,?,?,?, 'PENDING', ?)""",
+                VALUES(?,?,?,?, 'APPROVED', ?)""",
                 (full_name, email, password_hash, salt, datetime.now(IST).isoformat()))
+            customer_id = cur.lastrowid
     except sqlite3.IntegrityError:
         # Do not disclose whether an email is already registered.
         raise HTTPException(status_code=409, detail="Registration could not be completed. Contact support if you already registered.")
     _customer_record_attempt(remote_addr, True)
-    return {"ok": True, "status": "PENDING",
-            "message": "Registration received. Your account is pending administrator approval."}
+    _record_visitor_event(request, "SIGNUP", customer_id)
+    token = secrets.token_urlsafe(48)
+    expires_at = time.time() + CUSTOMER_SESSION_SECONDS
+    with _db() as c:
+        c.execute("INSERT INTO portal_customer_sessions(token_hash,customer_id,created_at,expires_at) VALUES(?,?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), customer_id, datetime.now(IST).isoformat(), expires_at))
+    response = JSONResponse({"ok": True, "status": "APPROVED", "expires_in": CUSTOMER_SESSION_SECONDS,
+                             "message": "Your account is ready. Welcome to FINANDATA."})
+    response.set_cookie(CUSTOMER_COOKIE, token, max_age=CUSTOMER_SESSION_SECONDS,
+                        httponly=True, secure=True, samesite="strict", path="/")
+    return response
 
 
 @app.post("/api/customer/login")
@@ -508,6 +571,7 @@ def customer_login(body: dict, request: Request):
         c.execute("INSERT INTO portal_customer_sessions(token_hash,customer_id,created_at,expires_at) VALUES(?,?,?,?)",
             (hashlib.sha256(token.encode()).hexdigest(), row["customer_id"],
              datetime.now(IST).isoformat(), expires_at))
+    _record_visitor_event(request, "LOGIN", row["customer_id"])
     response = JSONResponse({"ok": True, "expires_in": CUSTOMER_SESSION_SECONDS})
     response.set_cookie(CUSTOMER_COOKIE, token, max_age=CUSTOMER_SESSION_SECONDS,
                         httponly=True, secure=True, samesite="strict", path="/")
@@ -546,6 +610,32 @@ def admin_customer_list(_: str = Depends(_auth)):
         rows = c.execute("""SELECT customer_id,full_name,email,status,created_at,reviewed_at,reviewed_by
             FROM portal_customers ORDER BY CASE status WHEN 'PENDING' THEN 0 ELSE 1 END, created_at""").fetchall()
     return {"customers": [dict(row) for row in rows]}
+
+
+@app.get("/admin/analytics")
+def admin_analytics_page(_: str = Depends(_auth)):
+    return FileResponse(STATIC_DIR / "admin_analytics.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/analytics")
+def admin_analytics(_: str = Depends(_auth), limit: int = 250):
+    _customer_tables(); _visitor_tables()
+    limit = max(20, min(int(limit), 1000))
+    with _db() as c:
+        totals = c.execute("""SELECT
+            (SELECT COUNT(*) FROM portal_customers) AS total_customers,
+            (SELECT COUNT(*) FROM portal_customers WHERE date(created_at)=date('now','localtime')) AS signups_today,
+            (SELECT COUNT(*) FROM portal_visitor_events WHERE event_type='PAGE_VIEW') AS page_views,
+            (SELECT COUNT(DISTINCT visitor_hash) FROM portal_visitor_events WHERE event_type='PAGE_VIEW') AS unique_visitors,
+            (SELECT COUNT(*) FROM portal_visitor_events WHERE event_type='PAGE_VIEW' AND occurred_at>=?) AS views_24h""",
+            ((datetime.now(IST)-timedelta(hours=24)).isoformat(),)).fetchone()
+        customers = c.execute("SELECT customer_id,full_name,email,status,created_at FROM portal_customers ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        events = c.execute("""SELECT e.event_type,e.path,e.occurred_at,e.visitor_hash,e.user_agent,e.referrer,
+            c.full_name,c.email FROM portal_visitor_events e LEFT JOIN portal_customers c ON c.customer_id=e.customer_id
+            ORDER BY e.event_id DESC LIMIT ?""", (limit,)).fetchall()
+        pages = c.execute("""SELECT path,COUNT(*) AS views,COUNT(DISTINCT visitor_hash) AS visitors
+            FROM portal_visitor_events WHERE event_type='PAGE_VIEW' GROUP BY path ORDER BY views DESC LIMIT 20""").fetchall()
+    return {"summary":dict(totals),"customers":[dict(x) for x in customers],"events":[dict(x) for x in events],"top_pages":[dict(x) for x in pages]}
 
 
 def _send_customer_approval_email(full_name: str, recipient: str):
